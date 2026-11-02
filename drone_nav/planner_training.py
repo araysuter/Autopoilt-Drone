@@ -21,6 +21,7 @@ from torch import nn
 
 from .training import atomic_save, mounted_nas, sync_checkpoint
 from .memory_guard import GIB, MemoryGuard, MemoryGuardError
+from .planner_precision import precision_context, validate_precision
 
 MODEL_CONTRACT = "mobilenetv3large224-state13-world-waypoints3-v1"
 TRAINER_SCHEMA = "planner-training-v1"
@@ -98,6 +99,7 @@ def main(argv=None) -> int:
     parser.add_argument("--heartbeat-seconds", type=float, default=30)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--precision", choices=("fp32", "bf16"), default="fp32")
     parser.add_argument("--nas-root", type=Path)
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--exclude-failed-experts", action="store_true",
@@ -136,6 +138,7 @@ def main(argv=None) -> int:
     if not args.allow_cpu_smoke and not torch.backends.mps.is_available():
         parser.error("MPS unavailable: run training on the Mac Studio; no automatic device fallback")
     device = torch.device("cpu" if args.allow_cpu_smoke else "mps")
+    validate_precision(args.precision, device.type)
     nas = mounted_nas(args.nas_root) if args.nas_root else None
     run = args.run_dir.expanduser().resolve()
     if not args.resume and run.exists():
@@ -198,6 +201,8 @@ def main(argv=None) -> int:
         identity["data_residency"] = args.data_residency
     if args.exclude_failed_experts:
         identity.update(exclude_failed_experts=True, data_selection=selection_audit)
+    if args.precision != "fp32":
+        identity["precision"] = args.precision
     checkpoint = None
     if args.resume:
         checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False)
@@ -212,7 +217,7 @@ def main(argv=None) -> int:
     torch.use_deterministic_algorithms(True)
     # Restoring a checkpoint must never fetch ImageNet weights.
     model = MobileNetWaypointPlanner(pretrained=not args.no_pretrained and not args.resume,
-                                    fine_tune_blocks=args.fine_tune_blocks).to(device)
+                                    fine_tune_blocks=args.fine_tune_blocks).to(device=device, dtype=torch.float32)
     optimizer = torch.optim.AdamW([
         {"params": list(model.head.parameters()), "lr": args.head_learning_rate, "name": "head"},
         {"params": list(model.backbone.parameters()), "lr": args.backbone_learning_rate, "name": "backbone"},
@@ -262,7 +267,8 @@ def main(argv=None) -> int:
     stopped = False
     status = {"status": "running", "completed_epochs": epoch, "requested_epochs": args.epochs,
               "model_contract": MODEL_CONTRACT, "device": device.type, "simulator_only": True,
-              "run_name": run.name, "batch_offset": batch_offset, "source": identity["source"], "data_residency": residency}
+              "run_name": run.name, "batch_offset": batch_offset, "source": identity["source"], "data_residency": residency,
+              "precision": args.precision, "parameter_precision": "fp32"}
     status_lock = threading.Lock()
     heartbeat_stop = threading.Event()
 
@@ -305,6 +311,7 @@ def main(argv=None) -> int:
                  "rng_numpy": np.random.get_state(), "rng_torch": torch.get_rng_state(),
                  "rng_mps": torch.mps.get_rng_state() if device.type == "mps" else None}
         value["data_residency"] = residency
+        value.update(precision=args.precision, parameter_precision="fp32")
         if selection_audit is not None:
             value["data_selection"] = selection_audit
             value.update(train_used_scene_ids=sorted(train_data.scene_ids), validation_used_scene_ids=sorted(val_data.scene_ids),
@@ -362,7 +369,8 @@ def main(argv=None) -> int:
                 ids = order[batch_offset:batch_offset + args.batch_size]
                 images, states, targets = tensors(train_data, ids)
                 optimizer.zero_grad(set_to_none=True)
-                loss = nn.functional.mse_loss(model(images, states), targets.float())
+                with precision_context(args.precision, device.type):
+                    loss = nn.functional.mse_loss(model(images, states).float(), targets.float())
                 value = loss.item()
                 if not math.isfinite(value):
                     raise ValueError("Nonfinite training loss before optimizer update")
@@ -390,7 +398,9 @@ def main(argv=None) -> int:
                     if expired():
                         break
                     images, states, targets = tensors(val_data, range(offset, min(offset + args.batch_size, len(val_data))))
-                    value = nn.functional.mse_loss(model(images, states), targets.float(), reduction="sum").item()
+                    with precision_context(args.precision, device.type):
+                        loss = nn.functional.mse_loss(model(images, states).float(), targets.float(), reduction="sum")
+                    value = loss.item()
                     if not math.isfinite(value):
                         raise ValueError("Nonfinite validation loss")
                     total += value
@@ -403,6 +413,7 @@ def main(argv=None) -> int:
                       "epoch_seconds": duration, "samples_per_second": len(train_data) / max(duration, 1e-9),
                       "cumulative_wall_seconds": elapsed(), "phase": phase, "trainable_parameters": trainable,
                       "batch_size": args.batch_size, "device": device.type, "cpu_threads": args.threads}
+            metric.update(precision=args.precision, parameter_precision="fp32")
             if selection_audit is not None:
                 metric["data_selection"] = selection_audit
             with metrics_path.open("a") as stream:

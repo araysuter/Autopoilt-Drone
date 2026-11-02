@@ -42,6 +42,7 @@ def main(argv=None) -> int:
     parser.add_argument("--iterations", type=int, default=3)
     parser.add_argument("--max-seconds", type=float, default=600.)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--precision", choices=("fp32", "bf16"), default="fp32")
     parser.add_argument("--train-data", type=Path)
     parser.add_argument("--val-data", type=Path)
     parser.add_argument("--data-residency", choices=("ram", "compressed-ram"), default="compressed-ram")
@@ -68,10 +69,12 @@ def main(argv=None) -> int:
     from drone_nav.planner_model import MODEL_CONTRACT, MobileNetWaypointPlanner
     from drone_nav.memory_guard import GIB, MemoryGuard, MemoryGuardError
     from drone_nav.planner_training import atomic_json, validate_pair
+    from drone_nav.planner_precision import precision_context, validate_precision
     if not torch.backends.mps.is_available():
         parser.error("This benchmark requires Studio MPS; no CPU fallback")
     if os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK", "0").lower() not in ("0", "false", ""):
         parser.error("Disable PYTORCH_ENABLE_MPS_FALLBACK")
+    validate_precision(args.precision, "mps")
     torch.set_num_threads(args.threads)
     torch.use_deterministic_algorithms(True)
     started = perf_counter()
@@ -142,7 +145,7 @@ def main(argv=None) -> int:
                                  if previous_memory else batch * 32 * 1024 ** 2)
                     guard.preflight(projected + batch * 224 * 224 * 3, stage=f"{phase} batch {batch}")
                     torch.manual_seed(1729)
-                    model = MobileNetWaypointPlanner(pretrained=False, fine_tune_blocks=3).to("mps")
+                    model = MobileNetWaypointPlanner(pretrained=False, fine_tune_blocks=3).to(device="mps", dtype=torch.float32)
                     model.configure_phase(0 if phase == "head" else 20, warmup_epochs=20)
                     model.train()
                     parameter_metadata = model.parameter_metadata()
@@ -179,11 +182,12 @@ def main(argv=None) -> int:
                             frames, state, targets = (torch.from_numpy(array) for array in train_data.batch(ids))
                             preparation = perf_counter() - tick
                         optimizer.zero_grad(set_to_none=True)
-                        prediction = model(frames.to("mps"), state.to("mps"))
+                        with precision_context(args.precision, "mps"):
+                            prediction = model(frames.to("mps"), state.to("mps")).float()
+                            loss = torch.nn.functional.mse_loss(prediction, targets.to("mps").float())
                         sample_gpu()
                         if not bool(torch.isfinite(prediction).all().item()):
                             raise RuntimeError("Nonfinite planner output")
-                        loss = torch.nn.functional.mse_loss(prediction, targets.to("mps"))
                         loss_value = loss.item()
                         if not math.isfinite(loss_value):
                             raise RuntimeError("Nonfinite planner loss")
@@ -238,7 +242,8 @@ def main(argv=None) -> int:
                         and row.get("status") == "complete" for row in results) for phase in args.phases)]
     report = {
         "platform": platform.platform(), "torch": torch.__version__,
-        "device": "mps", "precision": "float32", "deterministic_algorithms": True,
+        "device": "mps", "precision": "float32" if args.precision == "fp32" else "bfloat16",
+        "parameter_precision": "float32", "loss_precision": "float32", "deterministic_algorithms": True,
         "model_contract": MODEL_CONTRACT, "pretrained": False,
         "parameter_count": parameter_metadata["total_parameters"] if parameter_metadata else None,
         "elapsed_seconds": perf_counter() - started, "requested_max_seconds": args.max_seconds,
@@ -252,6 +257,8 @@ def main(argv=None) -> int:
         report["identity"] = {"exclude_failed_experts": True, "data_selection": residency.get("selection"),
                               "train_manifest_sha256": residency.get("train_manifest_sha256"),
                               "validation_manifest_sha256": residency.get("validation_manifest_sha256")}
+    if args.precision != "fp32":
+        report.setdefault("identity", {})["precision"] = args.precision
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         atomic_json(args.output, report)

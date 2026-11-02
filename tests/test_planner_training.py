@@ -3,6 +3,7 @@
 No torchvision model, network access, MPS device or simulator episode is needed.
 """
 import hashlib
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import random
@@ -98,9 +99,33 @@ def read(run):
 
 
 @pytest.mark.parametrize("interrupt_step", [1, 3])
-def test_interrupted_resume_exactly_matches_two_phase_training(setup, tmp_path, interrupt_step):
+@pytest.mark.parametrize("precision", ["fp32", "bf16"])
+def test_interrupted_resume_exactly_matches_two_phase_training(setup, tmp_path, interrupt_step, precision, monkeypatch):
+    active = {"autocast": False, "entries": 0}
+    @contextmanager
+    def fake_autocast(*, device_type, dtype):
+        assert device_type == "cpu" and dtype == torch.bfloat16
+        active["autocast"], active["entries"] = True, active["entries"] + 1
+        try:
+            yield
+        finally:
+            active["autocast"] = False
+    monkeypatch.setattr(torch, "autocast", fake_autocast)
+    original_backward = torch.Tensor.backward
+    def backward(tensor, *args, **kwargs):
+        assert not active["autocast"]
+        return original_backward(tensor, *args, **kwargs)
+    monkeypatch.setattr(torch.Tensor, "backward", backward)
+    original_mse = nn.functional.mse_loss
+    def mse(prediction, target, *args, **kwargs):
+        assert active["autocast"] == (precision == "bf16")
+        assert prediction.dtype == target.dtype == torch.float32
+        return original_mse(prediction, target, *args, **kwargs)
+    monkeypatch.setattr(nn.functional, "mse_loss", mse)
+    def argv(run):
+        return arguments(setup, run) + ["--precision", precision]
     full, resumed = tmp_path / "full", tmp_path / "resumed"
-    assert training.main(arguments(setup, full)) == 0
+    assert training.main(argv(full)) == 0
     original = torch.optim.AdamW.step
     steps = []
     def interrupt(optimizer, *args, **kwargs):
@@ -110,12 +135,12 @@ def test_interrupted_resume_exactly_matches_two_phase_training(setup, tmp_path, 
             signal.raise_signal(signal.SIGTERM)
         return result
     with patch.object(torch.optim.AdamW, "step", interrupt):
-        assert training.main(arguments(setup, resumed)) == 2
+        assert training.main(argv(resumed)) == 2
     interrupted = read(resumed)
     assert interrupted["epoch"] == interrupt_step // 2 and interrupted["batch_offset"] == 2
     assert json.loads((resumed / "experiment.json").read_text())["status"] == "interrupted"
     random.random(); np.random.random(); torch.rand(4)
-    assert training.main(arguments(setup, resumed) + ["--resume", str(resumed / "latest.pt")]) == 0
+    assert training.main(argv(resumed) + ["--resume", str(resumed / "latest.pt")]) == 0
     expected, actual = read(full), read(resumed)
     for name, value in expected["model"].items():
         assert torch.equal(value, actual["model"][name]), name
@@ -138,6 +163,15 @@ def test_interrupted_resume_exactly_matches_two_phase_training(setup, tmp_path, 
     assert (False, False) in TinyPlanner.observed
     assert all(not gradients for train, gradients in TinyPlanner.observed if not train)
     assert not any(TinyPlanner.initializations)
+    assert bool(active["entries"]) == (precision == "bf16")
+    assert actual["precision"] == precision and actual["parameter_precision"] == "fp32"
+    assert all(value.dtype == torch.float32 for value in actual["model"].values())
+    if precision == "fp32":
+        assert "precision" not in actual["identity"]
+    else:
+        assert actual["identity"]["precision"] == "bf16"
+        with pytest.raises(ValueError, match="Resume identity differs"):
+            training.main(arguments(setup, resumed) + ["--resume", str(resumed / "latest.pt")])
 
 
 @pytest.mark.parametrize("change", ["seed", "source", "contract", "trainability", "data"])
