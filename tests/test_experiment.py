@@ -14,7 +14,9 @@ def option(command, name):
 
 
 @pytest.mark.parametrize('device', ['cpu', 'mps'])
-def test_selects_better_warm_checkpoint_and_keeps_seed_sets_separate(tmp_path, monkeypatch, device):
+@pytest.mark.parametrize('batch_size', [64, 256])
+@pytest.mark.parametrize('environment', ['wall', 'mixed'])
+def test_selects_better_warm_checkpoint_and_keeps_seed_sets_separate(tmp_path, monkeypatch, device, batch_size, environment):
     commands = []
     monkeypatch.delenv('PYTORCH_ENABLE_MPS_FALLBACK', raising=False)
     monkeypatch.setattr(torch.backends.mps, 'is_available', lambda: True)
@@ -51,7 +53,8 @@ def test_selects_better_warm_checkpoint_and_keeps_seed_sets_separate(tmp_path, m
     monkeypatch.setattr(experiment.subprocess, 'Popen', CompletedChild)
     run = tmp_path / 'run'
     assert experiment.main(['--run-dir', str(run), '--allow-local-smoke',
-                            '--max-seconds', '180', '--device', device]) == 0
+                            '--max-seconds', '180', '--device', device,
+                            '--batch-size', str(batch_size), '--environment', environment]) == 0
     selection = json.loads((run / 'selection.json').read_text())
     assert selection['selected_checkpoint'] == str(run / 'warm' / 'best.pt')
     assert json.loads((run / 'experiment.json').read_text())['status'] == 'complete'
@@ -61,10 +64,13 @@ def test_selects_better_warm_checkpoint_and_keeps_seed_sets_separate(tmp_path, m
     assert option(collections[-1], '--policy') == str(run / 'warm' / 'best.pt')
     assert option(collections[-1], '--teacher-probability') == '.5'
     evaluations = [command for command in commands if command[3] == 'evaluate']
+    assert all(option(command, '--environment') == environment for command in collections + evaluations)
     assert [int(option(command, '--start-seed')) for command in evaluations] == [10000, 10000, 30000]
     assert option(evaluations[-1], '--checkpoint') == selection['selected_checkpoint']
     training = [command for command in commands if command[3] == 'train']
     assert all(option(command, '--eval-dataset') == str(run / 'validation.npz') for command in training)
+    assert len(training) == 2
+    assert all(option(command, '--batch-size') == str(batch_size) for command in training)
     assert option(training[-1], '--initialize') == str(run / 'warm' / 'best.pt')
     with np.load(run / 'combined.npz') as combined, np.load(run / 'validation.npz') as validation:
         assert set(combined['scene_seeds']) == {0, 2000}
@@ -101,3 +107,13 @@ def test_mps_never_automatically_falls_back(tmp_path, monkeypatch, capsys, fallb
                          '--max-seconds', '180'])
     assert error in capsys.readouterr().err
     assert not (tmp_path / 'run').exists()
+
+
+@pytest.mark.parametrize('batch_size', ['0', '-1'])
+def test_rejects_nonpositive_batch_size_before_creating_run(tmp_path, capsys, batch_size):
+    run = tmp_path / 'run'
+    with pytest.raises(SystemExit, match='2'):
+        experiment.main(['--run-dir', str(run), '--allow-local-smoke',
+                         '--max-seconds', '180', '--batch-size', batch_size])
+    assert 'batch-size limits must be positive' in capsys.readouterr().err
+    assert not run.exists()

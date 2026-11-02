@@ -34,7 +34,7 @@ The backup helper only uploads completed experiment runs and their selected eval
 For upload, use an isolated optional environment (dependencies download directly on the Studio):
 
 ```bash
-python3.10 -m venv .venv-backup
+.venv/bin/python -m venv .venv-backup
 .venv-backup/bin/python -m pip install -r requirements-backup.txt
 # Only if the Studio is not already logged in:
 .venv-backup/bin/hf auth login
@@ -42,3 +42,9 @@ python3.10 -m venv .venv-backup
 ```
 
 The tool requires the existing destination to be private, refuses an occupied content-hash prefix, stages stable copies, checks uploaded file sizes and publishes `backup-manifest.json` last. An interrupted partial upload has no completion manifest and is not a verified backup; do not erase source copies. Remote size checks are not an end-to-end checksum restore test. Restore into a separate directory and compare every SHA-256 in the manifest before using weights. Avoid concurrent uploads to the same run prefix because the provider does not guarantee atomic create-if-absent.
+
+## Verified first backup
+
+On 2026-11-02, the completed `studio-imitation-001` selected checkpoint and eight metadata/report files were uploaded directly from the Studio to the private bucket. The nine payload files total 1,068,810 bytes, plus the completion manifest. All nine were downloaded into a temporary Studio directory and their SHA-256 values and sizes matched; the manifest hash matched its content-addressed prefix. Original Studio and NAS copies were retained. This verified backup is an explicit upload, not an automatic schedule.
+
+Prefix: `runs/studio-imitation-001/f9b0ecbdc18a8f01a02c8e91bdd69bb297d03cfd4dec1ff2e69b1ed23ff057a7`.

@@ -12,6 +12,8 @@ import math
 from pathlib import Path
 import random
 
+SCENE_VERSION = "outdoor-v1"
+
 
 @dataclass(frozen=True)
 class Obstacle:
@@ -30,12 +32,29 @@ class Scene:
     start: tuple[float, float]
     goal: tuple[float, float]
     obstacles: tuple[Obstacle, ...]
+    family: str = "grove"
 
 
-def generate_scene(seed: int) -> Scene:
+def generate_scene(seed: int, family: str = "grove") -> Scene:
     """Create staggered rows of trees, poles and boxes with traversable gaps."""
+    if family not in ('grove', 'yard', 'slalom'):
+        raise ValueError('Unknown scene family')
     rng = random.Random(seed)
     obstacles = []
+    if family == 'slalom':
+        sign = rng.choice((-1, 1))
+        for index, x in enumerate((4., 8., 12., 16.)):
+            gap = sign * (-1)**index * rng.uniform(2., 2.6)
+            for lo, hi in ((-7., gap-1.3), (gap+1.3, 7.)):
+                obstacles.append(Obstacle('box', x, (lo+hi)/2, .25, (hi-lo)/2, 2.5))
+        return Scene(seed, (0.,20.,-7.,7.), (1.,0.), (19.,0.), tuple(obstacles), family)
+    if family == 'yard':
+        for index, x in enumerate((4., 8., 12., 16.)):
+            center = (-1)**index * rng.uniform(.4, 1.4)
+            obstacles.append(Obstacle('box',x,center,rng.uniform(.6,.9),rng.uniform(1.,1.5),2.8))
+            for y in (-5.,5.):
+                obstacles.append(Obstacle('pole',x+rng.uniform(-.6,.6),y,.22,.22,3.))
+        return Scene(seed, (0.,20.,-7.,7.), (1.,0.), (19.,0.), tuple(obstacles), family)
     for x in (4., 8., 12., 16.):
         gap = rng.choice((-3., 0., 3.))
         for y in (-5., -3., -1., 0., 1., 3., 5.):
@@ -45,7 +64,7 @@ def generate_scene(seed: int) -> Scene:
             radius = rng.uniform(.22, .4) if kind != 'box' else rng.uniform(.4, .6)
             obstacles.append(Obstacle(kind, x+rng.uniform(-.3, .3), y,
                                       radius, radius, rng.uniform(2.5, 4.)))
-    return Scene(seed, (0., 20., -7., 7.), (1., 0.), (19., 0.), tuple(obstacles))
+    return Scene(seed, (0., 20., -7., 7.), (1., 0.), (19., 0.), tuple(obstacles), family)
 
 
 def segment_clear(a, b, scene: Scene, clearance=.4):
@@ -151,7 +170,7 @@ def render_preview(scene, route, output: Path, seconds=10., fps=20):
             pixels=p.getCameraImage(960,540,view,projection,renderer=p.ER_TINY_RENDERER,physicsClientId=client)[2]
             image=Image.fromarray(np.asarray(pixels,dtype=np.uint8).reshape(540,960,4)[...,:3])
             draw=ImageDraw.Draw(image);draw.rectangle((0,0,960,46),fill='#12202c')
-            draw.text((14,9),f'OUTDOOR SCENE | seed {scene.seed} | geometric route preview',fill='white')
+            draw.text((14,9),f'{scene.family.upper()} | seed {scene.seed} | geometric route preview',fill='white')
             draw.text((14,27),'Kinematic marker at 1 m altitude. No learned policy or flight dynamics.',fill='#ffd578')
             return image
         output.parent.mkdir(parents=True,exist_ok=True)
@@ -169,6 +188,7 @@ def render_preview(scene, route, output: Path, seconds=10., fps=20):
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed',type=int,default=42)
+    parser.add_argument('--family',choices=('grove','yard','slalom'),default='grove')
     parser.add_argument('--output',type=Path,required=True,help='New .json, .png or .mp4 file')
     parser.add_argument('--clearance',type=float,default=.4,help='Inflation radius in meters')
     parser.add_argument('--seconds',type=float,default=10.)
@@ -176,9 +196,9 @@ def main(argv=None):
     if args.output.exists() or args.output.with_suffix(args.output.suffix+'.json').exists(): parser.error('Output or metadata sidecar already exists')
     if args.output.suffix.lower() not in ('.json','.png','.mp4'): parser.error('Expected .json, .png or .mp4')
     if not math.isfinite(args.seconds) or args.seconds <= 0: parser.error('seconds must be positive and finite')
-    scene=generate_scene(args.seed)
+    scene=generate_scene(args.seed,args.family)
     route=plan_route(scene,args.clearance)
-    payload={'scene':asdict(scene),'route_xy_m':route,'flight_altitude_m':1.,'clearance_m':args.clearance,
+    payload={'scene_version':SCENE_VERSION,'scene':asdict(scene),'route_xy_m':route,'flight_altitude_m':1.,'clearance_m':args.clearance,
              'method':'A* on inflated XY boxes; line-of-sight simplification',
              'limitations':'Geometric kinematic preview only; no learned policy, PID, wind or flight dynamics.'}
     args.output.parent.mkdir(parents=True,exist_ok=True)

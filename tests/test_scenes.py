@@ -38,3 +38,14 @@ def test_json_cli_metadata_and_no_overwrite(tmp_path):
     assert data['clearance_m']==.4
     assert len(data['route_xy_m'])>2
     with pytest.raises(SystemExit): main(['--output',str(target)])
+
+
+@pytest.mark.parametrize('family',['grove','yard','slalom'])
+def test_distinct_families_and_seed_sets(family):
+    for seed in (0,42,1000,1001):
+        scene=generate_scene(seed,family)
+        assert scene==generate_scene(seed,family)
+        assert scene!=generate_scene(seed+10000,family)
+        route=plan_route(scene)
+        assert all(segment_clear(a,b,scene,.4) for a,b in zip(route,route[1:]))
+    assert len({generate_scene(42,name).obstacles for name in ('grove','yard','slalom')})==3

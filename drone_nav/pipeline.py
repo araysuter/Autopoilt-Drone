@@ -6,12 +6,16 @@ from pathlib import Path
 import time
 import numpy as np
 from .sim import VisualDroneEnv
+from .environments import ENVIRONMENTS, environment_family, environment_pool, scene_version
+
+SIMULATOR_DEPENDENCY_COMMIT = 'a8c238c21c7586ee1735bafb358a4d5637402f14'
 
 
 def collect(output: Path, start_seed: int, episodes: int, max_steps: int,
             initial_position_jitter=0., initial_yaw_jitter=0., action_noise=0.,
             policy: Path | None = None, teacher_probability=.5, device='cpu',
-            max_seconds: float | None = None):
+            max_seconds: float | None = None, environment='wall'):
+    version = scene_version(environment)
     if output.suffix != ".npz":
         raise ValueError("dataset output must end in .npz")
     if output.exists():
@@ -31,11 +35,12 @@ def collect(output: Path, start_seed: int, episodes: int, max_steps: int,
     rows = {k: [] for k in ('frames','state','actions','scene_seeds','timestamps','frame_times','episode_steps')}
     summaries = []
     started = time.monotonic()
-    with VisualDroneEnv(max_steps=max_steps, initial_position_jitter=initial_position_jitter,
-                        initial_yaw_jitter=initial_yaw_jitter) as env:
+    with environment_pool(environment, max_steps=max_steps, initial_position_jitter=initial_position_jitter,
+                          initial_yaw_jitter=initial_yaw_jitter) as env_for_seed:
         for seed in range(start_seed, start_seed + episodes):
             if summaries and max_seconds and time.monotonic()-started >= max_seconds:
                 break
+            env = env_for_seed(seed)
             obs = env.reset(seed)
             rng = np.random.default_rng(seed + 1000000)
             for step in range(max_steps):
@@ -57,7 +62,9 @@ def collect(output: Path, start_seed: int, episodes: int, max_steps: int,
                 obs, _, terminated, truncated, info = env.step(executed)
                 budget_expired = bool(max_seconds and time.monotonic()-started >= max_seconds)
                 if terminated or truncated or budget_expired:
-                    summaries.append({'seed':seed,'collection_budget_expired':budget_expired, **info})
+                    summaries.append({'seed':seed,'environment':environment,
+                        'family':environment_family(environment,seed),
+                        'collection_budget_expired':budget_expired, **info})
                     print(json.dumps(summaries[-1]), flush=True)
                     break
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -73,11 +80,15 @@ def collect(output: Path, start_seed: int, episodes: int, max_steps: int,
         'start_seed':start_seed, 'requested_episodes':episodes, 'episodes':len(summaries),
         'samples':len(rows['actions']), 'collection_seconds':time.monotonic()-started,
         'max_steps':max_steps, 'policy_hz':20, 'physics_hz':240, 'jpeg_quality':75,
-        'altitude_bounds_m':[.5,1.5], 'scene_version':'wall-attached-v2-stateless-teacher',
+        'altitude_bounds_m':[.5,1.5], 'scene_version':version,
+        'environment':environment, 'environment_families':sorted({r['family'] for r in summaries}),
         'initial_position_jitter':initial_position_jitter, 'initial_yaw_jitter':initial_yaw_jitter,
         'executed_action_noise_std':action_noise, 'rollout_policy':str(policy) if policy else None,
         'teacher_probability':teacher_probability if policy else 1.,
-        'simulator_commit':'a8c238c21c7586ee1735bafb358a4d5637402f14',
+        # Keep the legacy key while clarifying that this is the upstream physics
+        # dependency revision; scene_version identifies our environment geometry.
+        'simulator_commit':SIMULATOR_DEPENDENCY_COMMIT,
+        'simulator_dependency_commit':SIMULATOR_DEPENDENCY_COMMIT,
         'observation_time':'before command; latest frame and state at same simulator time',
         'state':'goal-relative xyz, world velocity xyz, roll/pitch/yaw, world angular velocity xyz, altitude',
         'actions':'privileged teacher world vx/vy/vz m/s and yaw rate rad/s, even during student/noisy rollout',
@@ -88,7 +99,8 @@ def collect(output: Path, start_seed: int, episodes: int, max_steps: int,
 
 def evaluate(checkpoint: Path | None, start_seed: int, episodes: int,
              max_steps: int, output: Path, device='cpu', teacher=False,
-             initial_position_jitter=0., initial_yaw_jitter=0.):
+             initial_position_jitter=0., initial_yaw_jitter=0., environment='wall'):
+    version = scene_version(environment)
     import torch
     from .model import NavigationPolicy, load_policy_state
     torch.set_num_threads(2)
@@ -104,17 +116,20 @@ def evaluate(checkpoint: Path | None, start_seed: int, episodes: int,
     # A donor video from a different held-out scene destroys current visual alignment.
     donors = []
     if not teacher:
-        with VisualDroneEnv(max_steps=max_steps) as donor:
-            obs = donor.reset(start_seed + 100000)
+        with environment_pool(environment, max_steps=max_steps) as donor_for_seed:
+            donor_seed = start_seed + 100000
+            donor = donor_for_seed(donor_seed)
+            obs = donor.reset(donor_seed)
             for _ in range(max_steps):
                 donors.append(obs['frames'].copy())
                 obs, _, term, trunc, _ = donor.step(donor.teacher_action())
                 if term or trunc:
                     break
-    with VisualDroneEnv(max_steps=max_steps, initial_position_jitter=initial_position_jitter,
-                        initial_yaw_jitter=initial_yaw_jitter) as env:
+    with environment_pool(environment, max_steps=max_steps, initial_position_jitter=initial_position_jitter,
+                          initial_yaw_jitter=initial_yaw_jitter) as env_for_seed:
         for mode in modes:
             for seed in range(start_seed, start_seed + episodes):
+                env = env_for_seed(seed)
                 obs = env.reset(seed)
                 violations = 0
                 for step in range(max_steps):
@@ -133,17 +148,28 @@ def evaluate(checkpoint: Path | None, start_seed: int, episodes: int,
                     obs, _, term, trunc, info = env.step(action)
                     violations += int(not .5 <= obs['state'][-1] <= 1.5)
                     if term or trunc:
-                        records.append({'mode':mode,'seed':seed,'altitude_violation_steps':violations,**info})
+                        records.append({'mode':mode,'seed':seed,'environment':environment,
+                            'family':environment_family(environment,seed),
+                            'altitude_violation_steps':violations,**info})
                         print(json.dumps(records[-1]),flush=True)
                         break
-    summary = {}
-    for mode in modes:
-        subset = [r for r in records if r['mode']==mode]
-        summary[mode] = {key:float(np.mean([r[key] for r in subset])) for key in
+    def summarize(subset):
+        return {key:float(np.mean([r[key] for r in subset])) for key in
             ('success','collision','out_of_bounds','distance','altitude_violation_steps','simulation_time')}
+    summary = {mode:summarize([r for r in records if r['mode']==mode]) for mode in modes}
+    families = sorted({r['family'] for r in records})
+    summary_by_family = {
+        family:{mode:summarize([r for r in records if r['family']==family and r['mode']==mode])
+                for mode in modes}
+        for family in families}
     result = {'checkpoint':str(checkpoint) if checkpoint else None,'start_seed':start_seed,
+        'environment':environment, 'environment_families':families,
+        'scene_version':version,
+        'simulator_dependency_commit':SIMULATOR_DEPENDENCY_COMMIT,
+        'evaluation_kind':'simulator_teacher_preview' if teacher else 'simulator_learned_policy_replay',
         'episodes_per_mode':episodes, 'initial_position_jitter':initial_position_jitter,
-        'initial_yaw_jitter':initial_yaw_jitter,'summary':summary,'episodes':records,
+        'initial_yaw_jitter':initial_yaw_jitter,'summary':summary,
+        'summary_by_family':summary_by_family,'episodes':records,
         'limits':'Small idealized static benchmark; ablation differences alone do not certify real-world navigation.'}
     output.parent.mkdir(parents=True,exist_ok=True)
     output.write_text(json.dumps(result,indent=2)+'\n')
@@ -209,6 +235,7 @@ def main(argv=None):
     c.add_argument('--teacher-probability',type=float,default=.5)
     c.add_argument('--device',choices=('cpu','cuda','mps'),default='cpu')
     c.add_argument('--max-seconds',type=float)
+    c.add_argument('--environment',choices=ENVIRONMENTS,default='wall')
     e=sub.add_parser('evaluate')
     e.add_argument('--checkpoint',type=Path)
     e.add_argument('--teacher',action='store_true')
@@ -219,6 +246,7 @@ def main(argv=None):
     e.add_argument('--max-steps',type=int,default=400)
     e.add_argument('--device',choices=('cpu','cuda','mps'),default='cpu')
     e.add_argument('--output',type=Path,required=True)
+    e.add_argument('--environment',choices=ENVIRONMENTS,default='wall')
     s=sub.add_parser('smoke')
     s.add_argument('--output',type=Path,default=Path('artifacts/smoke.json'))
     args=vars(parser.parse_args(argv)); command=args.pop('command')

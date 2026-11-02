@@ -54,6 +54,49 @@ Local and Studio `drone_nav/sim.py` matched SHA-256
    native GPU camera alternatives with sustained end-to-end collection and policy
    quality measurements before choosing an engine migration.
 
+## Larger batch benchmark, same Studio and date
+
+A fresh synthetic FP32 benchmark of the current 80,428-parameter policy measured
+complete training steps: CPU-resident uint8 frames/state/actions copied to MPS,
+forward, MSE, one finite loss scalar read, backward, and Adam at learning rate
+0.0003. Each batch started from identical model weights with a fresh optimizer;
+five warmup steps preceded 30 measured steps. MPS was explicitly synchronized
+around every timed step, and CPU fallback was refused.
+
+| Batch | Samples/s | Median step |
+| ---: | ---: | ---: |
+| 64 | 16,095 | 3.89 ms |
+| 128 | 24,821 | 5.15 ms |
+| 256 | 30,908 | 8.08 ms |
+| 512 | 37,196 | 13.74 ms |
+| 1024 | 39,767 | 25.59 ms |
+
+**1024 is the fastest tested throughput candidate**, about 2.47 times batch64.
+Batch512 delivers 93.5% of batch1024 throughput with half as many samples per
+optimizer update. A preceding ten-step sweep showed the same ranking. These are
+short synthetic measurements, not a sustained real-dataset training run. Dataset
+indexing, evaluation and checkpoint overhead were excluded. GPU utilization was
+not sampled; higher samples/s does not establish a particular utilization level.
+
+End-step Metal driver allocation was about 1.1 GB through batch512 and 2.18 GB at
+batch1024; the reported recommended maximum was 55.7 GB. These are **not peak
+memory measurements**. The 30-step sweep completed in 3.37 seconds including setup.
+
+Use batch1024 as the next throughput experiment candidate with a fresh run ID;
+validate policy success/collision rates against the batch64 baseline before
+selecting it. Larger batches change update counts and optimization behavior.
+This benchmark establishes no accuracy equivalence and no automatic learning
+rate scaling rule. A larger future model needs its own batch sweep.
+
+```sh
+.venv/bin/python scripts/benchmark-batches.py --iterations 30 --max-seconds 90
+```
+
+The script generates synthetic inputs locally, writes only JSON to stdout, and
+never loads or saves checkpoints or datasets. Batch sizes are capped at 1024,
+measured iterations at 30, and the loop time budget at 90 seconds (checked between
+steps). It requires MPS and does not change existing training runs.
+
 ## Reproduce
 
 From the Studio checkout with simulator dependencies installed:

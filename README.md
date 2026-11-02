@@ -8,13 +8,13 @@ Simulator-first visual waypoint navigation, developed and trained on the Mac Stu
 | --- | --- |
 | Flight simulation | Python interface to PyBullet native physics and CPU camera rendering; 240 Hz physics/PID |
 | Trained baseline | 80,428-parameter CNN, four 96×96 RGB frames plus 13 state values, 20 Hz velocity/yaw-rate output |
-| New outdoor scenes | Seeded trees, poles, boxes and gaps with geometric routes and PNG/MP4 previews |
+| Outdoor environments | Grove, yard and slalom families with seeded obstacles, physical expert rollouts and mixed-family collection/evaluation |
 | Training | PyTorch MPS on the Mac Studio; imitation learning, checkpoints and NAS copies |
 | Local dashboard | Read-only Python HTTP server, run/epoch/loss/evaluation views, Tailscale-only launch option |
 | Optional cloud dashboard | Existing owner-private Sites dashboard source in `dashboard/` |
 | Optional off-site backup | Selected completed-run artifacts to an existing private Hugging Face bucket |
 
-**The outdoor previews are expert-planned geometry previews, not learned flights.** The current trained model still uses the simple wall environment. The proposed MobileNetV3 planner, 10–20 Hz planning / 80 Hz tracking split, richer physical training environment and fisheye experiments are the next phase, not implemented capabilities.
+**The saved trained model is still the small wall baseline.** Outdoor physics, expert demonstrations and mixed-family training/evaluation plumbing are implemented; successful expert rollouts do not establish learned outdoor navigation. The proposed MobileNetV3 planner, 10–20 Hz planning / 80 Hz tracking split and fisheye experiments remain the next phase.
 
 ## Run on the Mac Studio
 
@@ -39,7 +39,13 @@ bash scripts/studio-start.sh status
 bash scripts/studio-start.sh train
 ```
 
-Training uses a new run id, explicit MPS, a required mounted NAS and a four-hour soft cap. It may finish much sooner. This launch trains the **existing wall baseline**, not the proposed MobileNet/outdoor model. [Studio operations](docs/STUDIO.md) explains tmux, logs, stopping, checkpointing and stage resume.
+Training uses a new run id, explicit MPS, a required mounted NAS and a four-hour soft cap. It may finish much sooner. The default launch trains the **existing wall baseline**. Main runs start at batch 512, a measured throughput candidate whose policy quality must be checked; preflight uses batch 64. To collect and train across the three outdoor families, use a fresh run:
+
+```bash
+DRONE_ENVIRONMENT=mixed DRONE_BATCH_SIZE=512 bash scripts/studio-start.sh train
+```
+
+This still trains the current small CNN, not the proposed MobileNet planner. Outdoor defaults use 12 initial, 6 validation and 12 corrective episodes, at most 1200 steps per episode, with disjoint seed ranges. [Studio operations](docs/STUDIO.md) explains tmux, logs, stopping, checkpointing and stage resume.
 
 ## Explore richer scenes
 
@@ -48,7 +54,7 @@ Training uses a new run id, explicit MPS, a required mounted NAS and a four-hour
 .venv/bin/python -m drone_nav.scenes --seed 43 --output outputs/outdoor-43.json
 ```
 
-For optional videos install `requirements-video.txt` on the Studio and use an `.mp4` output. [Scene documentation](docs/SIMULATION.md) explains geometry, clearance, reproducibility and the remaining physics/training integration. The simulator is not Unreal Engine or browser JavaScript. HTML/JavaScript displays metrics; PyBullet runs the simulation on the Studio.
+For optional videos install `requirements-video.txt` on the Studio and use an `.mp4` output. [Scene documentation](docs/SIMULATION.md) explains geometry, clearance, reproducibility and physical expert evaluation. Geometric PNG/MP4 previews are distinct from actual physical rollouts. The simulator is not Unreal Engine or browser JavaScript. HTML/JavaScript displays metrics; PyBullet runs the simulation on the Studio.
 
 ## Storage and backups
 
@@ -65,6 +71,7 @@ Never commit credentials, raw datasets, checkpoint binaries or generated videos.
 .venv/bin/python -m pytest -q
 .venv/bin/python -m drone_nav smoke
 .venv/bin/python scripts/profile-simulation.py --steps 100
+.venv/bin/python scripts/benchmark-batches.py
 ```
 
 Training remains on the Studio. CPU tests can run elsewhere, but passing tests or rendering a preview does not establish learned outdoor flight. Preserve old checkpoint contracts and compare new policies on held-out scenes.

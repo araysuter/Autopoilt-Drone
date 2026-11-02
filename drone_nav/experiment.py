@@ -34,6 +34,7 @@ def main(argv=None) -> int:
     parser.add_argument('--allow-local-smoke', action='store_true')
     parser.add_argument('--device', choices=('cpu', 'cuda', 'mps'), default='mps')
     parser.add_argument('--max-seconds', type=float, default=14400)
+    parser.add_argument('--batch-size', type=int, default=64)
     parser.add_argument('--train-episodes', type=int, default=64)
     parser.add_argument('--validation-episodes', type=int, default=16)
     parser.add_argument('--correction-episodes', type=int, default=64)
@@ -43,11 +44,12 @@ def main(argv=None) -> int:
     parser.add_argument('--eval-episodes', type=int, default=20)
     parser.add_argument('--eval-start-seed', type=int, default=30000)
     parser.add_argument('--max-steps', type=int, default=400)
+    parser.add_argument('--environment', choices=('wall', 'grove', 'yard', 'slalom', 'mixed'), default='wall')
     args = parser.parse_args(argv)
     if min(args.max_seconds, args.train_episodes, args.validation_episodes,
            args.correction_episodes, args.warm_epochs, args.final_epochs,
-           args.eval_episodes, args.selection_episodes, args.max_steps) <= 0:
-        parser.error('All duration, episode, epoch and step limits must be positive')
+           args.eval_episodes, args.selection_episodes, args.max_steps, args.batch_size) <= 0:
+        parser.error('All duration, episode, epoch, step and batch-size limits must be positive')
     if args.nas_root is None and not args.allow_local_smoke:
         parser.error('--nas-root is required; only explicit --allow-local-smoke permits local storage')
     if args.allow_local_smoke and args.max_seconds > 600:
@@ -129,7 +131,7 @@ def main(argv=None) -> int:
 
     def collect(name, seed, episodes, policy=None):
         nonlocal collection_remaining
-        command = ['collect', '--output', str(run / f'{name}.npz'), '--start-seed', str(seed),
+        command = ['collect', '--environment', args.environment, '--output', str(run / f'{name}.npz'), '--start-seed', str(seed),
                    '--episodes', str(episodes), '--max-steps', str(args.max_steps),
                    '--initial-position-jitter', '.2', '--initial-yaw-jitter', '.15',
                    '--action-noise', '.08', '--device', args.device]
@@ -142,7 +144,7 @@ def main(argv=None) -> int:
 
     def train(name, dataset, epochs, budget, initialize=None):
         command = ['train', '--dataset', str(dataset), '--eval-dataset', str(run / 'validation.npz'),
-                   '--run-dir', str(run / name), '--epochs', str(epochs), '--batch-size', '64',
+                   '--run-dir', str(run / name), '--epochs', str(epochs), '--batch-size', str(args.batch_size),
                    '--learning-rate', '.0003', '--device', args.device, '--patience', '15',
                    '--checkpoint-seconds', '60', '--max-seconds', str(max(.01, budget - 5))]
         if initialize:
@@ -162,7 +164,7 @@ def main(argv=None) -> int:
         collect('validation', 1000, args.validation_episodes)
         remaining = deadline - time.monotonic() - evaluation_reserve
         warm = train('warm', run / 'initial.npz', args.warm_epochs, min(3000., remaining * .35))
-        phase('warm-development', ['evaluate', '--checkpoint', str(warm), '--start-seed', '10000',
+        phase('warm-development', ['evaluate', '--environment', args.environment, '--checkpoint', str(warm), '--start-seed', '10000',
                 '--episodes', str(args.selection_episodes), '--max-steps', str(args.max_steps),
                 '--device', args.device, '--initial-position-jitter', '.2', '--initial-yaw-jitter', '.15',
                 '--output', str(run / 'warm-development.json')],
@@ -174,7 +176,7 @@ def main(argv=None) -> int:
                                  'elapsed_seconds': time.monotonic() - merge_started})
         best = train('final', run / 'combined.npz', args.final_epochs,
                      deadline - time.monotonic() - evaluation_reserve, warm)
-        phase('final-development', ['evaluate', '--checkpoint', str(best), '--start-seed', '10000',
+        phase('final-development', ['evaluate', '--environment', args.environment, '--checkpoint', str(best), '--start-seed', '10000',
                 '--episodes', str(args.selection_episodes), '--max-steps', str(args.max_steps),
                 '--device', args.device, '--initial-position-jitter', '.2', '--initial-yaw-jitter', '.15',
                 '--output', str(run / 'final-development.json')],
@@ -188,7 +190,7 @@ def main(argv=None) -> int:
         (run / 'selection.json').write_text(json.dumps(selection,indent=2)+'\n')
         status['selection']=selection
         write_status()
-        phase('evaluation', ['evaluate', '--checkpoint', str(selected), '--start-seed', str(args.eval_start_seed),
+        phase('evaluation', ['evaluate', '--environment', args.environment, '--checkpoint', str(selected), '--start-seed', str(args.eval_start_seed),
                             '--episodes', str(args.eval_episodes), '--max-steps', str(args.max_steps),
                             '--device', args.device, '--initial-position-jitter', '.2', '--initial-yaw-jitter', '.15',
                             '--output', str(run / 'evaluation.json')],

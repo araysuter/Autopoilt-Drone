@@ -56,7 +56,7 @@ start_session() {
     printf 'Session already exists: %s\nAttach: tmux attach -t %s\n' "$session" "$session"
     return
   fi
-  printf -v worker '%q ' /usr/bin/env "DRONE_NAS_ROOT=$NAS_ROOT" "DRONE_MAX_SECONDS=${DRONE_MAX_SECONDS:-14400}" "DRONE_DASHBOARD_HOST=${DRONE_DASHBOARD_HOST:-}" "DRONE_DASHBOARD_PORT=$PORT" /bin/bash "$ROOT/scripts/studio-start.sh" "$@"
+  printf -v worker '%q ' /usr/bin/env "DRONE_NAS_ROOT=$NAS_ROOT" "DRONE_MAX_SECONDS=${DRONE_MAX_SECONDS:-14400}" "DRONE_BATCH_SIZE=${DRONE_BATCH_SIZE:-512}" "DRONE_ENVIRONMENT=${DRONE_ENVIRONMENT:-wall}" "DRONE_MAX_STEPS=${DRONE_MAX_STEPS:-}" "DRONE_DASHBOARD_HOST=${DRONE_DASHBOARD_HOST:-}" "DRONE_DASHBOARD_PORT=$PORT" /bin/bash "$ROOT/scripts/studio-start.sh" "$@"
   # Capture the actual pane ID: user base-index settings need not start at zero.
   # The placeholder keeps the pane alive while its retention option is installed.
   pane="$(tmux new-session -d -P -F '#{pane_id}' -s "$session" -c "$ROOT" 'sleep 30')"
@@ -111,15 +111,21 @@ PY
     mkdir -p "$ROOT/.runtime/matplotlib" "$ROOT/.runtime/cache"
     export MPLCONFIGDIR="$ROOT/.runtime/matplotlib" XDG_CACHE_HOME="$ROOT/.runtime/cache"
     MODE="${2:?}"; RUN_ID="${3:?}"
+    ENVIRONMENT="${DRONE_ENVIRONMENT:-wall}"
+    case "$ENVIRONMENT" in
+      wall) TRAIN_EPISODES=64; VALIDATION_EPISODES=16; CORRECTION_EPISODES=64; DEFAULT_STEPS=400 ;;
+      grove|yard|slalom|mixed) TRAIN_EPISODES=12; VALIDATION_EPISODES=6; CORRECTION_EPISODES=12; DEFAULT_STEPS=1200 ;;
+      *) fail "Unknown DRONE_ENVIRONMENT: $ENVIRONMENT" ;;
+    esac
     if [[ "$MODE" == preflight ]]; then
-      ARGS=(--max-seconds 180 --train-episodes 4 --validation-episodes 2 --correction-episodes 4 --warm-epochs 3 --final-epochs 3 --selection-episodes 2 --eval-episodes 2)
+      ARGS=(--batch-size 64 --max-seconds 180 --train-episodes 4 --validation-episodes 2 --correction-episodes 4 --warm-epochs 3 --final-epochs 3 --selection-episodes 2 --eval-episodes 2)
     else
-      ARGS=(--max-seconds "${DRONE_MAX_SECONDS:-14400}" --train-episodes 64 --validation-episodes 16 --correction-episodes 64 --warm-epochs 60 --final-epochs 160 --selection-episodes 10 --eval-episodes 20 --eval-start-seed 30000)
+      ARGS=(--batch-size "${DRONE_BATCH_SIZE:-512}" --max-seconds "${DRONE_MAX_SECONDS:-14400}" --train-episodes "$TRAIN_EPISODES" --validation-episodes "$VALIDATION_EPISODES" --correction-episodes "$CORRECTION_EPISODES" --warm-epochs 60 --final-epochs 160 --selection-episodes 10 --eval-episodes 20 --eval-start-seed 30000)
     fi
-    exec "$PYTHON" -u -m drone_nav experiment --run-dir "$ROOT/runs/$RUN_ID" --nas-root "$NAS_ROOT" --device mps "${ARGS[@]}"
+    exec "$PYTHON" -u -m drone_nav experiment --run-dir "$ROOT/runs/$RUN_ID" --nas-root "$NAS_ROOT" --device mps --environment "$ENVIRONMENT" --max-steps "${DRONE_MAX_STEPS:-$DEFAULT_STEPS}" "${ARGS[@]}"
     ;;
   help|-h|--help)
-    printf '%s\n' 'Usage: bash scripts/studio-start.sh dashboard|train [run-id]|preflight [run-id]|check|status' 'Settings: DRONE_NAS_ROOT, DRONE_MAX_SECONDS (train only), DRONE_DASHBOARD_HOST, DRONE_DASHBOARD_PORT'
+    printf '%s\n' 'Usage: bash scripts/studio-start.sh dashboard|train [run-id]|preflight [run-id]|check|status' 'Settings: DRONE_NAS_ROOT, DRONE_MAX_SECONDS and DRONE_BATCH_SIZE (train only), DRONE_ENVIRONMENT, DRONE_MAX_STEPS, DRONE_DASHBOARD_HOST, DRONE_DASHBOARD_PORT'
     ;;
   *) fail "Unknown action: $1 (use --help)" ;;
 esac
