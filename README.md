@@ -14,7 +14,9 @@ Simulator-first visual waypoint navigation, developed and trained on the Mac Stu
 | Optional cloud dashboard | Existing owner-private Sites dashboard source in `dashboard/` |
 | Optional off-site backup | Selected completed-run artifacts to an existing private Hugging Face bucket |
 
-**The saved trained model is still the small wall baseline.** Outdoor physics, expert demonstrations and mixed-family training/evaluation plumbing are implemented; successful expert rollouts do not establish learned outdoor navigation. The proposed MobileNetV3 planner, 10–20 Hz planning / 80 Hz tracking split and fisheye experiments remain the next phase.
+The small wall baseline is preserved. A separate **4,949,817-parameter MobileNetV3-Large waypoint planner** now supports 224×224 RGB, 13 telemetry values, 10 Hz planning, 80 Hz mathematical tracking and 240 Hz physics/PID. Its trainer, physical demonstrations and held-out evaluator are implemented. Successful expert rollouts and low imitation loss do not establish learned outdoor navigation; inspect learned-policy evaluation separately. Fisheye experiments remain future work.
+
+See [MobileNet planner operations](docs/MOBILENET.md) for the new dataset, training and checkpoint contract.
 
 ## Run on the Mac Studio
 
@@ -45,7 +47,7 @@ Training uses a new run id, explicit MPS, a required mounted NAS and a four-hour
 DRONE_ENVIRONMENT=mixed DRONE_BATCH_SIZE=512 bash scripts/studio-start.sh train
 ```
 
-This still trains the current small CNN, not the proposed MobileNet planner. Outdoor defaults use 12 initial, 6 validation and 12 corrective episodes, at most 1200 steps per episode, with disjoint seed ranges. [Studio operations](docs/STUDIO.md) explains tmux, logs, stopping, checkpointing and stage resume.
+This launcher trains the small CNN. Use the separate MobileNet commands linked above for waypoint planning. Outdoor baseline defaults use 12 initial, 6 validation and 12 corrective episodes, at most 1200 steps per episode, with disjoint seed ranges. [Studio operations](docs/STUDIO.md) explains tmux, logs, stopping, checkpointing and stage resume.
 
 ## Explore richer scenes
 
