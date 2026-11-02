@@ -45,6 +45,7 @@ def main(argv=None) -> int:
     parser.add_argument("--train-data", type=Path)
     parser.add_argument("--val-data", type=Path)
     parser.add_argument("--data-residency", choices=("ram", "compressed-ram"), default="compressed-ram")
+    parser.add_argument("--exclude-failed-experts", action="store_true")
     parser.add_argument("--max-resident-gib", type=float)
     parser.add_argument("--memory-reserve-gib", type=float, default=12)
     parser.add_argument("--model-memory-reserve-gib", type=float, default=8)
@@ -59,6 +60,8 @@ def main(argv=None) -> int:
         parser.error("ascending unique batches 1..1536; warmup 0..10; iterations 1..20; time 1..1800s; threads 1..20; reserve 8..64 GiB")
     if bool(args.train_data) != bool(args.val_data):
         parser.error("Actual-data benchmarks require both --train-data and --val-data")
+    if args.exclude_failed_experts and not args.train_data:
+        parser.error("--exclude-failed-experts requires actual --train-data and --val-data")
     if args.output and args.output.exists():
         parser.error("Choose a new --output report path")
     import torch
@@ -111,6 +114,14 @@ def main(argv=None) -> int:
                          "raw_estimated_bytes": raw_bytes, "combined_ceiling_bytes": budget,
                          "train_samples": len(train_data), "validation_samples": len(val_data),
                          "train_manifest_sha256": train_data.manifest_hash, "validation_manifest_sha256": val_data.manifest_hash}
+            if args.exclude_failed_experts:
+                from drone_nav.data_selection import select_pair
+                train_data, val_data = select_pair(train_data, val_data)
+                residency.update(selection={"train": train_data.selection, "validation": val_data.selection},
+                                 train_samples=len(train_data), validation_samples=len(val_data),
+                                 resident_bytes=train_data.resident_bytes + val_data.resident_bytes)
+                if residency["resident_bytes"] > budget:
+                    raise MemoryGuardError("Resident data plus selection index exceeds the combined data ceiling")
         # Alternate phases so a short deadline still measures both at small batches.
         for batch in args.batches:
             for phase in args.phases:
@@ -237,6 +248,10 @@ def main(argv=None) -> int:
         "throughput_recommendation": throughput_recommendation(results, args.phases),
         "note": "Actual resident mode retains both training and validation data in RAM and times randomized training batch assembly/decode, copies, forward, finite checks, backward, clipping, AdamW and MPS synchronization. Host safety probes are outside timed steps. Memory maxima are observations at allocation stages, not guaranteed instantaneous peaks. Cooperative stops cannot interrupt an in-flight MPS operation. Existing swap is baseline only; growth stops testing. Batch selection does not change training or learning rates.",
     }
+    if args.exclude_failed_experts:
+        report["identity"] = {"exclude_failed_experts": True, "data_selection": residency.get("selection"),
+                              "train_manifest_sha256": residency.get("train_manifest_sha256"),
+                              "validation_manifest_sha256": residency.get("validation_manifest_sha256")}
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         atomic_json(args.output, report)

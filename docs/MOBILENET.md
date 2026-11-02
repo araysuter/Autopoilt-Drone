@@ -45,3 +45,28 @@ To resume, repeat the exact training configuration and add `--resume runs/studio
 Use held-out seeds (development: 20000 onward; final: 30000 onward), all three scene families, and the selected checkpoint. Export an actual learned-policy camera/spectator replay with `--video`. Reports record checkpoint hashes, scene identities, success/collision metrics and whether evaluation finished. Keep teacher previews distinct from learned-policy videos. Run blank/shuffled-image comparisons separately to test reliance on vision.
 
 Completed, evaluated runs can be backed up with `scripts/backup-hf.py`; its default is a dry run. Root planner checkpoints require a complete evaluation matching the exact selected checkpoint hash. Keep datasets, checkpoints, credentials and generated videos out of Git.
+
+## Larger, versioned dataset
+
+The separate `diverse20-v1` suite adds 20 named physical layouts, seeded obstacle colors, sizes and ordering, and varied start/goal positions. All retain the same 224px/10 Hz observation and waypoint tensor contract. Legacy `outdoor-v1` datasets and checkpoints remain supported.
+
+```bash
+.venv/bin/python -m drone_nav.planner_data \
+  --suite diverse20-v1 --split train --start-seed 100000 \
+  --episodes 500 --workers 4 --corrective-episodes 100 \
+  --correction-checkpoint runs/studio-mobilenet-001/best.pt \
+  --teacher-probability .75 --output data/diverse20-train-500
+.venv/bin/python -m drone_nav.planner_data \
+  --suite diverse20-v1 --split validation --start-seed 200000 \
+  --episodes 100 --workers 4 --output data/diverse20-validation-100
+```
+
+The first 400 training flights follow the expert; the final 100 mix expert and prior-policy behavior, always recording expert labels at the current observation. Corrective-policy inference is on the CPU during collection; learning remains on Studio MPS. Each split is balanced over the 20 layouts. Collection records failures rather than silently replacing them. Use the explicit `--exclude-failed-experts` training/benchmark option to omit failed expert episodes while retaining corrective examples; the original archived dataset remains intact and selection is audited in the run.
+
+Per-episode commits and hashes support `--resume` with identical collection options and source. Do not change the collector sources or checked-out revision until collection is complete or safely resumed.
+
+Compare `scripts/benchmark-planner.py` with both manifests, `--data-residency ram` and `--data-residency compressed-ram`, `--exclude-failed-experts`, and fresh `--output` paths. Both modes hold the full dataset in RAM. The latter uses lossless zlib storage and decodes only each selected batch; no pixels or labels change. Scores include batch preparation, GPU forward/backward and optimization. Choose measured throughput among safe candidates, not batch size alone.
+
+Real training accepts the same explicit residency/selection options. The macOS memory guard keeps an OS reserve and checkpoints/stops on new swap activity, excessive compressor growth or unsafe memory pressure. Existing swap is recorded as baseline. This is monitoring and conservative allocation, not an OS guarantee that no other process can cause swapping. Do not disable macOS swap or stop unrelated workloads implicitly.
+
+Versioned NAS and private bucket archives are documented in [dataset backups](DATASET_BACKUP.md). They retain every collected episode, its exact source arrays and outcome, manifests, and source identity. Future datasets use new content-addressed versions; never overwrite a completed version.

@@ -248,3 +248,44 @@ def test_swap_growth_saves_post_update_cursor_before_stopping(setup, tmp_path, m
     assert status["status"] == "memory_guard"
     assert "swapouts increased" in status["error"]
     assert status["memory"]["latest"]["swapouts"] == 43
+
+
+@pytest.mark.parametrize("mode", ["mmap", "ram", "compressed-ram"])
+def test_explicit_expert_exclusion_audits_actual_counts_and_guards_resume(setup, tmp_path, monkeypatch, mode):
+    from drone_nav.memory_guard import MemoryGuard
+    monkeypatch.setattr(training, "MemoryGuard", lambda **kwargs: MemoryGuard(snapshot_fn=healthy_memory, **kwargs))
+    original_manifests = []
+    for path, failed_seed in zip(setup, (1, 1001)):
+        manifest = json.loads(path.read_text())
+        source = manifest["episodes"][0]
+        source.update(collection_mode="expert", outcome={"success": True})
+        failed = {**source, "seed": failed_seed, "scene_id": f"grove:{failed_seed}", "outcome": {"success": False}}
+        corrective = {**source, "seed": failed_seed + 1, "scene_id": f"grove:{failed_seed + 1}",
+                      "collection_mode": "corrective", "outcome": {"success": False}}
+        manifest["episodes"].extend([failed, corrective])
+        manifest["n"] *= 3
+        path.write_text(json.dumps(manifest))
+        original_manifests.append(path.read_bytes())
+    run = tmp_path / "selected"
+    argv = arguments(setup, run) + ["--data-residency", mode, "--exclude-failed-experts"]
+    assert training.main(argv) == 0
+    checkpoint = read(run)
+    assert checkpoint["identity"]["exclude_failed_experts"] is True
+    audit = checkpoint["identity"]["data_selection"]
+    assert audit["train"]["source_episode_count"] == 3
+    assert audit["train"]["selected_episode_count"] == 2
+    assert audit["train"]["excluded_scene_ids"] == ["grove:1"]
+    assert audit["validation"]["excluded_scene_ids"] == ["grove:1001"]
+    assert checkpoint["train_used_scene_seeds"] == [0, 2]
+    assert checkpoint["train_scene_seeds"] == [0, 1, 2]  # Entire source remains reserved against evaluation leakage.
+    metadata = json.loads((run / "manifest.json").read_text())
+    assert metadata["train_samples"] == metadata["eval_samples"] == 8
+    assert metadata["train_episode_count"] == 2 and metadata["train_scenes"] == ["grove:0", "grove:2"]
+    metrics = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+    assert metrics[0]["data_selection"]["train"]["excluded_sample_count"] == 4
+    assert checkpoint["data_residency"]["selection"] == audit
+    assert all(path.read_bytes() == expected for path, expected in zip(setup, original_manifests))
+    assert training.main(argv + ["--resume", str(run / "latest.pt")]) == 0
+    unfiltered = [item for item in argv if item != "--exclude-failed-experts"]
+    with pytest.raises(ValueError, match="Resume identity differs"):
+        training.main(unfiltered + ["--resume", str(run / "latest.pt")])

@@ -100,6 +100,8 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--nas-root", type=Path)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--exclude-failed-experts", action="store_true",
+                        help="Explicitly exclude failed expert episodes; retain all corrective episodes and original data")
     parser.add_argument("--data-residency", choices=("mmap", "ram", "compressed-ram"), default="mmap")
     parser.add_argument("--max-resident-gib", type=float, help="Combined train/validation resident-data ceiling; never a fallback")
     parser.add_argument("--memory-guard", action="store_true", help="Also monitor macOS memory for the default mmap path")
@@ -168,6 +170,17 @@ def main(argv=None) -> int:
         guard.check(force=True)
         residency.update(raw_estimated_bytes=raw_bytes, combined_ceiling_bytes=budget,
                          resident_bytes=train_data.resident_bytes + val_data.resident_bytes)
+    selection_audit = None
+    if args.exclude_failed_experts:
+        from .data_selection import select_pair
+        train_data, val_data = select_pair(train_data, val_data)
+        selection_audit = {"train": train_data.selection, "validation": val_data.selection}
+        residency["selection"] = selection_audit
+        if args.data_residency != "mmap":
+            residency["resident_bytes"] = train_data.resident_bytes + val_data.resident_bytes
+            if residency["resident_bytes"] > budget:
+                raise MemoryGuardError("Resident data plus selection index exceeds the combined data ceiling")
+    residency.update(train_samples=len(train_data), validation_samples=len(val_data))
     if not len(train_data) or not len(val_data):
         raise ValueError("Training and validation datasets must be nonempty")
     source = source_identity()
@@ -183,6 +196,8 @@ def main(argv=None) -> int:
                 "batch_norm_running_stats": "frozen"}
     if args.data_residency != "mmap":
         identity["data_residency"] = args.data_residency
+    if args.exclude_failed_experts:
+        identity.update(exclude_failed_experts=True, data_selection=selection_audit)
     checkpoint = None
     if args.resume:
         checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False)
@@ -231,8 +246,11 @@ def main(argv=None) -> int:
     atomic_json(run / "config.json", config)
     atomic_json(run / "manifest.json", {"identity": identity, "train_samples": len(train_data),
                                         "eval_samples": len(val_data), "simulator_only": True,
-                                        "train_scenes": [e["scene_id"] for e in train_manifest["episodes"]],
-                                        "validation_scenes": [e["scene_id"] for e in val_manifest["episodes"]]})
+                                        "train_episode_count": len(train_data.manifest["episodes"]),
+                                        "validation_episode_count": len(val_data.manifest["episodes"]),
+                                        "train_scenes": [e["scene_id"] for e in train_data.manifest["episodes"]],
+                                        "validation_scenes": [e["scene_id"] for e in val_data.manifest["episodes"]],
+                                        "data_selection": selection_audit})
     metrics_path = run / "metrics.jsonl"
     # The checkpoint is authoritative after a crash between writing metrics and saving latest.
     if checkpoint and metrics_path.exists():
@@ -287,6 +305,11 @@ def main(argv=None) -> int:
                  "rng_numpy": np.random.get_state(), "rng_torch": torch.get_rng_state(),
                  "rng_mps": torch.mps.get_rng_state() if device.type == "mps" else None}
         value["data_residency"] = residency
+        if selection_audit is not None:
+            value["data_selection"] = selection_audit
+            value.update(train_used_scene_ids=sorted(train_data.scene_ids), validation_used_scene_ids=sorted(val_data.scene_ids),
+                         train_used_scene_seeds=sorted({e["seed"] for e in train_data.manifest["episodes"]}),
+                         validation_used_scene_seeds=sorted({e["seed"] for e in val_data.manifest["episodes"]}))
         if guard:
             value["memory"] = guard.report()
         value.update(environment_metadata=train_manifest.get("environment_metadata", train_manifest.get("environment")),
@@ -380,6 +403,8 @@ def main(argv=None) -> int:
                       "epoch_seconds": duration, "samples_per_second": len(train_data) / max(duration, 1e-9),
                       "cumulative_wall_seconds": elapsed(), "phase": phase, "trainable_parameters": trainable,
                       "batch_size": args.batch_size, "device": device.type, "cpu_threads": args.threads}
+            if selection_audit is not None:
+                metric["data_selection"] = selection_audit
             with metrics_path.open("a") as stream:
                 stream.write(json.dumps(metric, allow_nan=False) + "\n")
                 stream.flush()

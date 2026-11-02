@@ -8,7 +8,7 @@ Simulator-first visual waypoint navigation, developed and trained on the Mac Stu
 | --- | --- |
 | Flight simulation | Python interface to PyBullet native physics and CPU camera rendering; 240 Hz physics/PID |
 | Trained baseline | 80,428-parameter CNN, four 96×96 RGB frames plus 13 state values, 20 Hz velocity/yaw-rate output |
-| Outdoor environments | Grove, yard and slalom families with seeded obstacles, physical expert rollouts and mixed-family collection/evaluation |
+| Outdoor environments | Original grove/yard/slalom plus a versioned 20-layout suite with varied geometry, seeded appearance and corrective demonstrations |
 | Training | PyTorch MPS on the Mac Studio; imitation learning, checkpoints and NAS copies |
 | Local dashboard | Read-only Python HTTP server, run/epoch/loss/evaluation views, Tailscale-only launch option |
 | Optional cloud dashboard | Existing owner-private Sites dashboard source in `dashboard/` |
