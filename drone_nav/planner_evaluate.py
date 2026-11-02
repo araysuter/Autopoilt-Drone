@@ -65,10 +65,34 @@ def validate_checkpoint(saved: dict, expected_settings: dict, seeds: list[int]) 
             'evaluation_scene_seeds': seeds, 'overlap': []}
 
 
-def family_for_seed(environment: str, seed: int) -> str:
-    if environment not in (*FAMILIES, 'mixed'):
-        raise ValueError('Planner evaluation supports grove, yard, slalom, or mixed')
-    return FAMILIES[seed % len(FAMILIES)] if environment == 'mixed' else environment
+def family_for_seed(environment: str, seed: int, suite='outdoor-v1') -> str:
+    if suite == 'outdoor-v1':
+        if environment not in (*FAMILIES, 'mixed'):
+            raise ValueError('Legacy planner evaluation supports grove, yard, slalom, or mixed')
+        return FAMILIES[seed % len(FAMILIES)] if environment == 'mixed' else environment
+    from .scene_suite import scene_family
+    return scene_family(suite, environment, seed)
+
+
+def evaluation_families(suite: str, environment: str) -> tuple[str, ...]:
+    family_for_seed(environment, 0, suite)  # Validate even if the budget expires immediately.
+    if environment != 'mixed':
+        return (environment,)
+    if suite == 'outdoor-v1':
+        return FAMILIES
+    from .scene_suite import scene_families
+    return tuple(scene_families(suite))
+
+
+def checkpoint_suite(saved: dict, requested: str | None = None) -> str:
+    metadata = saved.get('environment_metadata')
+    if not isinstance(metadata, dict):
+        raise ValueError('Checkpoint is missing environment_metadata')
+    recorded = metadata.get('scene_suite', 'outdoor-v1')
+    if requested is not None and requested != recorded:
+        raise ValueError('Requested suite differs from checkpoint scene suite')
+    evaluation_families(recorded, 'mixed')
+    return recorded
 
 
 def summarize(records: list[dict]) -> dict:
@@ -85,7 +109,7 @@ def evaluate_rollouts(predict: Callable | None, *, env_factory: Callable,
                       tracker_factory: Callable, expert: Callable, environment='mixed',
                       start_seed=20000, episodes=6, max_steps=4800, modes=('normal',),
                       teacher=False, max_seconds=None, clock=time.monotonic,
-                      frame_callback=None) -> dict:
+                      frame_callback=None, suite='outdoor-v1') -> dict:
     """Run bounded episodes. Injected factories keep testing independent of torch.
 
     ``predict`` receives only copied ``frame`` and ``state`` arrays. The callback
@@ -99,6 +123,7 @@ def evaluate_rollouts(predict: Callable | None, *, env_factory: Callable,
         raise ValueError('max_seconds must be positive and finite')
     if not teacher and predict is None:
         raise ValueError('A student predictor is required')
+    families = evaluation_families(suite, environment)
     effective_modes = ('teacher',) if teacher else tuple(modes)
     started = clock()
     expired = lambda: max_seconds is not None and clock() - started >= max_seconds
@@ -109,8 +134,11 @@ def evaluate_rollouts(predict: Callable | None, *, env_factory: Callable,
             if expired():
                 stopped = True
                 break
-            family = family_for_seed(environment, seed)
-            with env_factory(family=family, max_steps=max_steps) as env:
+            family = family_for_seed(environment, seed, suite)
+            env_options = {'family': family, 'max_steps': max_steps}
+            if suite != 'outdoor-v1':
+                env_options['suite'] = suite
+            with env_factory(**env_options) as env:
                 if hasattr(env, 'dt') and (not np.isclose(env.dt, 1 / 240) or env.substeps != 3):
                     raise ValueError('Observed physics settings differ from 240 Hz / 3 substeps contract')
                 obs = env.reset(seed)
@@ -169,7 +197,7 @@ def evaluate_rollouts(predict: Callable | None, *, env_factory: Callable,
                             frame_callback(env, obs, action, info)
                         break
                 # Protect JSON serialization against numpy scalars in simulator info.
-                row = {'mode': mode, 'seed': seed, 'family': family, 'complete': complete,
+                row = {'mode': mode, 'seed': seed, 'family': family, 'suite': suite, 'complete': complete,
                        'stop_reason': ('terminal' if terminated else 'episode_time_limit') if complete else 'wall_time_budget',
                        'planner_inferences': inferences, 'altitude_violation_steps': violations,
                        'planner_timestamps': planner_times,
@@ -183,14 +211,20 @@ def evaluate_rollouts(predict: Callable | None, *, env_factory: Callable,
             break
     requested = episodes * len(effective_modes)
     completed = sum(row['complete'] for row in records)
-    families = FAMILIES if environment == 'mixed' else (environment,)
+    coverage = {}
+    for mode in effective_modes:
+        covered = {row['family'] for row in records if row['mode'] == mode and row['complete']}
+        missing = sorted(set(families) - covered)
+        coverage[mode] = {'expected_families': len(families), 'completed_families': len(covered),
+                          'missing_families': missing, 'all_families_evaluated': not missing}
     return {'evaluation_kind': 'simulator_teacher_preview' if teacher else 'simulator_learned_policy_replay',
             'status': 'complete' if completed == requested else 'partial',
             'stop_reason': 'wall_time_budget' if stopped else 'all_requested_episodes_completed',
             'requested_episodes': requested, 'completed_episodes': completed,
             'episodes_per_mode': episodes, 'start_seed': start_seed, 'max_steps': max_steps,
             'max_seconds': max_seconds, 'wall_seconds': clock() - started,
-            'environment': environment, 'environment_families': list(families), 'modes': list(effective_modes),
+            'environment': environment, 'scene_suite': suite, 'environment_families': list(families),
+            'family_coverage': coverage, 'modes': list(effective_modes),
             'summary': {mode: summarize([r for r in records if r['mode'] == mode]) for mode in effective_modes},
             'summary_by_family': {family: {mode: summarize([r for r in records if r['family'] == family and r['mode'] == mode])
                                           for mode in effective_modes} for family in families},
@@ -285,9 +319,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', type=Path)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--environment', choices=(*FAMILIES, 'mixed'), default='mixed')
-    parser.add_argument('--start-seed', type=int, default=20000)
-    parser.add_argument('--episodes', type=int, default=6)
+    parser.add_argument('--environment', default='mixed', help='mixed or a family in the selected scene suite')
+    parser.add_argument('--suite', choices=('outdoor-v1', 'diverse20-v1'),
+                        help='Derived from checkpoint; legacy suite by default for teacher previews')
+    parser.add_argument('--start-seed', type=int, default=None)
+    parser.add_argument('--episodes', type=int, default=None)
     parser.add_argument('--max-steps', type=int, default=4800)
     parser.add_argument('--max-seconds', type=float)
     parser.add_argument('--source-commit', default=None, help='Git commit for uploaded source without .git metadata')
@@ -302,9 +338,10 @@ def main(argv=None):
         parser.error('--checkpoint is required for student evaluation')
     if args.video and not args.teacher and args.modes[0] != 'normal':
         parser.error('--video requires normal as the first mode to record the actual student camera')
-    from .planner_sim import PlannerEnv, WaypointTracker, expert_waypoints, PLANNER_SETTINGS
+    from .planner_sim import PlannerEnv, WaypointTracker, expert_waypoints, planner_settings
     predict = None
     provenance = {}
+    suite = args.suite or 'outdoor-v1'
     if not args.teacher:
         import torch
         if args.device == 'mps':
@@ -317,7 +354,10 @@ def main(argv=None):
         torch.use_deterministic_algorithms(True)
         before = checkpoint_sha256(args.checkpoint)
         saved = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
-        split = validate_checkpoint(saved, PLANNER_SETTINGS, list(range(args.start_seed, args.start_seed + args.episodes)))
+        suite = checkpoint_suite(saved, args.suite)
+        args.start_seed = args.start_seed if args.start_seed is not None else (300000 if suite == 'diverse20-v1' else 20000)
+        args.episodes = args.episodes if args.episodes is not None else (40 if suite == 'diverse20-v1' else 6)
+        split = validate_checkpoint(saved, planner_settings(suite), list(range(args.start_seed, args.start_seed + args.episodes)))
         # Strict checkpoint restoration never asks torchvision for pretrained weights.
         from .planner_model import MobileNetWaypointPlanner, load_planner_state
         model = MobileNetWaypointPlanner(pretrained=False, fine_tune_blocks=saved.get('config', {}).get('fine_tune_blocks', 3)).to(args.device)
@@ -329,12 +369,16 @@ def main(argv=None):
                              torch.from_numpy(state[None]).to(args.device))[0].cpu().numpy()
         provenance = {'checkpoint': str(args.checkpoint), 'checkpoint_sha256': before,
                       'training_source_commit': saved.get('source_commit'), 'held_out_validation': split}
+    args.start_seed = args.start_seed if args.start_seed is not None else (300000 if suite == 'diverse20-v1' else 20000)
+    args.episodes = args.episodes if args.episodes is not None else (40 if suite == 'diverse20-v1' else 6)
+    evaluation_families(suite, args.environment)
+    settings = planner_settings(suite)
     video = EvaluationVideo(args.video, teacher=args.teacher) if args.video else None
     try:
         result = evaluate_rollouts(predict, env_factory=PlannerEnv, tracker_factory=WaypointTracker,
             expert=expert_waypoints, environment=args.environment, start_seed=args.start_seed,
             episodes=args.episodes, max_steps=args.max_steps, modes=args.modes,
-            teacher=args.teacher, max_seconds=args.max_seconds, frame_callback=video)
+            teacher=args.teacher, max_seconds=args.max_seconds, frame_callback=video, suite=suite)
     except BaseException:
         if video:
             video.close(publish=False)
@@ -346,7 +390,7 @@ def main(argv=None):
     result.update(provenance)
     result.update({'created_utc': datetime.now(timezone.utc).isoformat(), 'source_commit': args.source_commit or source_commit(),
         'evaluator_source_sha256': checkpoint_sha256(Path(__file__)),
-        'model_contract': MODEL_CONTRACT, 'environment_metadata': PLANNER_SETTINGS,
+        'model_contract': MODEL_CONTRACT, 'environment_metadata': settings,
         'device': None if args.teacher else args.device, 'checkpoint_unchanged': not args.teacher,
         'physics_and_render': 'CPU PyBullet TinyRenderer; planner inference on declared device'})
     args.output.parent.mkdir(parents=True, exist_ok=True)

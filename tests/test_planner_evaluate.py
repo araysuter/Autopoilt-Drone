@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from drone_nav.planner_evaluate import (MODEL_CONTRACT, evaluate_rollouts,
-    family_for_seed, main, summarize, validate_checkpoint)
+    checkpoint_suite, evaluation_families, family_for_seed, main, summarize, validate_checkpoint)
 
 
 class Tracker:
@@ -170,17 +170,21 @@ def test_observed_cadence_and_camera_alignment_are_checked():
         run(env_factory=WrongTracker, episodes=1)
 
 
-def test_real_physics_cadence_bounded():
+@pytest.mark.parametrize('suite,environment,start_seed', [
+    ('outdoor-v1', 'grove', 20000), ('diverse20-v1', 'mixed', 300000)])
+def test_real_physics_cadence_bounded(suite, environment, start_seed):
     pytest.importorskip('pybullet')
     pytest.importorskip('gym_pybullet_drones')
     from drone_nav.planner_sim import PlannerEnv, WaypointTracker, expert_waypoints
     result = evaluate_rollouts(predict, env_factory=PlannerEnv, tracker_factory=WaypointTracker,
-        expert=expert_waypoints, environment='grove', start_seed=20000, episodes=1, max_steps=9)
+        expert=expert_waypoints, environment=environment, start_seed=start_seed,
+        suite=suite, episodes=1, max_steps=9)
     assert result['status'] == 'complete'
     row = result['episodes'][0]
     assert row['planner_inferences'] == 2
     assert row['steps'] == 9
     assert row['simulation_time'] == pytest.approx(9 / 80)
+    assert row['family'] == family_for_seed(environment, start_seed, suite)
 
 
 def test_optional_video_spectator_does_not_step_or_mutate_simulator(tmp_path):
@@ -208,3 +212,94 @@ def test_optional_video_spectator_does_not_step_or_mutate_simulator(tmp_path):
     assert frames[0].shape == (720, 1280, 3)
     assert metadata['kind'] == 'simulator_teacher_preview'
     assert metadata['frames'] == 1
+
+
+def test_diverse_suite_reports_all_twenty_families_and_keeps_seed_schedule():
+    from drone_nav.scene_suite import scene_families, scene_family
+    class DiverseEnv(Env):
+        def __init__(self, *, suite, **kwargs):
+            assert suite == 'diverse20-v1'
+            super().__init__(**kwargs)
+    result = run(suite='diverse20-v1', env_factory=DiverseEnv,
+                 start_seed=300000, episodes=40, max_steps=1)
+    families = tuple(scene_families('diverse20-v1'))
+    assert len(families) == 20
+    assert result['scene_suite'] == 'diverse20-v1'
+    assert set(result['summary_by_family']) == set(families)
+    assert result['status'] == 'complete'
+    assert result['family_coverage']['normal'] == {
+        'expected_families': 20, 'completed_families': 20,
+        'missing_families': [], 'all_families_evaluated': True}
+    assert all(row['normal']['completed_episodes'] == 2 for row in result['summary_by_family'].values())
+    assert [(row['seed'], row['family']) for row in result['episodes']] == [
+        (seed, scene_family('diverse20-v1', 'mixed', seed)) for seed in range(300000, 300040)]
+
+
+def test_suite_coverage_reports_missing_families_in_bounded_smoke():
+    class DiverseEnv(Env):
+        def __init__(self, *, suite, **kwargs):
+            super().__init__(**kwargs)
+    result = run(suite='diverse20-v1', env_factory=DiverseEnv,
+                 start_seed=300000, episodes=1, max_steps=1)
+    assert result['status'] == 'complete'  # The requested single episode completed.
+    assert result['completed_episodes'] == 1
+    assert result['family_coverage']['normal']['completed_families'] == 1
+    assert len(result['family_coverage']['normal']['missing_families']) == 19
+    assert result['family_coverage']['normal']['all_families_evaluated'] is False
+    assert len(result['summary_by_family']) == 20
+
+
+def test_checkpoint_suite_derived_and_explicit_mismatch_rejected():
+    legacy = {'environment_metadata': {'scene_version': 'outdoor-v1'}}
+    diverse = {'environment_metadata': {'scene_version': 'diverse20-v1', 'scene_suite': 'diverse20-v1'}}
+    assert checkpoint_suite(legacy) == 'outdoor-v1'
+    assert checkpoint_suite(diverse) == 'diverse20-v1'
+    with pytest.raises(ValueError, match='differs from checkpoint'):
+        checkpoint_suite(diverse, 'outdoor-v1')
+    with pytest.raises(ValueError, match='differs from checkpoint'):
+        checkpoint_suite(legacy, 'diverse20-v1')
+    assert len(evaluation_families('outdoor-v1', 'mixed')) == 3
+    assert len(evaluation_families('diverse20-v1', 'mixed')) == 20
+
+
+@pytest.mark.parametrize('suite,start_seed,episodes,family_count', [
+    ('outdoor-v1', 20000, 6, 3), ('diverse20-v1', 300000, 40, 20)])
+def test_cli_derives_suite_defaults_without_torchvision(tmp_path, suite, start_seed, episodes, family_count):
+    import torch
+    from drone_nav.planner_sim import planner_settings
+    settings = planner_settings(suite)
+    saved = {'model_contract': MODEL_CONTRACT, 'environment_metadata': settings,
+             'train_scene_seeds': [100000], 'validation_scene_seeds': [200000],
+             'config': {'fine_tune_blocks': 3}}
+    checkpoint = tmp_path / 'best.pt'
+    output = tmp_path / 'evaluation.json'
+    torch.save(saved, checkpoint)
+    received = []
+    class FakePlanner:
+        def __init__(self, **kwargs):
+            assert kwargs == {'pretrained': False, 'fine_tune_blocks': 3}
+        def to(self, device):
+            assert device == 'cpu'
+            return self
+        def eval(self):
+            return self
+        def __call__(self, frame, state):
+            return torch.zeros((1, 3, 3))
+    class DiverseEnv(Env):
+        def __init__(self, *, suite='outdoor-v1', **kwargs):
+            received.append((suite, kwargs['family']))
+            super().__init__(**kwargs)
+    fake_module = SimpleNamespace(MobileNetWaypointPlanner=FakePlanner,
+                                  load_planner_state=lambda model, saved: None)
+    with patch.dict(sys.modules, {'drone_nav.planner_model': fake_module}), \
+         patch('drone_nav.planner_sim.PlannerEnv', DiverseEnv), \
+         patch('drone_nav.planner_sim.WaypointTracker', Tracker):
+        assert main(['--checkpoint', str(checkpoint), '--output', str(output),
+                     '--device', 'cpu', '--max-steps', '1']) == 0
+    result = json.loads(output.read_text())
+    assert result['start_seed'] == start_seed and result['episodes_per_mode'] == episodes
+    assert result['environment_metadata'] == settings
+    assert result['scene_suite'] == suite
+    assert len(received) == episodes and all(actual == suite for actual, _ in received)
+    assert len({family for _, family in received}) == family_count
+    assert result['family_coverage']['normal']['all_families_evaluated'] is True

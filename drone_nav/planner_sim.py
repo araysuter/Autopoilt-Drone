@@ -8,10 +8,13 @@ this module is not a real-flight motor bridge.
 from __future__ import annotations
 
 from io import BytesIO
+from copy import deepcopy
 import numpy as np
 
 from .outdoor_env import OutdoorDroneEnv
 from .scenes import segment_clear
+from .scene_suite import (DIVERSE_SUITE, LEGACY_SUITE, DIVERSE_FAMILIES,
+                          generate_suite_scene, scene_appearance, scene_families)
 
 CONTRACT = 'mobilenetv3large224-state13-world-waypoints3-v1'
 IMAGE_SIZE = 224
@@ -35,6 +38,18 @@ PLANNER_SETTINGS = {
 }
 
 
+def planner_settings(suite=LEGACY_SUITE):
+    """Versioned environment metadata; legacy checkpoint metadata is unchanged."""
+    scene_families(suite)
+    settings = deepcopy(PLANNER_SETTINGS)
+    if suite == DIVERSE_SUITE:
+        settings.update(scene_version=DIVERSE_SUITE, scene_suite=DIVERSE_SUITE,
+                        scene_families=list(DIVERSE_FAMILIES),
+                        appearance_version='seeded-ground-obstacles-canopies-v1',
+                        endpoint_version='seeded-start-goal-xy-v1')
+    return settings
+
+
 class PlannerEnv(OutdoorDroneEnv):
     """Outdoor dynamics with one genuinely rendered 224px frame per 0.1s.
 
@@ -44,7 +59,15 @@ class PlannerEnv(OutdoorDroneEnv):
     deliberately retain the last frame and expose its separate timestamp.
     """
     def __init__(self, family='grove', max_steps=4800, jpeg_quality=85,
-                 initial_position_jitter=.12, initial_yaw_jitter=.2):
+                 initial_position_jitter=.12, initial_yaw_jitter=.2,
+                 suite=LEGACY_SUITE):
+        families = scene_families(suite)
+        if suite == DIVERSE_SUITE and family == 'grove':
+            family = families[0]
+        if family not in families:
+            raise ValueError(f'Unknown family {family!r} for {suite!r}')
+        self.suite = suite
+        self.scene_version = suite
         super().__init__(family=family, max_steps=max_steps, jpeg_quality=jpeg_quality,
                          initial_position_jitter=initial_position_jitter,
                          initial_yaw_jitter=initial_yaw_jitter)
@@ -77,10 +100,60 @@ class PlannerEnv(OutdoorDroneEnv):
         self._frame = None
         # The parent builds only scene geometry and renders once through our
         # camera override. Its legacy four-frame observation is never returned.
-        super().reset(seed, family)
+        if self.suite == LEGACY_SUITE:
+            super().reset(seed, family)
+        else:
+            self._reset_suite(0 if seed is None else seed, family or self.family)
         self.frames.clear()
         self.frame_times.clear()
         return self._observation()
+
+    def _reset_suite(self, seed, family):
+        from .scenes import plan_route
+        self.scene = generate_suite_scene(seed, family, self.suite)
+        self.family = self.scene.family
+        self.route = np.asarray(plan_route(self.scene, clearance=.4), dtype=float)
+        self.goal = np.array([*self.scene.goal, 1.])
+        rng = np.random.default_rng(seed)
+        offset = rng.uniform(-self.initial_position_jitter, self.initial_position_jitter, 3)
+        offset[2] = np.clip(offset[2], -.1, .1)
+        yaw = float(rng.uniform(-self.initial_yaw_jitter, self.initial_yaw_jitter))
+        self.aviary.INIT_XYZS = np.array([[*self.scene.start, 1.]])+offset
+        self.aviary.INIT_RPYS = np.array([[0., 0., yaw]])
+        raw, _ = self.aviary.reset(seed=seed)
+        self.raw = np.asarray(raw[0], dtype=np.float64)
+        self.controller.reset()
+        self.steps = self._ticks = 0
+        self._yaw_target = yaw
+        self._done, self._ready = False, True
+        self.obstacle_ids = []
+        p, appearance = self.p, scene_appearance(seed, family)
+        self.appearance = appearance
+        # BaseAviary owns the existing ground collision plane. Recolor it in
+        # place, without adding a raised floor that would change the dynamics.
+        for index in range(p.getNumBodies(physicsClientId=self.client)):
+            ident = p.getBodyUniqueId(index, physicsClientId=self.client)
+            if ident not in set(int(value) for value in self.aviary.DRONE_IDS):
+                p.changeVisualShape(ident, -1, rgbaColor=appearance['ground_rgba'], physicsClientId=self.client)
+        for index, obj in enumerate(self.scene.obstacles):
+            color = appearance['obstacle_rgba'][index % len(appearance['obstacle_rgba'])]
+            if obj.kind == 'box':
+                ident = self._box([obj.x, obj.y, obj.height/2], [obj.half_x, obj.half_y, obj.height/2], color)
+            else:
+                shape = p.createCollisionShape(p.GEOM_CYLINDER, radius=obj.half_x, height=obj.height, physicsClientId=self.client)
+                visual = p.createVisualShape(p.GEOM_CYLINDER, radius=obj.half_x, length=obj.height,
+                                            rgbaColor=color, physicsClientId=self.client)
+                ident = p.createMultiBody(baseMass=0, baseCollisionShapeIndex=shape, baseVisualShapeIndex=visual,
+                                         basePosition=[obj.x, obj.y, obj.height/2], physicsClientId=self.client)
+                if obj.kind == 'tree':
+                    canopy = p.createVisualShape(p.GEOM_SPHERE, radius=.8,
+                        rgbaColor=appearance['tree_rgba'], physicsClientId=self.client)
+                    crown = p.createCollisionShape(p.GEOM_SPHERE, radius=.8, physicsClientId=self.client)
+                    self.obstacle_ids.append(p.createMultiBody(baseMass=0, baseCollisionShapeIndex=crown,
+                        baseVisualShapeIndex=canopy, basePosition=[obj.x, obj.y, obj.height+.5], physicsClientId=self.client))
+            self.obstacle_ids.append(ident)
+        self._box([*self.scene.goal, .025], [.25, .25, .025], appearance['goal_rgba'], collision=False)
+        self._camera()
 
     def _observation(self):
         state = np.concatenate((self.goal - self.raw[:3], self.raw[10:13],
