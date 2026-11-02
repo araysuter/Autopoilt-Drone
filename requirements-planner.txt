@@ -1,0 +1,5 @@
+# Additional planner dependency for the existing torch==2.8.0 environment.
+# Official macOS pairing: https://pytorch.org/get-started/previous-versions/#v280
+# Install on the Mac Studio; pretrained weights must stay on the Studio.
+-r requirements.txt
+torchvision==0.23.0
