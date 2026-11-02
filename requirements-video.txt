@@ -1,0 +1,2 @@
+# Optional replay exporter dependency; no change to the training environment required.
+imageio-ffmpeg==0.6.0

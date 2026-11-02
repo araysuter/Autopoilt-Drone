@@ -1,0 +1,14 @@
+# Python 3.10. On Apple Silicon set CFLAGS='-Dfdopen=fdopen'.
+setuptools==80.9.0  # pinned simulator still imports pkg_resources
+numpy==2.2.6
+torch==2.8.0
+scipy==1.14.1
+matplotlib==3.10.8
+pillow==11.3.0
+pybullet==3.2.7
+gymnasium==1.2.3
+stable-baselines3==2.7.0
+transforms3d==0.4.2
+control==0.10.2
+pytest==8.4.2
+# Install simulator separately with --no-deps; upstream main targets newer versions.

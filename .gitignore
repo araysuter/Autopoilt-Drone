@@ -1,0 +1,33 @@
+# Local environments, dependency/build caches
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.DS_Store
+
+# Training data and generated results stay on Studio/NAS, not in Git
+artifacts/
+data/
+runs/
+outputs/
+*.pt
+*.pth
+*.npz
+*.mp4
+*.onnx
+*.safetensors
+
+# Machine-local configuration, auth, and process state
+.runtime/
+.bootstrap/
+.openai/
+.agents/
+.codex/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Optional isolated backup tools
+.venv-*/

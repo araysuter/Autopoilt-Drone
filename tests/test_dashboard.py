@@ -1,0 +1,116 @@
+import json
+import argparse
+import contextlib
+import io
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import urlopen, Request
+from http.server import ThreadingHTTPServer
+
+from drone_nav.dashboard import handler_for, read_record, safe_file, snapshot, main, validate_host
+
+
+class DashboardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / 'runs'
+        self.root.mkdir()
+
+    def write(self, path, value):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(value))
+
+    def test_training_and_experiment_keep_only_public_fields(self):
+        self.write('experiment.json', {'status': 'running', 'config': {'nas': '/secret'},
+            'phases': [{'name': 'warm', 'status': 'running', 'command': ['/secret']}]})
+        self.write('warm/heartbeat.json', {'epoch': 3, 'checkpoint': '/secret', 'device': 'mps'})
+        (self.root / 'warm/metrics.jsonl').write_text(
+            '{"epoch": 1, "train_mse": 0.2, "eval_mse": 0.3}\n'
+            '{"epoch": 2, "eval_mse": NaN, "path": "/secret"}\n{"partial":')
+        result = snapshot(self.root)
+        self.assertEqual(len(result['runs']), 2)
+        self.assertNotIn('/secret', json.dumps(result))
+        self.assertIn('unverified', result['runs'][0]['status'])
+        warm = result['runs'][1]
+        self.assertEqual(warm['metrics'][0]['eval_mse'], .3)
+        self.assertEqual(warm['metrics'][1], {'epoch': 2})
+        self.assertEqual(warm['heartbeat'], {'epoch': 3})
+
+    def test_terminal_status_and_all_evaluation_modes(self):
+        self.write('experiment.json', {'status': 'complete'})
+        self.write('evaluation.json', {'checkpoint': '/secret', 'summary': {
+            'normal': {'success': .8, 'collision': .1, 'secret': '/secret'},
+            'blank': {'success': .2}, 'shuffle': {'success': .3}}})
+        result = snapshot(self.root)['runs'][0]
+        self.assertEqual(result['status'], 'complete')
+        self.assertEqual(set(result['evaluations']['evaluation']), {'normal', 'blank', 'shuffle'})
+        self.assertNotIn('/secret', json.dumps(result))
+
+    def test_traversal_and_external_symlinks_are_rejected(self):
+        outside = Path(self.tmp.name) / 'secret.json'
+        outside.write_text('{"secret": true}')
+        (self.root / 'heartbeat.json').symlink_to(outside)
+        for relative in ('../secret.json', str(outside), 'heartbeat.json'):
+            with self.assertRaises(ValueError):
+                safe_file(self.root, relative)
+            self.assertIsNone(read_record(self.root, relative))
+        self.assertEqual(snapshot(self.root)['runs'], [])
+        (self.root / 'escape').symlink_to(outside.parent, target_is_directory=True)
+        self.assertEqual(snapshot(self.root)['runs'], [])
+
+    def test_oversized_numeric_fields_are_ignored(self):
+        self.write('heartbeat.json', {'epoch': 10 ** 400, 'batch_offset': 2})
+        self.write('evaluation.json', {'summary': {'normal': {'success': 10 ** 400, 'collision': .1}}})
+        run = snapshot(self.root)['runs'][0]
+        self.assertEqual(run['heartbeat'], {'batch_offset': 2})
+        self.assertEqual(run['evaluations']['evaluation']['normal'], {'collision': .1})
+
+    def test_malformed_status_and_phases_are_safe(self):
+        self.write('experiment.json', {'status': ['complete'], 'phases': [
+            {'name': ['warm'], 'status': ['running']},
+            {'name': {'stage': 'final'}, 'status': {'complete': True}},
+            None, 'bad phase']})
+        run = snapshot(self.root)['runs'][0]
+        self.assertIn('unverified', run['status'])
+        self.assertEqual(run['phases'], [{'name': 'stage', 'status': 'unknown'}] * 2)
+        self.write('experiment.json', {'status': {}, 'phases': 'invalid'})
+        self.assertEqual(snapshot(self.root)['runs'][0]['phases'], [])
+
+    def test_bind_address_restriction_applies_to_direct_cli(self):
+        for host in ('127.0.0.1', '127.0.0.2', '100.64.0.1', '100.127.255.254'):
+            self.assertEqual(validate_host(host), host)
+        for host in ('0.0.0.0', '192.168.1.2', '8.8.8.8', '100.128.0.1', '::', '::1', 'example.com'):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                validate_host(host)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                main(['--run-root', str(self.root), '--host', host])
+            self.assertEqual(error.exception.code, 2)
+
+    def test_http_only_exposes_dashboard_and_snapshot(self):
+        server = ThreadingHTTPServer(('127.0.0.1', 0), handler_for(self.root))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f'http://127.0.0.1:{server.server_port}'
+        with urlopen(base + '/api/runs') as response:
+            self.assertEqual(json.load(response)['runs'], [])
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        for path in ('/config.json', '/../secret.json', '/api/runs/extra'):
+            with self.assertRaises(HTTPError) as error:
+                urlopen(base + path)
+            self.assertEqual(error.exception.code, 404)
+            error.exception.close()
+        with self.assertRaises(HTTPError) as error:
+            urlopen(Request(base + '/api/runs', data=b'{}', method='POST'))
+        self.assertEqual(error.exception.code, 501)
+        error.exception.close()
+
+
+if __name__ == '__main__':
+    unittest.main()
