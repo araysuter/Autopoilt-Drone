@@ -13,7 +13,36 @@ from urllib.parse import urlsplit
 MAX_BYTES = 2_000_000
 METRIC_KEYS = ('epoch', 'train_mse', 'eval_mse', 'best_eval_mse', 'epoch_seconds',
                'samples_per_second', 'cumulative_wall_seconds')
-TERMINAL = {'complete', 'failed', 'interrupted', 'timed_out'}
+TERMINAL = {'complete', 'failed', 'interrupted', 'timed_out', 'time_budget'}
+PLANNER_CONTRACT = 'mobilenetv3large224-state13-world-waypoints3-v1'
+
+
+def planner_metrics(record, is_planner):
+    result = numbers(record, METRIC_KEYS)
+    if is_planner:
+        # Training MSE averages all XYZ coordinates across all three waypoints.
+        # 3D positional RMSE = sqrt(mean(||prediction - target||^2)).
+        for prefix in ('train', 'eval'):
+            mse = result.get(prefix + '_mse')
+            if mse is not None and 0 <= mse <= 1e300:
+                result[prefix + '_waypoint_rmse_cm'] = 100 * math.sqrt(3 * mse)
+    return result
+
+
+def flight_scores(report, is_planner):
+    if (not is_planner or report.get('model_contract') != PLANNER_CONTRACT
+            or report.get('status') != 'complete'
+            or report.get('evaluation_kind') != 'simulator_learned_policy_replay'):
+        return None
+    summary = report.get('summary', {})
+    normal = summary.get('normal', {}) if isinstance(summary, dict) else {}
+    if not isinstance(normal, dict):
+        return None
+    values = numbers(normal, ('success', 'collision', 'completed_episodes'))
+    count = values.get('completed_episodes', 0)
+    if count < 1 or int(count) != count or any(not 0 <= values.get(k, -1) <= 1 for k in ('success', 'collision')):
+        return None
+    return values
 
 
 def safe_file(root: Path, relative: str) -> Path:
@@ -90,6 +119,8 @@ def snapshot(root: Path, now=None):
             return read_record(root, str(relative / name), lines)
         heartbeat, experiment = read('heartbeat.json') or {}, read('experiment.json') or {}
         metrics = read('metrics.jsonl', True) or []
+        is_planner = experiment.get('model_contract') == PLANNER_CONTRACT
+        flights = flight_scores(read('evaluation.json') or {}, is_planner)
         evaluations = {}
         for name in ('evaluation.json', 'warm-development.json', 'final-development.json'):
             result = read(name) or {}
@@ -114,7 +145,9 @@ def snapshot(root: Path, now=None):
         runs.append({'name': str(relative) if str(relative) != '.' else root.name,
                      'status': status, 'updated_seconds_ago': min(ages) if ages else None,
                      'heartbeat': numbers(heartbeat, ('epoch', 'batch_offset', 'best_eval_mse', 'cumulative_wall_seconds')),
-                     'metrics': [numbers(item, METRIC_KEYS) for item in metrics],
+                     'metrics': [planner_metrics(item, is_planner) for item in metrics],
+                     'progress': numbers(experiment, ('completed_epochs', 'requested_epochs')),
+                     'is_waypoint_planner': is_planner, 'flight_scores': flights,
                      'phases': [{'name': p.get('name') if isinstance(p.get('name'), str) and p.get('name') in
                                  ('initial', 'warm', 'corrections', 'merge', 'final', 'evaluation',
                                   'warm-development', 'final-development') else 'stage',
@@ -124,17 +157,44 @@ def snapshot(root: Path, now=None):
     return {'runs': runs, 'process_status': 'Not inspected. Recent files do not prove a process is running.'}
 
 
-HTML = r'''<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+HTML = r'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Drone training</title><style>
-body{background:#10151d;color:#e9eef5;font:16px system-ui;margin:32px auto;padding:0 20px;max-width:1100px}h1{font-size:30px}small,.muted{color:#9aaabd}section{background:#19222e;border:1px solid #2c3a4a;border-radius:14px;padding:22px;margin:20px 0}h2{margin:0 0 8px}canvas{width:100%;height:180px;margin-top:16px}.cards{display:flex;gap:24px;flex-wrap:wrap}.card{padding:12px 0}strong{display:block;font-size:24px;color:#78dfc5}pre{white-space:pre-wrap;color:#b4c4d7}#error{color:#ffadad}
-</style><h1>Drone training <small>Mac Studio</small></h1><p class="muted">Read-only · refreshes every 10 seconds · simulator scores do not certify real-world flight.</p><p id="error"></p><main id="runs"></main>
+:root{color-scheme:dark}body{background:#0e1118;color:#e9eef5;font:15px system-ui;margin:32px auto;padding:0 22px;max-width:1080px}h1{font-size:28px;margin-bottom:8px}h2{font-size:20px;margin:0 0 10px}h3{font-size:17px;margin:0}p{line-height:1.6}small,.muted,.caption{color:#a6afc1}.caption{font-size:13px;margin:8px 0 20px}section{margin-top:28px}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:20px;border-block:1px solid #2c3444;padding:20px 0;margin:20px 0 28px}.card span{color:#a6afc1;font-size:13px}strong{display:block;font-size:26px;font-weight:600;margin-top:4px}.chart-head{display:flex;justify-content:space-between;gap:12px;align-items:center}.legend{display:flex;gap:20px;margin:10px 0;color:#bac5d8;font-size:13px}.dot{display:inline-block;width:16px;height:3px;margin:0 6px 3px 0}.train{background:#65aaff}.validation{background:#ff9b4a}.plot{display:block;width:100%;height:auto;overflow:visible}.plot text{fill:#a6afc1;font:12px system-ui}.plot .grid{stroke:#283142;stroke-width:1}.plot .axis{stroke:#56617a}.plot circle:hover{opacity:1;stroke:#fff;stroke-width:2}button{background:#1c2535;color:#d8e5ff;border:1px solid #39455b;border-radius:7px;padding:6px 10px;cursor:pointer}button[aria-pressed=true]{border-color:#65aaff;color:#8cbcff}progress{width:100%;height:5px;accent-color:#65aaff}.flight-bar{height:10px;background:#273043;border-radius:5px;margin-top:12px;overflow:hidden}.flight-bar div{height:100%;background:#bda6ff}.empty{color:#a6afc1;border:1px dashed #394153;padding:16px;border-radius:8px}details{margin:24px 0;color:#a6afc1}summary{cursor:pointer}pre{white-space:pre-wrap}#error{color:#ffadad}
+</style><h1>Drone training</h1><p class="muted">Current run · Mac Studio · refreshes every 10 seconds</p><p id="error" role="alert"></p><main id="runs"></main>
 <script>
 const el=(tag,text,parent)=>{let n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(parent)parent.append(n);return n};
-const fmt=v=>typeof v==='number'?Number(v.toPrecision(5)).toString():'—';
-async function refresh(){try{let response=await fetch('/api/runs',{cache:'no-store'});if(!response.ok)throw Error('Dashboard unavailable');let data=await response.json();let main=document.getElementById('runs');main.replaceChildren();el('p',data.process_status,main);if(!data.runs.length)el('p','No run records found in the configured directory.',main);
-for(let run of data.runs){let box=el('section',undefined,main);el('h2',run.name,box);el('p',run.status+' · last file update '+fmt(run.updated_seconds_ago)+'s ago',box);let last=run.metrics.at(-1)||run.heartbeat;let cards=el('div',undefined,box);cards.className='cards';for(let [label,key] of [['Epoch','epoch'],['Train MSE','train_mse'],['Eval MSE','eval_mse'],['Best eval MSE','best_eval_mse']]){let c=el('div',label,cards);c.className='card';el('strong',fmt(last[key]),c)}
-if(run.metrics.length){el('small','Loss by epoch · teal: train · blue: evaluation',box);let canvas=el('canvas',undefined,box);canvas.width=1000;canvas.height=180;let ctx=canvas.getContext('2d');let values=run.metrics.flatMap(r=>[r.train_mse,r.eval_mse]).filter(Number.isFinite);let max=Math.max(...values,1e-9), min=Math.min(...values,0);for(let [key,color] of [['train_mse','#78dfc5'],['eval_mse','#80aeff']]){ctx.strokeStyle=color;ctx.beginPath();let first=true;run.metrics.forEach((r,i)=>{if(!Number.isFinite(r[key]))return;let x=10+i*980/Math.max(1,run.metrics.length-1),y=170-(r[key]-min)/(max-min)*160;first?ctx.moveTo(x,y):ctx.lineTo(x,y);first=false});ctx.stroke()}}
-if(run.phases.length)el('p',run.phases.map(p=>p.name+': '+p.status).join(' → '),box);for(let [name,summary] of Object.entries(run.evaluations)){el('h3',name,box);for(let [mode,scores] of Object.entries(summary))el('pre',mode+'\n'+Object.entries(scores).map(([k,v])=>k+': '+fmt(v)).join('   '),box)}}document.getElementById('error').textContent=''}catch(e){document.getElementById('error').textContent='Refresh failed; displayed data may be stale.'}}
+const fmt=v=>typeof v==='number'?Number(v.toPrecision(4)).toString():'—';
+const ns='http://www.w3.org/2000/svg';
+const svgEl=(tag,attrs,parent,text)=>{let n=document.createElementNS(ns,tag);for(let [k,v] of Object.entries(attrs))n.setAttribute(k,v);if(text!==undefined)n.textContent=text;parent.append(n);return n};
+let logarithmic=false;
+function plot(parent,rows,keys,yLabel,log=false){
+ const svg=svgEl('svg',{viewBox:'0 0 1000 245',class:'plot',role:'img','aria-label':yLabel+' by epoch, training and validation'},parent);
+ const points=rows.filter(r=>Number.isFinite(r.epoch));const values=points.flatMap(r=>keys.map(k=>r[k])).filter(v=>Number.isFinite(v)&&v>=0&&(!log||v>0));
+ if(!values.length){svgEl('text',{x:65,y:100},svg,'Waiting for completed epochs');return}
+ const xMin=Math.min(...points.map(r=>r.epoch)),xMax=Math.max(xMin+1,...points.map(r=>r.epoch));
+ const transform=v=>log?Math.log10(v):v;
+ let low=log?Math.floor(Math.log10(Math.min(...values))):0, high=log?Math.ceil(Math.log10(Math.max(...values))):Math.max(...values)*1.08;
+ if(high<=low)high=low+1;
+ const X=v=>75+(v-xMin)/(xMax-xMin)*905,Y=v=>205-(transform(v)-low)/(high-low)*175;
+ for(let i=0;i<=4;i++){let t=low+(high-low)*i/4,y=205-i*175/4;svgEl('line',{x1:75,x2:980,y1:y,y2:y,class:'grid'},svg);svgEl('text',{x:65,y:y+4,'text-anchor':'end'},svg,fmt(log?10**t:t))}
+ const ticks=[...new Set(Array.from({length:6},(_,i)=>Math.round(xMin+(xMax-xMin)*i/5)))];
+ for(let t of ticks)svgEl('text',{x:X(t),y:223,'text-anchor':'middle'},svg,String(t));
+ svgEl('line',{x1:75,x2:980,y1:205,y2:205,class:'axis'},svg);svgEl('text',{x:530,y:243,'text-anchor':'middle'},svg,'Epoch');svgEl('text',{x:75,y:15},svg,yLabel+(log?' · logarithmic scale':''));
+ keys.forEach((key,i)=>{let d='',pen=false;const color=['#65aaff','#ff9b4a'][i];for(let row of points){let v=row[key];if(!Number.isFinite(v)||v<0||(log&&v<=0)){pen=false;continue}d+=(pen?' L':' M')+X(row.epoch)+','+Y(v);pen=true}svgEl('path',{d,fill:'none',stroke:color,'stroke-width':2,'stroke-linejoin':'round'},svg);for(let row of points){let v=row[key];if(!Number.isFinite(v)||v<0||(log&&v<=0))continue;let c=svgEl('circle',{cx:X(row.epoch),cy:Y(v),r:4,fill:color,opacity:.15},svg);svgEl('title',{},c,(i?'Validation':'Training')+' · epoch '+row.epoch+' · '+fmt(v)+' '+yLabel)}});
+}
+function card(parent,label,value){let c=el('div',undefined,parent);c.className='card';el('span',label,c);el('strong',value,c);return c}
+function legend(parent){let l=el('div',undefined,parent);l.className='legend';for(let name of ['Training','Validation']){let x=el('span',undefined,l);let dot=el('i',undefined,x);dot.className='dot '+(name==='Training'?'train':'validation');x.append(document.createTextNode(name))}}
+function render(data){let main=document.getElementById('runs');main.replaceChildren();if(!data.runs.length)el('p','No run records found.',main);
+ for(let run of data.runs){let box=el('section',undefined,main);el('h2',run.name,box);let p=el('p',run.status+' · updated '+fmt(run.updated_seconds_ago)+' seconds ago',box);p.className='muted';let last=run.metrics.at(-1)||{};let epoch=last.epoch??run.progress.completed_epochs??0;let total=run.progress.requested_epochs;let cards=el('div',undefined,box);cards.className='cards';card(cards,'Epoch',fmt(epoch)+(total?' / '+fmt(total):''));
+ if(run.is_waypoint_planner){card(cards,'Training waypoint error',fmt(last.train_waypoint_rmse_cm)+' cm');card(cards,'Validation waypoint error',fmt(last.eval_waypoint_rmse_cm)+' cm')}else{card(cards,'Training loss',fmt(last.train_mse));card(cards,'Validation loss',fmt(last.eval_mse))}
+ card(cards,'Epoch time',fmt(last.epoch_seconds)+' s');if(total){let progress=el('progress',undefined,box);progress.max=total;progress.value=epoch;progress.setAttribute('aria-label','Epoch progress')}
+ let head=el('div',undefined,box);head.className='chart-head';el('h3','Loss',head);let toggle=el('button','Log scale',head);toggle.setAttribute('aria-pressed',String(logarithmic));toggle.onclick=()=>{logarithmic=!logarithmic;render(data)};legend(box);plot(box,run.metrics,['train_mse','eval_mse'],'MSE (m²)',logarithmic);let cap=el('p','Lower is better. Validation uses separate simulated scenes that are not used for gradient updates.',box);cap.className='caption';
+ if(run.is_waypoint_planner){el('h3','Waypoint error',box);legend(box);plot(box,run.metrics,['train_waypoint_rmse_cm','eval_waypoint_rmse_cm'],'3D waypoint RMSE (cm)');let note=el('p','Lower is better. This is the same loss expressed as a 3D distance: 100 × √(3 × MSE). It measures agreement with expert waypoints, not distance from an obstacle.',box);note.className='caption'}
+ el('h3','Simulated flight results',box);let flight=run.flight_scores;let fc=el('div',undefined,box);fc.className='cards';for(let [label,key] of [['Success rate','success'],['Collision rate','collision']]){let c=card(fc,label,flight?fmt(flight[key]*100)+'%':'Not evaluated yet');if(flight){let b=el('div',undefined,c);b.className='flight-bar';let f=el('div',undefined,b);f.style.width=flight[key]*100+'%';if(key==='collision')f.style.background='#ff9b4a'}}
+ let fn=el('p',flight?'Measured on '+flight.completed_episodes+' completed held-out flights with the evaluated checkpoint. Success: higher is better. Collisions: lower is better. Other outcomes, such as timeouts, mean these rates need not sum to 100%.':'These rates require completed test flights with the learned model. They are not inferred from loss and are not available per epoch for this run.',box);fn.className='caption';
+ let details=el('details',undefined,box);el('summary','How to read these metrics',details);el('p','Training loss is collected while weights are updating; validation is measured after each epoch. Watch validation error as well as training error. Low waypoint error alone does not prove the drone can finish a flight. Simulator results do not certify real-world flight.',details);el('p',data.process_status,details);
+ }}
+async function refresh(){try{let response=await fetch('/api/runs',{cache:'no-store'});if(!response.ok)throw Error();render(await response.json());document.getElementById('error').textContent=''}catch(e){document.getElementById('error').textContent='Refresh failed; displayed data may be stale.'}}
 refresh();setInterval(refresh,10000);
 </script></html>'''
 

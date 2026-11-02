@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from urllib.request import urlopen, Request
 from http.server import ThreadingHTTPServer
 
-from drone_nav.dashboard import handler_for, read_record, safe_file, snapshot, main, validate_host
+from drone_nav.dashboard import handler_for, read_record, safe_file, snapshot, main, validate_host, PLANNER_CONTRACT
 
 
 class DashboardTests(unittest.TestCase):
@@ -50,6 +50,32 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(result['status'], 'complete')
         self.assertEqual(set(result['evaluations']['evaluation']), {'normal', 'blank', 'shuffle'})
         self.assertNotIn('/secret', json.dumps(result))
+
+    def test_planner_distance_is_3d_rmse_not_accuracy(self):
+        self.write('experiment.json', {'status': 'running', 'model_contract': PLANNER_CONTRACT,
+                                      'completed_epochs': 2, 'requested_epochs': 100})
+        (self.root / 'metrics.jsonl').write_text(
+            '{"epoch": 2, "train_mse": 0.0003, "eval_mse": 0.0012}\n'
+            '{"epoch": 3, "train_mse": -1, "eval_mse": NaN}\n')
+        run = snapshot(self.root)['runs'][0]
+        self.assertAlmostEqual(run['metrics'][0]['train_waypoint_rmse_cm'], 3)
+        self.assertAlmostEqual(run['metrics'][0]['eval_waypoint_rmse_cm'], 6)
+        self.assertNotIn('train_waypoint_rmse_cm', run['metrics'][1])
+        self.assertNotIn('eval_waypoint_rmse_cm', run['metrics'][1])
+        self.assertIsNone(run['flight_scores'])
+        self.assertEqual(run['progress'], {'completed_epochs': 2, 'requested_epochs': 100})
+
+    def test_flight_cards_require_completed_learned_evaluation(self):
+        self.write('experiment.json', {'model_contract': PLANNER_CONTRACT})
+        report = {'model_contract': PLANNER_CONTRACT, 'status': 'complete',
+                  'evaluation_kind': 'simulator_learned_policy_replay',
+                  'summary': {'normal': {'success': .5, 'collision': .25, 'completed_episodes': 4}}}
+        self.write('evaluation.json', report)
+        self.assertEqual(snapshot(self.root)['runs'][0]['flight_scores'], report['summary']['normal'])
+        for changes in ({'status': 'partial'}, {'evaluation_kind': 'simulator_teacher_preview'},
+                        {'model_contract': 'legacy'}, {'summary': {'normal': {'success': 1, 'collision': 0, 'completed_episodes': 0}}}):
+            self.write('evaluation.json', dict(report, **changes))
+            self.assertIsNone(snapshot(self.root)['runs'][0]['flight_scores'])
 
     def test_traversal_and_external_symlinks_are_rejected(self):
         outside = Path(self.tmp.name) / 'secret.json'
