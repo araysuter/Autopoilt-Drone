@@ -205,3 +205,46 @@ def test_payload_checksum_change_rejected(setup, tmp_path):
     np.save(target, values)
     with pytest.raises(ValueError, match="checksum mismatch"):
         training.main(arguments(setup, tmp_path / "run"))
+
+
+def healthy_memory():
+    from drone_nav.memory_guard import GIB
+    return {"physical_bytes": 64 * GIB, "nonreclaimable_bytes": 14 * GIB,
+            "compressor_bytes": GIB, "swapouts": 42, "swap_used_bytes": GIB,
+            "pressure_free_percent": 91, "process_rss_bytes": GIB, "process_peak_rss_bytes": GIB}
+
+
+@pytest.mark.parametrize("mode", ["ram", "compressed-ram"])
+def test_resident_batch_training_matches_mmap(setup, tmp_path, monkeypatch, mode):
+    from drone_nav.memory_guard import MemoryGuard
+    monkeypatch.setattr(training, "MemoryGuard", lambda **kwargs: MemoryGuard(snapshot_fn=healthy_memory, **kwargs))
+    original, resident = tmp_path / "original", tmp_path / "resident"
+    training.main(arguments(setup, original))
+    assert training.main(arguments(setup, resident) + ["--data-residency", mode]) == 0
+    expected, actual = read(original), read(resident)
+    for key, value in expected["model"].items():
+        assert torch.equal(value, actual["model"][key])
+    assert actual["data_residency"]["mode"] == mode
+    assert actual["data_residency"]["resident_bytes"] > 0
+    assert actual["memory"]["baseline"]["swapouts"] == 42
+
+
+def test_swap_growth_saves_post_update_cursor_before_stopping(setup, tmp_path, monkeypatch):
+    from drone_nav.memory_guard import MemoryGuard
+    sample = healthy_memory()
+    monkeypatch.setattr(training, "MemoryGuard", lambda **kwargs: MemoryGuard(snapshot_fn=lambda: dict(sample), **kwargs))
+    original = torch.optim.AdamW.step
+    def swap_after_update(optimizer, *args, **kwargs):
+        result = original(optimizer, *args, **kwargs)
+        sample["swapouts"] += 1
+        return result
+    run = tmp_path / "memory-stop"
+    with patch.object(torch.optim.AdamW, "step", swap_after_update):
+        assert training.main(arguments(setup, run) + ["--data-residency", "ram", "--memory-check-seconds", "0.0000001"]) == 3
+    checkpoint = read(run)
+    assert checkpoint["epoch"] == 0 and checkpoint["batch_offset"] == 2
+    assert checkpoint["optimizer"]["state"]
+    status = json.loads((run / "experiment.json").read_text())
+    assert status["status"] == "memory_guard"
+    assert "swapouts increased" in status["error"]
+    assert status["memory"]["latest"]["swapouts"] == 43

@@ -20,6 +20,7 @@ import torch
 from torch import nn
 
 from .training import atomic_save, mounted_nas, sync_checkpoint
+from .memory_guard import GIB, MemoryGuard, MemoryGuardError
 
 MODEL_CONTRACT = "mobilenetv3large224-state13-world-waypoints3-v1"
 TRAINER_SCHEMA = "planner-training-v1"
@@ -99,6 +100,13 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--nas-root", type=Path)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--data-residency", choices=("mmap", "ram", "compressed-ram"), default="mmap")
+    parser.add_argument("--max-resident-gib", type=float, help="Combined train/validation resident-data ceiling; never a fallback")
+    parser.add_argument("--memory-guard", action="store_true", help="Also monitor macOS memory for the default mmap path")
+    parser.add_argument("--memory-reserve-gib", type=float, default=12)
+    parser.add_argument("--model-memory-reserve-gib", type=float, default=8,
+                        help="Additional model/batch headroom retained during dataset loading")
+    parser.add_argument("--memory-check-seconds", type=float, default=5)
     parser.add_argument("--no-pretrained", action="store_true", help="Explicit scratch initialization; never download weights")
     parser.add_argument("--allow-local-smoke", action="store_true")
     parser.add_argument("--allow-cpu-smoke", action="store_true", help="Explicit tiny CPU test only; real training requires MPS")
@@ -110,6 +118,10 @@ def main(argv=None) -> int:
         parser.error("Epochs, batch, rates, clipping and time limits must be positive; warmup and weight decay nonnegative")
     if args.heartbeat_seconds > 60:
         parser.error("Heartbeat interval must be at most 60 seconds")
+    if (not 8 <= args.memory_reserve_gib <= 64 or not 1 <= args.model_memory_reserve_gib <= 64
+            or not 0 < args.memory_check_seconds <= 10
+            or (args.max_resident_gib is not None and (not math.isfinite(args.max_resident_gib) or args.max_resident_gib <= 0))):
+        parser.error("Memory reserve must be 8..64 GiB, model reserve 1..64 GiB, checks 0..10s, resident ceiling positive")
     if not args.nas_root and not args.allow_local_smoke:
         parser.error("--nas-root is required unless --allow-local-smoke is explicit")
     if args.allow_local_smoke or args.allow_cpu_smoke:
@@ -130,11 +142,32 @@ def main(argv=None) -> int:
         parser.error("Resume checkpoint must belong to the existing --run-dir")
     if nas and not args.resume and (nas / run.name).exists():
         parser.error(f"Refusing to overwrite existing NAS run {nas / run.name}")
-    from .planner_data import PlannerDataset
+    from . import planner_data
     from .planner_model import MobileNetWaypointPlanner, load_planner_state
+    guard = MemoryGuard(reserve_bytes=int(args.memory_reserve_gib * GIB), interval_seconds=args.memory_check_seconds) if (
+        args.memory_guard or args.data_residency != "mmap") else None
     train_manifest, val_manifest = validate_pair(args.train_data, args.val_data)
     fingerprints = (shard_fingerprint(args.train_data, train_manifest), shard_fingerprint(args.val_data, val_manifest))
-    train_data, val_data = PlannerDataset(args.train_data), PlannerDataset(args.val_data)
+    residency = {"mode": args.data_residency}
+    if args.data_residency == "mmap":
+        train_data, val_data = planner_data.PlannerDataset(args.train_data), planner_data.PlannerDataset(args.val_data)
+    else:
+        raw_bytes = sum(planner_data.estimate_resident_bytes(manifest) for manifest in (train_manifest, val_manifest))
+        headroom = guard.preflight(0, stage="resident-data loading")
+        budget = max(0, headroom - int(args.model_memory_reserve_gib * GIB))
+        if args.max_resident_gib is not None:
+            budget = min(budget, int(args.max_resident_gib * GIB))
+        if args.data_residency == "ram" and raw_bytes > budget:
+            raise MemoryGuardError(f"Raw resident datasets need {raw_bytes / GIB:.2f} GiB; combined ceiling is {budget / GIB:.2f} GiB. "
+                                   "Choose compressed-ram explicitly or reduce other authorized memory use")
+        dataset_class = (planner_data.ResidentPlannerDataset if args.data_residency == "ram"
+                         else planner_data.CompressedResidentPlannerDataset)
+        train_data = dataset_class(args.train_data, max_ram_bytes=budget, progress_callback=lambda _progress: guard.check())
+        val_data = dataset_class(args.val_data, max_ram_bytes=budget - train_data.resident_bytes,
+                                 progress_callback=lambda _progress: guard.check())
+        guard.check(force=True)
+        residency.update(raw_estimated_bytes=raw_bytes, combined_ceiling_bytes=budget,
+                         resident_bytes=train_data.resident_bytes + val_data.resident_bytes)
     if not len(train_data) or not len(val_data):
         raise ValueError("Training and validation datasets must be nonempty")
     source = source_identity()
@@ -148,6 +181,8 @@ def main(argv=None) -> int:
                 "backbone_learning_rate": args.backbone_learning_rate, "weight_decay": args.weight_decay,
                 "grad_clip": args.grad_clip, "deterministic_algorithms": True,
                 "batch_norm_running_stats": "frozen"}
+    if args.data_residency != "mmap":
+        identity["data_residency"] = args.data_residency
     checkpoint = None
     if args.resume:
         checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False)
@@ -209,7 +244,7 @@ def main(argv=None) -> int:
     stopped = False
     status = {"status": "running", "completed_epochs": epoch, "requested_epochs": args.epochs,
               "model_contract": MODEL_CONTRACT, "device": device.type, "simulator_only": True,
-              "run_name": run.name, "batch_offset": batch_offset, "source": identity["source"]}
+              "run_name": run.name, "batch_offset": batch_offset, "source": identity["source"], "data_residency": residency}
     status_lock = threading.Lock()
     heartbeat_stop = threading.Event()
 
@@ -220,6 +255,8 @@ def main(argv=None) -> int:
         with status_lock:
             observed = datetime.now(timezone.utc).isoformat()
             status.update(timestamp_utc=observed, observed_at_utc=observed, elapsed_seconds=elapsed())
+            if guard:
+                status["memory"] = guard.report()
             atomic_json(run / "experiment.json", status)
             atomic_json(run / "heartbeat.json", status)
 
@@ -249,6 +286,9 @@ def main(argv=None) -> int:
                  "cumulative_wall_seconds": elapsed(), "rng_python": random.getstate(),
                  "rng_numpy": np.random.get_state(), "rng_torch": torch.get_rng_state(),
                  "rng_mps": torch.mps.get_rng_state() if device.type == "mps" else None}
+        value["data_residency"] = residency
+        if guard:
+            value["memory"] = guard.report()
         value.update(environment_metadata=train_manifest.get("environment_metadata", train_manifest.get("environment")),
                      contract_hash=train_manifest.get("contract_hash"),
                      source_commit=identity["source"]["git_revision"],
@@ -266,6 +306,8 @@ def main(argv=None) -> int:
         last_saved = time.monotonic()
 
     def tensors(dataset, ids):
+        if hasattr(dataset, "batch"):
+            return tuple(torch.from_numpy(array).to(device) for array in dataset.batch(ids))
         samples = [dataset[int(i)] for i in ids]
         return tuple(torch.from_numpy(np.stack([sample[column] for sample in samples])).to(device)
                      for column in range(3))
@@ -275,6 +317,8 @@ def main(argv=None) -> int:
     thread.start()
     try:
         while epoch < args.epochs and not expired():
+            if guard:
+                guard.check(force=True, mps=torch.mps if device.type == "mps" else None)
             # Full hashes are checked at startup/resume; epoch boundaries recheck the
             # manifest identity and file fingerprints without re-reading all RGB data.
             validate_pair(args.train_data, args.val_data, check_hashes=False)
@@ -290,6 +334,8 @@ def main(argv=None) -> int:
                 status.update(phase=phase, trainable_parameters=trainable)
             order = np.random.default_rng(args.seed + epoch).permutation(len(train_data))
             while batch_offset < len(order) and not expired():
+                if guard:
+                    guard.check(mps=torch.mps if device.type == "mps" else None)
                 ids = order[batch_offset:batch_offset + args.batch_size]
                 images, states, targets = tensors(train_data, ids)
                 optimizer.zero_grad(set_to_none=True)
@@ -304,6 +350,8 @@ def main(argv=None) -> int:
                 train_sum += value * targets.numel()
                 train_count += targets.numel()
                 batch_offset += len(ids)
+                if guard:
+                    guard.check(mps=torch.mps if device.type == "mps" else None)
                 with status_lock:
                     status.update(batch_offset=batch_offset, completed_epochs=epoch)
                 if time.monotonic() - last_saved >= args.checkpoint_seconds:
@@ -314,6 +362,8 @@ def main(argv=None) -> int:
             total, count = 0.0, 0
             with torch.no_grad():
                 for offset in range(0, len(val_data), args.batch_size):
+                    if guard:
+                        guard.check(mps=torch.mps if device.type == "mps" else None)
                     if expired():
                         break
                     images, states, targets = tensors(val_data, range(offset, min(offset + args.batch_size, len(val_data))))
@@ -351,13 +401,20 @@ def main(argv=None) -> int:
         return 0 if epoch == args.epochs else 2
     except BaseException as error:
         with status_lock:
-            status.update(status="failed", error=f"{type(error).__name__}: {error}")
+            status.update(status="memory_guard" if isinstance(error, MemoryGuardError) else "failed",
+                          error=f"{type(error).__name__}: {error}")
+        optimizer.zero_grad(set_to_none=True)
+        if isinstance(error, MemoryGuardError) and device.type == "mps":
+            torch.mps.synchronize()
+            torch.mps.empty_cache()
         try:
             save()
         except BaseException as save_error:
             with status_lock:
                 status["checkpoint_error"] = f"{type(save_error).__name__}: {save_error}"
             write_status()
+        if isinstance(error, MemoryGuardError):
+            return 3
         raise
     finally:
         heartbeat_stop.set()
