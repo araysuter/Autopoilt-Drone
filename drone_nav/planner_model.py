@@ -87,7 +87,9 @@ class MobileNetWaypointPlanner(nn.Module):
             raise ValueError("images must be uint8")
         if state.shape != (images.shape[0], STATE_DIM):
             raise ValueError("state must have shape [B,13]")
-        pixels = images.permute(0, 3, 1, 2).float() / 255.0
+        # NHWC->NCHW permute alone keeps channels-last strides through float().
+        # Studio MPS convolution backward needs contiguous NCHW in finetuning.
+        pixels = images.permute(0, 3, 1, 2).contiguous().float() / 255.0
         pixels = (pixels - self.image_mean) / self.image_std
         spatial = self.pool(self.backbone(pixels)).flatten(1)
         features = torch.cat((spatial, state.float() / self.state_scale), dim=1)

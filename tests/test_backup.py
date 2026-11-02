@@ -95,6 +95,61 @@ class BackupTests(unittest.TestCase):
             backup.upload(api, backup.DEFAULT_BUCKET, prefix, manifest, self.stage)
         self.assertEqual(api.batch_bucket_files.call_count, 1)
 
+    def planner_run(self, checkpoint='best.pt'):
+        (self.root / 'selection.json').unlink()
+        self.write('experiment.json', {'status': 'complete', 'model_contract': backup.PLANNER_CONTRACT})
+        self.write('config.json', {'epochs': 50, 'fine_tune_blocks': 3})
+        self.write('manifest.json', {'identity': {'model_contract': backup.PLANNER_CONTRACT}})
+        (self.root / 'metrics.jsonl').write_text('{"epoch":50}\n')
+        (self.root / checkpoint).write_bytes(b'planner selected checkpoint')
+        self.write('evaluation.json', {'checkpoint': '/original/run-1/' + checkpoint,
+            'model_contract': backup.PLANNER_CONTRACT, 'status': 'complete',
+            'evaluation_kind': 'simulator_learned_policy_replay',
+            'checkpoint_sha256': backup.digest(self.root / checkpoint)})
+
+    def test_root_planner_best_includes_only_selected_and_root_metadata(self):
+        self.planner_run()
+        (self.root / 'latest.pt').write_bytes(b'not selected')
+        (self.root / 'dataset.npz').write_bytes(b'not selected')
+        _, manifest = backup.prepare(self.root, self.stage)
+        self.assertEqual({item['path'] for item in manifest['files']}, {
+            'best.pt', 'experiment.json', 'evaluation.json', 'config.json', 'manifest.json', 'metrics.jsonl'})
+        self.assertEqual(manifest['selected_checkpoint'], 'best.pt')
+        self.assertEqual(manifest['model_contract'], backup.PLANNER_CONTRACT)
+        self.assertEqual(manifest['trainer_status'], 'complete')
+        self.assertEqual(manifest['evaluation_status'], 'complete')
+
+    def test_root_planner_latest_must_be_the_evaluated_selection(self):
+        self.planner_run('latest.pt')
+        self.write('selection.json', {'selected_checkpoint': 'latest.pt'})
+        _, manifest = backup.prepare(self.root, self.stage)
+        self.assertEqual(manifest['selected_checkpoint'], 'latest.pt')
+        self.write('selection.json', {'selected_checkpoint': 'best.pt'})
+        with self.assertRaisesRegex(ValueError, 'disagree'):
+            backup.prepare(self.root, self.stage)
+
+    def test_root_planner_rejects_changed_checkpoint_or_contract(self):
+        self.planner_run()
+        (self.root / 'best.pt').write_bytes(b'changed after evaluation')
+        with self.assertRaisesRegex(ValueError, 'SHA-256 disagrees'):
+            backup.prepare(self.root, self.stage)
+        self.write('experiment.json', {'status': 'complete', 'model_contract': 'legacy'})
+        with self.assertRaisesRegex(ValueError, 'matching planner model contracts'):
+            backup.prepare(self.root, self.stage)
+
+    def test_root_planner_rejects_partial_teacher_or_arbitrary_checkpoint(self):
+        self.planner_run()
+        evaluation = json.loads((self.root / 'evaluation.json').read_text())
+        for changes in ({'status': 'partial'}, {'evaluation_kind': 'simulator_teacher_preview'},
+                        {'checkpoint_sha256': None}):
+            self.write('evaluation.json', {**evaluation, **changes})
+            with self.assertRaises(ValueError):
+                backup.prepare(self.root, self.stage)
+        for path in ('nested/best.pt', '/unrelated/other-run/best.pt', 'arbitrary.pt'):
+            self.write('evaluation.json', {**evaluation, 'checkpoint': path})
+            with self.assertRaisesRegex(ValueError, 'Only selected'):
+                backup.prepare(self.root, self.stage)
+
 
 if __name__ == '__main__':
     unittest.main()

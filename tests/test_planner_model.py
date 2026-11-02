@@ -33,6 +33,7 @@ def test_image_state_contract_normalization_and_bounds(model):
     assert output.shape == (2, 3, 3)
     assert torch.isfinite(output).all()
     assert torch.all(output.abs() <= model.waypoint_scale)
+    assert seen[0].is_contiguous()
     torch.testing.assert_close(seen[0], ((torch.ones(2, 3, 224, 224) - model.image_mean) / model.image_std))
     for bad_images, bad_state, message in [
         (images.float(), state, "uint8"),
@@ -51,6 +52,18 @@ def test_spatial_pool_matches_adaptive_7_to_2(model):
     torch.testing.assert_close(pooled, nn.functional.adaptive_avg_pool2d(features, (2, 2)))
     assert not torch.equal(pooled[:, :, 0, 0], pooled[:, :, 1, 1])
     assert model.head[0].in_features == 960 * 2 * 2 + 13
+
+
+def test_nchw_materialization_preserves_values_and_gradients():
+    image = torch.randn(2, 224, 224, 3, requires_grad=True)
+    weights = torch.randn(2, 3, 224, 224)
+    original = image.permute(0, 3, 1, 2).float() / 255.0
+    contiguous = image.permute(0, 3, 1, 2).contiguous().float() / 255.0
+    assert contiguous.is_contiguous()
+    torch.testing.assert_close(contiguous, original, rtol=0, atol=0)
+    before = torch.autograd.grad((original * weights).sum(), image)[0]
+    after = torch.autograd.grad((contiguous * weights).sum(), image)[0]
+    torch.testing.assert_close(after, before, rtol=0, atol=0)
 
 
 def test_backbone_phase_gradients_and_batch_norm_stability(model):

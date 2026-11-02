@@ -1,0 +1,370 @@
+"""Resumable simulator-only MobileNet planner training on the Studio MPS device."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+
+import numpy as np
+import torch
+from torch import nn
+
+from .training import atomic_save, mounted_nas, sync_checkpoint
+
+MODEL_CONTRACT = "mobilenetv3large224-state13-world-waypoints3-v1"
+TRAINER_SCHEMA = "planner-training-v1"
+
+
+def source_identity() -> dict:
+    """Record the Git revision and actual relevant source, including uncommitted edits."""
+    root = Path(__file__).resolve().parent.parent
+    result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=False)
+    return {"git_revision": result.stdout.strip() if result.returncode == 0 else None,
+            "source_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                              for path in sorted((root / "drone_nav").glob("*.py"))}}
+
+
+def atomic_json(destination: Path, value: dict) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=".metadata-", dir=destination.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(value, stream, indent=2, default=str, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def validate_pair(train_path: Path, val_path: Path, *, check_hashes: bool = True) -> tuple[dict, dict]:
+    from .planner_data import validate_manifest
+    train = validate_manifest(train_path, check_hashes=check_hashes)
+    val = validate_manifest(val_path, check_hashes=check_hashes)
+    if train.get("split") != "train" or val.get("split") != "validation":
+        raise ValueError("Expected train and validation manifest splits")
+    for manifest in (train, val):
+        if manifest.get("contract") != MODEL_CONTRACT:
+            raise ValueError("Incompatible planner dataset contract")
+        if not manifest.get("episodes"):
+            raise ValueError("Planner datasets must contain episodes")
+    for key in ("seed", "scene_id"):
+        if {episode[key] for episode in train["episodes"]} & {episode[key] for episode in val["episodes"]}:
+            raise ValueError(f"Training and validation {key} sets overlap")
+    if {episode["family"] for episode in train["episodes"]} != {episode["family"] for episode in val["episodes"]}:
+        raise ValueError("Training and validation family coverage differs")
+    return train, val
+
+
+def shard_fingerprint(path: Path, manifest: dict) -> dict:
+    """Catch shard replacement or writes between epochs without rehashing huge RGB files."""
+    result = {}
+    for episode in manifest["episodes"]:
+        for key in ("frames", "states", "targets", "timestamps"):
+            if key in episode:
+                shard = path.resolve().parent / episode[key]
+                stat = shard.stat()
+                result[str(shard)] = [stat.st_size, stat.st_mtime_ns, stat.st_ino]
+    return result
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--train-data", required=True, type=Path)
+    parser.add_argument("--val-data", required=True, type=Path)
+    parser.add_argument("--run-dir", required=True, type=Path)
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--warmup-epochs", type=int, default=20)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--fine-tune-blocks", type=int, default=3)
+    parser.add_argument("--head-learning-rate", type=float, default=1e-3)
+    parser.add_argument("--backbone-learning-rate", type=float, default=1e-4)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--max-seconds", type=float, default=14400)
+    parser.add_argument("--checkpoint-seconds", type=float, default=60)
+    parser.add_argument("--heartbeat-seconds", type=float, default=30)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--nas-root", type=Path)
+    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--no-pretrained", action="store_true", help="Explicit scratch initialization; never download weights")
+    parser.add_argument("--allow-local-smoke", action="store_true")
+    parser.add_argument("--allow-cpu-smoke", action="store_true", help="Explicit tiny CPU test only; real training requires MPS")
+    args = parser.parse_args(argv)
+    positive = (args.epochs, args.batch_size, args.fine_tune_blocks, args.head_learning_rate,
+                args.backbone_learning_rate, args.grad_clip, args.max_seconds,
+                args.checkpoint_seconds, args.heartbeat_seconds, args.threads)
+    if not all(math.isfinite(value) and value > 0 for value in positive) or args.warmup_epochs < 0 or args.weight_decay < 0:
+        parser.error("Epochs, batch, rates, clipping and time limits must be positive; warmup and weight decay nonnegative")
+    if args.heartbeat_seconds > 60:
+        parser.error("Heartbeat interval must be at most 60 seconds")
+    if not args.nas_root and not args.allow_local_smoke:
+        parser.error("--nas-root is required unless --allow-local-smoke is explicit")
+    if args.allow_local_smoke or args.allow_cpu_smoke:
+        if args.epochs > 2 or args.max_seconds > 60:
+            parser.error("Explicit smoke runs are limited to two epochs and 60 seconds")
+    if args.allow_cpu_smoke and not args.no_pretrained:
+        parser.error("CPU smoke requires --no-pretrained; pretrained training belongs on Studio MPS")
+    if os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK", "0").lower() not in ("0", "false", ""):
+        parser.error("Disable PYTORCH_ENABLE_MPS_FALLBACK: silent CPU fallback is forbidden")
+    if not args.allow_cpu_smoke and not torch.backends.mps.is_available():
+        parser.error("MPS unavailable: run training on the Mac Studio; no automatic device fallback")
+    device = torch.device("cpu" if args.allow_cpu_smoke else "mps")
+    nas = mounted_nas(args.nas_root) if args.nas_root else None
+    run = args.run_dir.expanduser().resolve()
+    if not args.resume and run.exists():
+        parser.error(f"Refusing to overwrite existing fresh run {run}")
+    if args.resume and (not run.is_dir() or args.resume.resolve().parent != run):
+        parser.error("Resume checkpoint must belong to the existing --run-dir")
+    if nas and not args.resume and (nas / run.name).exists():
+        parser.error(f"Refusing to overwrite existing NAS run {nas / run.name}")
+    from .planner_data import PlannerDataset
+    from .planner_model import MobileNetWaypointPlanner, load_planner_state
+    train_manifest, val_manifest = validate_pair(args.train_data, args.val_data)
+    fingerprints = (shard_fingerprint(args.train_data, train_manifest), shard_fingerprint(args.val_data, val_manifest))
+    train_data, val_data = PlannerDataset(args.train_data), PlannerDataset(args.val_data)
+    if not len(train_data) or not len(val_data):
+        raise ValueError("Training and validation datasets must be nonempty")
+    source = source_identity()
+    identity = {"schema": TRAINER_SCHEMA, "model_contract": MODEL_CONTRACT,
+                "model_config": {"fine_tune_blocks": args.fine_tune_blocks, "pretrained": not args.no_pretrained},
+                "train_manifest_sha256": hashlib.sha256(args.train_data.read_bytes()).hexdigest(),
+                "val_manifest_sha256": hashlib.sha256(args.val_data.read_bytes()).hexdigest(),
+                "source": source, "seed": args.seed, "device": device.type,
+                "batch_size": args.batch_size, "epochs": args.epochs, "warmup_epochs": args.warmup_epochs,
+                "threads": args.threads, "head_learning_rate": args.head_learning_rate,
+                "backbone_learning_rate": args.backbone_learning_rate, "weight_decay": args.weight_decay,
+                "grad_clip": args.grad_clip, "deterministic_algorithms": True,
+                "batch_norm_running_stats": "frozen"}
+    checkpoint = None
+    if args.resume:
+        checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False)
+        if checkpoint.get("identity") != identity:
+            raise ValueError("Resume identity differs: dataset, source, model, seed or training configuration changed")
+        if checkpoint.get("model_contract") != MODEL_CONTRACT:
+            raise ValueError("Incompatible planner model contract")
+    torch.set_num_threads(args.threads)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.use_deterministic_algorithms(True)
+    # Restoring a checkpoint must never fetch ImageNet weights.
+    model = MobileNetWaypointPlanner(pretrained=not args.no_pretrained and not args.resume,
+                                    fine_tune_blocks=args.fine_tune_blocks).to(device)
+    optimizer = torch.optim.AdamW([
+        {"params": list(model.head.parameters()), "lr": args.head_learning_rate, "name": "head"},
+        {"params": list(model.backbone.parameters()), "lr": args.backbone_learning_rate, "name": "backbone"},
+    ], weight_decay=args.weight_decay)
+    epoch, batch_offset, best = 0, 0, float("inf")
+    train_sum, train_count, epoch_elapsed, cumulative_before = 0.0, 0, 0.0, 0.0
+    if checkpoint:
+        epoch, batch_offset, best = checkpoint["epoch"], checkpoint["batch_offset"], checkpoint["best_eval_mse"]
+        if not 0 <= epoch <= args.epochs or not 0 <= batch_offset <= len(train_data):
+            raise ValueError("Invalid checkpoint epoch or batch offset")
+        load_planner_state(model, checkpoint)
+        model.initialized_from = checkpoint.get("parameter_metadata", {}).get("initialized_from")
+        model.configure_phase(epoch, args.warmup_epochs)
+        if checkpoint["trainable_parameters"] != [name for name, p in model.named_parameters() if p.requires_grad]:
+            raise ValueError("Resume model trainability differs")
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        for state in optimizer.state.values():
+            for name, value in state.items():
+                if torch.is_tensor(value):
+                    state[name] = value.to(device)
+        train_sum, train_count = checkpoint["train_sum"], checkpoint["train_count"]
+        epoch_elapsed, cumulative_before = checkpoint["epoch_elapsed"], checkpoint["cumulative_wall_seconds"]
+        random.setstate(checkpoint["rng_python"])
+        np.random.set_state(checkpoint["rng_numpy"])
+        torch.set_rng_state(checkpoint["rng_torch"])
+        if device.type == "mps":
+            torch.mps.set_rng_state(checkpoint["rng_mps"])
+    model.configure_phase(epoch, args.warmup_epochs)
+    run.mkdir(parents=True, exist_ok=True)
+    config = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
+    atomic_json(run / "config.json", config)
+    atomic_json(run / "manifest.json", {"identity": identity, "train_samples": len(train_data),
+                                        "eval_samples": len(val_data), "simulator_only": True,
+                                        "train_scenes": [e["scene_id"] for e in train_manifest["episodes"]],
+                                        "validation_scenes": [e["scene_id"] for e in val_manifest["episodes"]]})
+    metrics_path = run / "metrics.jsonl"
+    # The checkpoint is authoritative after a crash between writing metrics and saving latest.
+    if checkpoint and metrics_path.exists():
+        rows = [json.loads(line) for line in metrics_path.read_text().splitlines() if line.strip()]
+        rows = [row for row in rows if row["epoch"] <= epoch]
+        metrics_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    metrics_path.touch(exist_ok=True)
+    started = epoch_started = last_saved = time.monotonic()
+    stopped = False
+    status = {"status": "running", "completed_epochs": epoch, "requested_epochs": args.epochs,
+              "model_contract": MODEL_CONTRACT, "device": device.type, "simulator_only": True,
+              "run_name": run.name, "batch_offset": batch_offset, "source": identity["source"]}
+    status_lock = threading.Lock()
+    heartbeat_stop = threading.Event()
+
+    def elapsed():
+        return cumulative_before + time.monotonic() - started
+
+    def write_status():
+        with status_lock:
+            observed = datetime.now(timezone.utc).isoformat()
+            status.update(timestamp_utc=observed, observed_at_utc=observed, elapsed_seconds=elapsed())
+            atomic_json(run / "experiment.json", status)
+            atomic_json(run / "heartbeat.json", status)
+
+    def heartbeat():
+        while not heartbeat_stop.wait(args.heartbeat_seconds):
+            write_status()
+
+    def stop(signum, frame):
+        nonlocal stopped
+        stopped = True
+
+    handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+    def expired():
+        return stopped or elapsed() >= args.max_seconds
+
+    def save(name="latest.pt"):
+        nonlocal last_saved
+        model.configure_phase(epoch, args.warmup_epochs)
+        value = {"model_contract": MODEL_CONTRACT, "model": model.state_dict(),
+                 "optimizer": optimizer.state_dict(), "identity": identity, "config": config,
+                 "parameter_metadata": model.parameter_metadata(),
+                 "trainable_parameters": [name for name, p in model.named_parameters() if p.requires_grad],
+                 "epoch": epoch, "completed_epochs": epoch, "batch_offset": batch_offset,
+                 "best_eval_mse": best, "train_sum": train_sum, "train_count": train_count,
+                 "epoch_elapsed": epoch_elapsed + time.monotonic() - epoch_started,
+                 "cumulative_wall_seconds": elapsed(), "rng_python": random.getstate(),
+                 "rng_numpy": np.random.get_state(), "rng_torch": torch.get_rng_state(),
+                 "rng_mps": torch.mps.get_rng_state() if device.type == "mps" else None}
+        value.update(environment_metadata=train_manifest.get("environment_metadata", train_manifest.get("environment")),
+                     contract_hash=train_manifest.get("contract_hash"),
+                     source_commit=identity["source"]["git_revision"],
+                     train_scene_seeds=sorted({e["seed"] for e in train_manifest["episodes"]}),
+                     validation_scene_seeds=sorted({e["seed"] for e in val_manifest["episodes"]}),
+                     train_scene_ids=[e["scene_id"] for e in train_manifest["episodes"]],
+                     validation_scene_ids=[e["scene_id"] for e in val_manifest["episodes"]],
+                     data_identity={key: identity[key] for key in ("train_manifest_sha256", "val_manifest_sha256")})
+        target = run / name
+        atomic_save(value, target)  # Local safety always precedes the NAS write.
+        write_status()
+        if nas:
+            for source in (target, *(run / item for item in ("config.json", "manifest.json", "metrics.jsonl", "heartbeat.json", "experiment.json"))):
+                sync_checkpoint(source, nas, run.name)
+        last_saved = time.monotonic()
+
+    def tensors(dataset, ids):
+        samples = [dataset[int(i)] for i in ids]
+        return tuple(torch.from_numpy(np.stack([sample[column] for sample in samples])).to(device)
+                     for column in range(3))
+
+    write_status()
+    thread = threading.Thread(target=heartbeat, name="planner-heartbeat", daemon=True)
+    thread.start()
+    try:
+        while epoch < args.epochs and not expired():
+            # Full hashes are checked at startup/resume; epoch boundaries recheck the
+            # manifest identity and file fingerprints without re-reading all RGB data.
+            validate_pair(args.train_data, args.val_data, check_hashes=False)
+            if fingerprints != (shard_fingerprint(args.train_data, train_manifest), shard_fingerprint(args.val_data, val_manifest)):
+                raise ValueError("Dataset shard changed during training")
+            if (hashlib.sha256(args.train_data.read_bytes()).hexdigest() != identity["train_manifest_sha256"] or
+                    hashlib.sha256(args.val_data.read_bytes()).hexdigest() != identity["val_manifest_sha256"]):
+                raise ValueError("Dataset identity changed during training")
+            model.train()
+            phase = model.configure_phase(epoch, args.warmup_epochs)
+            trainable = model.parameter_metadata()["trainable_parameters"]
+            with status_lock:
+                status.update(phase=phase, trainable_parameters=trainable)
+            order = np.random.default_rng(args.seed + epoch).permutation(len(train_data))
+            while batch_offset < len(order) and not expired():
+                ids = order[batch_offset:batch_offset + args.batch_size]
+                images, states, targets = tensors(train_data, ids)
+                optimizer.zero_grad(set_to_none=True)
+                loss = nn.functional.mse_loss(model(images, states), targets.float())
+                value = loss.item()
+                if not math.isfinite(value):
+                    raise ValueError("Nonfinite training loss before optimizer update")
+                loss.backward()
+                # error_if_nonfinite checks the un-clipped total gradient norm before step.
+                nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip, error_if_nonfinite=True)
+                optimizer.step()
+                train_sum += value * targets.numel()
+                train_count += targets.numel()
+                batch_offset += len(ids)
+                with status_lock:
+                    status.update(batch_offset=batch_offset, completed_epochs=epoch)
+                if time.monotonic() - last_saved >= args.checkpoint_seconds:
+                    save()
+            if batch_offset < len(order) or expired():
+                break
+            model.eval()
+            total, count = 0.0, 0
+            with torch.no_grad():
+                for offset in range(0, len(val_data), args.batch_size):
+                    if expired():
+                        break
+                    images, states, targets = tensors(val_data, range(offset, min(offset + args.batch_size, len(val_data))))
+                    value = nn.functional.mse_loss(model(images, states), targets.float(), reduction="sum").item()
+                    if not math.isfinite(value):
+                        raise ValueError("Nonfinite validation loss")
+                    total += value
+                    count += targets.numel()
+            if count != len(val_data) * 9:
+                break
+            evaluation = total / count
+            duration = epoch_elapsed + time.monotonic() - epoch_started
+            metric = {"epoch": epoch + 1, "train_mse": train_sum / train_count, "eval_mse": evaluation,
+                      "epoch_seconds": duration, "samples_per_second": len(train_data) / max(duration, 1e-9),
+                      "cumulative_wall_seconds": elapsed(), "phase": phase, "trainable_parameters": trainable,
+                      "batch_size": args.batch_size, "device": device.type, "cpu_threads": args.threads}
+            with metrics_path.open("a") as stream:
+                stream.write(json.dumps(metric, allow_nan=False) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            epoch += 1
+            batch_offset, train_sum, train_count, epoch_elapsed = 0, 0.0, 0, 0.0
+            epoch_started = time.monotonic()
+            with status_lock:
+                status.update(completed_epochs=epoch, batch_offset=0, best_eval_mse=min(best, evaluation))
+            improved = evaluation < best
+            best = min(best, evaluation)
+            if improved:
+                save("best.pt")
+            save()
+            print(json.dumps(metric), flush=True)
+        with status_lock:
+            status["status"] = "complete" if epoch == args.epochs else ("interrupted" if stopped else "time_budget")
+        save()
+        return 0 if epoch == args.epochs else 2
+    except BaseException as error:
+        with status_lock:
+            status.update(status="failed", error=f"{type(error).__name__}: {error}")
+        try:
+            save()
+        except BaseException as save_error:
+            with status_lock:
+                status["checkpoint_error"] = f"{type(save_error).__name__}: {save_error}"
+            write_status()
+        raise
+    finally:
+        heartbeat_stop.set()
+        thread.join(timeout=1)
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

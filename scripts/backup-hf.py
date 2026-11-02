@@ -21,6 +21,7 @@ METADATA = ('experiment.json', 'selection.json', 'evaluation.json',
             'warm-development.json', 'final-development.json',
             'config.json', 'manifest.json', 'metrics.jsonl')
 STAGE_METADATA = ('config.json', 'manifest.json', 'metrics.jsonl')
+PLANNER_CONTRACT = 'mobilenetv3large224-state13-world-waypoints3-v1'
 
 
 def allowed_file(root, name):
@@ -42,8 +43,42 @@ def read_json(root, name):
 
 
 def completed(root):
-    if read_json(root, 'experiment.json').get('status') != 'complete':
+    experiment = read_json(root, 'experiment.json')
+    if experiment.get('status') != 'complete':
         raise ValueError('Only completed experiment runs can be backed up')
+    return experiment
+
+
+def checkpoint_name(root, recorded):
+    """Normalize only the two legacy stages or a selected run-root planner file."""
+    if not isinstance(recorded, str):
+        raise ValueError('Completed run must identify its evaluated checkpoint')
+    path = Path(recorded)
+    if path.parts[-2:] in (('warm', 'best.pt'), ('final', 'best.pt')):
+        return '/'.join(path.parts[-2:])
+    if path.name in ('best.pt', 'latest.pt') and (
+            path.parts == (path.name,) or path.is_absolute() and path.parent.name == root.name):
+        return path.name
+    raise ValueError('Only selected warm/best.pt, final/best.pt, or run-root planner best.pt/latest.pt may be backed up')
+
+
+def planner_metadata(root, experiment, evaluation):
+    """Validate JSON provenance without importing torch or unpickling weights."""
+    if experiment.get('model_contract') != PLANNER_CONTRACT or evaluation.get('model_contract') != PLANNER_CONTRACT:
+        raise ValueError('Run-root checkpoints require matching planner model contracts')
+    if evaluation.get('status') != 'complete' or evaluation.get('evaluation_kind') != 'simulator_learned_policy_replay':
+        raise ValueError('Run-root planner checkpoint requires a complete learned-policy evaluation')
+    expected = evaluation.get('checkpoint_sha256')
+    if not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected):
+        raise ValueError('Run-root planner evaluation must declare checkpoint_sha256')
+    # These root files are necessary to explain and resume the selected new trainer.
+    read_json(root, 'config.json')
+    manifest = read_json(root, 'manifest.json')
+    allowed_file(root, 'metrics.jsonl')
+    if manifest.get('identity', {}).get('model_contract') != PLANNER_CONTRACT:
+        raise ValueError('Planner training manifest model contract disagrees')
+    return {'model_contract': PLANNER_CONTRACT, 'trainer_status': experiment['status'],
+            'evaluation_status': evaluation['status']}
 
 
 def digest(path):
@@ -56,23 +91,21 @@ def digest(path):
 
 def prepare(root: Path, staging: Path):
     root = root.resolve(strict=True)
-    completed(root)
+    experiment = completed(root)
     evaluation = read_json(root, 'evaluation.json')
     selection = read_json(root, 'selection.json') if (root / 'selection.json').exists() else {}
     selected = selection.get('selected_checkpoint') or evaluation.get('checkpoint')
-    if not isinstance(selected, str):
-        raise ValueError('Completed run must identify its evaluated checkpoint')
-    parts = Path(selected).parts
     # Absolute recorded paths may refer to the original Studio location after restore.
-    checkpoint = '/'.join(parts[-2:])
-    if checkpoint not in ('warm/best.pt', 'final/best.pt'):
-        raise ValueError('Only the selected warm/best.pt or final/best.pt may be backed up')
+    checkpoint = checkpoint_name(root, selected)
     reported = evaluation.get('checkpoint')
-    if not isinstance(reported, str) or Path(reported).parts[-2:] != tuple(checkpoint.split('/')):
+    if not isinstance(reported, str) or checkpoint_name(root, reported) != checkpoint:
         raise ValueError('Selection and held-out evaluation checkpoint disagree')
+    root_planner = '/' not in checkpoint
+    provenance = planner_metadata(root, experiment, evaluation) if root_planner else {}
     names = [name for name in METADATA if (root / name).exists()]
-    stage = checkpoint.split('/')[0]
-    names += [f'{stage}/{name}' for name in STAGE_METADATA if (root / stage / name).exists()]
+    if not root_planner:
+        stage = checkpoint.split('/')[0]
+        names += [f'{stage}/{name}' for name in STAGE_METADATA if (root / stage / name).exists()]
     names.append(checkpoint)
     records = []
     for name in sorted(names):
@@ -86,12 +119,14 @@ def prepare(root: Path, staging: Path):
         if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino) or digest(source) != sha:
             raise ValueError('Run files changed while staging; retry after all writers stop')
         records.append({'path': name, 'bytes': target.stat().st_size, 'sha256': sha})
+    if root_planner and next(item['sha256'] for item in records if item['path'] == checkpoint) != evaluation['checkpoint_sha256']:
+        raise ValueError('Selected planner checkpoint SHA-256 disagrees with held-out evaluation')
     completed(root)
     # Recheck every source once the complete staging set exists.
     for item in records:
         if digest(allowed_file(root, item['path'])) != item['sha256']:
             raise ValueError('Run changed during backup staging')
-    manifest = {'schema': 1, 'run': root.name, 'selected_checkpoint': checkpoint, 'files': records}
+    manifest = {'schema': 1, 'run': root.name, 'selected_checkpoint': checkpoint, 'files': records, **provenance}
     encoded = json.dumps(manifest, sort_keys=True, indent=2).encode() + b'\n'
     content_hash = hashlib.sha256(encoded).hexdigest()
     run_name = re.sub(r'[^A-Za-z0-9_.-]', '_', root.name)[:100]
