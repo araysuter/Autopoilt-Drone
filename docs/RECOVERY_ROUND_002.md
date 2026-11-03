@@ -1,0 +1,214 @@
+# DAgger recovery and longer action memory
+
+This is a simulator-only experiment. The original planner remains the baseline;
+new data, lower supervised loss, and a longer memory are not proof of improved
+closed-loop navigation. Original datasets and checkpoints remain unchanged.
+
+## Diagnosis
+
+Instrumented replay reproduced all 45 selected saved outcomes. The five new
+timeouts were moving loops in crate yard, side switch, offset corridor and cross
+streets. Both earlier control policies completed those five layouts. The replay
+also found unsafe predicted segments before five collisions and an out-of-bounds
+target before a boundary exit. These are observed failure mechanisms, not proof
+of a single underlying cause.
+
+Across the timeout traces, 89 nontrivial position returns had lags of 2.3–23.4
+seconds. A 12.7-second history covers 74 of those events; 15 exceed it. Extending
+the old 1.5-second window is a justified experiment, but does not give the model
+a persistent map or guarantee that it will never retrace a route.
+
+The old teacher could direct an off-route drone back toward a historical route
+when a shorter safe route existed from its current position. The replacement
+teacher computes a canonical current-position-to-goal visibility-graph route.
+Scene geometry and teacher diagnostics remain privileged supervision and never
+enter the learned policy's inputs.
+
+## Teacher acceptance
+
+The accepted quality report contains 51 successful recovery cases and two
+correct unsafe-origin rejections. Actual student prefixes replayed with zero
+position and velocity error. The initial rejected report is preserved: two
+probes began inside the supervision clearance, so they were retained as negative
+controls and replaced by earlier safe prefixes for the positive recovery gate.
+
+Accepted report SHA256:
+`f812c7ba0d43c48966de77f1214eba7d0d342ab329056ce7cc2c52c2a010398d`.
+Teacher source SHA256:
+`19cc7ab2056e8d3fa833e0424e697617a4107a20d171d350afd14efbe6e7f5ae`.
+
+This demonstrates bounded recovery from tested safe states, not universal
+recoverability. Invalid origins are excluded as target labels, not erased from
+the raw observations.
+
+## Collection and learning contract
+
+Collection completed 180 initial flights and 60 recovery forks, with 86,260
+recorded image observations in nine immutable source manifests. All 60 teacher
+recovery flights succeeded. Observations include replayed prefixes; this count
+does not mean 86,260 distinct scenes or independent examples. The allocated raw
+files occupy about 21.8 GB, including validated unused zero-filled array tails.
+There are 77,609 eligible target endpoints. All 5,035 invalid expert-label rows
+remain in the raw data and are masked from supervision; recovery context-only
+prefix rows are also excluded as targets.
+It covers 20 scene families, emphasizing the observed failure families and
+including geometry perturbations. Training and validation have separate scene
+groups; related student and recovery flights stay in the same split. Historical
+evaluation scenes and new reserved tests are excluded from collection.
+
+Student rollouts retain the policy's actual actions and failures. Recovery
+flights replay a saved student prefix exactly, then let the teacher take over
+from a safe earlier state. The prefix supplies causal memory context but no
+recovery target endpoints. Failed teacher recoveries remain in the raw dataset
+with all recovery endpoints masked out. Each observation retains its image,
+telemetry, label validity, and the exact eight completed 80 Hz command samples.
+
+The collection's first attempt stopped on a progress-checking race when a
+temporary flight directory was atomically renamed. A runtime-only disk-scan
+fix resumed from the committed flights under the original deadline. No model,
+teacher, collection source, plan, or completed flight was replaced. Original
+logs and the corrected runtime wrapper are preserved in the provenance archive.
+The round completed with full array-hash and grouped-split verification.
+Its manifest SHA256 is
+`12cc34411018bf0b3b8f632aa1acff662e86796229c90b91bd24e3866d64cc6d`.
+
+The new model contract is
+`mobilenetv3large224-state13-action9-context128-gru256-waypoints3-v1`.
+It combines frozen MobileNet image features, the existing 13 telemetry inputs,
+and nine values describing the previous completed command interval. It uses
+128 observations at 10 Hz, spanning 12.7 seconds, with the same causal window
+and episode reset in training and evaluation. A 256-unit recurrent memory head
+learns a correction to the original planner. Its final correction layer starts
+at zero, reproducing the parent before training. Total parameters: 6,335,810;
+trainable parameters: 1,385,993. No physical-prediction head is added.
+
+Training mixes equal numbers of original anchor and new DAgger endpoints.
+Original anchors match the frozen parent's predictions; they do not reuse the
+old teacher's conflicting targets. New DAgger examples learn valid new-teacher
+targets, with episode balancing and extra sampling around failures. Original
+encoder features are reused without retraining or changing the parent.
+
+## Verification and training gates
+
+The six-flight production pilot retained both student collisions and completed
+both safe teacher recovery forks. Backup validation covered all 15 array types,
+hashes, finite values, command timing, recovery prefix evidence and split groups:
+2,438 observations, 2,225 target endpoints and 19,488 commands.
+
+Actual Studio MPS tests passed forward/backward, frozen-parent preservation,
+action-history sensitivity and window/session parity. Among tested batch sizes
+64, 128, 256 and 512, batch 512 had the highest synchronized training throughput
+in the isolated model benchmark. This does not guarantee full-run throughput.
+Actual feature-cache parity was within 1e-5, both 64/128 contexts passed causal
+sampling checks, and completed-cache resume performed no re-encoding.
+
+The integrated teacher/model/collector/cache/trainer/evaluator/backup/dashboard
+test selection passed 128 tests. Actual Studio MPS training also passed an exact
+resume test: three updates, a SHA-verified restore from the mounted NAS, and two
+more updates produced bitwise-identical model, optimizer, RNG and accumulated
+training state to five uninterrupted updates. The frozen parent stayed unchanged,
+the memory parameters changed, and there was no new swap. This was a five-update
+preflight, not a completed epoch or navigation-improvement result.
+
+The full feature pipeline also passed causal-history, endpoint-mask, grouped
+split and resident-loading checks. Training uses 246,325 eligible targets and
+validation uses 50,068, including the original anchor views. All features fit
+in 4,745,132,712 bytes of resident arrays (about 4.42 GiB). No pilot flights are
+included. The NAS feature snapshot verified all 5,932 files and retains an
+explicit source-path mapping for restoration.
+
+The lossless raw dataset version is
+`b72dcde0ad69f8c812783ce5388de2bfe81c701c1afb8366e91d3c3e0981da68`,
+published under `datasets/planner-dagger-v1` on the NAS. Its payload and
+completion index total 2,537,604,308 bytes. All file hashes passed after copying.
+The backup's old 8 MiB/s NAS cap was raised to 64 MiB/s by a recorded runtime
+wrapper; source and prepared archives were unchanged, and verified partial
+files were reused. The same version is now complete in the existing private HF
+bucket. All 398 payloads and the completion marker were restored and SHA-checked
+on the Studio, including every member of all 240 archives. Privacy was verified
+before and after publication, and older versions remain untouched. Combined
+working and backup storage is approximately 37.03 GB, below the 100 GB budget.
+
+Publication receipt SHA256:
+`20f0cdc6b85a308047f1b797669ce8bab039e93f5103343a212af59cf3a4285c`.
+
+## First bounded training stage
+
+`studio-recovery-001` completed one epoch (482 optimizer updates) in about four
+minutes on Studio MPS, batch 512, FP32, LR 1e-4, equal anchor/DAgger sampling and
+zero additional residual penalty. It stopped at its declared one-epoch review
+boundary; its overall configured ceiling is 50 epochs. No new swap was observed.
+The original parent tensors remained bitwise unchanged. Actual NAS checkpoint
+hashes and a separate strict candidate restoration check passed.
+
+Training/validation teacher waypoint RMSE was 20.01/22.35 cm. Validation drift
+from the parent on original anchors was 3.92 cm; validation mixed objective was
+0.00858117. These measure supervised behavior and retention, not flight success.
+Best checkpoint SHA256:
+`a8bc7565dcc7d03e918c35a6ccbcdb10b0fa8cad43b5dd7d5610a54765109c6c`.
+
+The completed comparison flew both policies on the same 40 development courses.
+All 80 flight records, logs and checkpoint snapshots were verified locally and
+on the NAS, with source and weights unchanged.
+
+| Policy | Successes | Collisions | Boundary exits | Timeouts |
+| --- | ---: | ---: | ---: | ---: |
+| Original planner | 34/40 | 5 | 1 | 0 |
+| First action-memory epoch | 17/40 | 7 | 10 | 6 |
+
+Fifteen courses succeeded for both; 19 succeeded only for the parent, two only
+for the candidate, and four failed for both. This candidate regressed and is
+not promoted. The private current-run dashboard publishes these actual
+development results; no reserved final-test courses were consumed.
+
+## Retention correction under preparation
+
+The first objective had a concrete coverage gap: all legacy anchor observations
+used zero action history with availability zero, while actual flights have
+available actions after the first observation. The memory head can distinguish
+these input domains. Small error on the legacy anchors therefore does not bound
+its changes on real flight histories. Actual validation DAgger parent drift was
+14.63 cm, much larger than the legacy-anchor 3.92 cm. This gap is a plausible
+mechanism, not proven to be the sole cause of the regression.
+
+The next bounded experiment will add action-matched retention from 29 existing
+successful original-policy flights: 10,313 observations across all 20 families.
+Their actual action history and contiguous observations will be preserved.
+All 10,313 finite observations can receive parent-prediction retention targets.
+Of these, 1,093 have no valid new-teacher label; those teacher labels remain
+masked in DAgger. This is a distinct supervision source, not permission to
+reuse invalid teacher labels. Both original and derived mask identities are
+recorded.
+The proposed training mix is 25% legacy anchors, 25% action-matched retention,
+and 50% verified DAgger. The original DAgger rows remain available; overlapping
+training views intentionally regularize the same states toward both the parent
+and teacher rather than masquerading as independent observations. Validation
+groups remain separate. This view requires no new raw data or image encoding.
+The epoch stays fixed at 246,325 samples and 482 optimizer updates so adding a
+view does not silently lengthen training. Episode balancing makes the local
+retention weight on these 29 flights stronger than the global mixture alone
+suggests; realized per-episode sampling counts must be recorded.
+
+The original planner remains selected. Do not continue the failed objective
+unchanged for 50 epochs or describe a longer memory as a demonstrated fix.
+
+The trainer has a 50-epoch ceiling and at most five additional completed epochs
+per invocation. Start with a bounded stage, then compare actual learned-policy
+flights against the unchanged parent on fixed development scenes. Select using
+successes, collisions, boundary exits and timeouts, not supervised loss alone.
+Do not automatically spend the whole budget on a regressing candidate.
+
+Development scenes 650040–650079 are for this round's comparisons. Historical
+tests 700000–700119 are consumed evidence. Scenes 700120–700159 are reserved for
+one final selected-candidate comparison, with 700160–700199 still reserved.
+History truncation and action-history removal are dependency probes; evaluate
+them separately from normal flight scores.
+
+Data and checkpoints stay out of Git. Dataset versions are published directly
+from the Studio to the mounted NAS and the existing private Hugging Face bucket,
+with hashes and completion markers. Collection and training use separate pinned
+source checkouts: collection/cache source
+`c9d2ab67f26a42e1ccee50f7ac76e2b9e3b48008`, training/evaluation source
+`788fa50ac864cb8b644ae2f74f2212d79cf5209c`. Later documentation commits do not
+change those running checkouts or exact-resume identities. The dashboard remains
+private and read-only.

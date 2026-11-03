@@ -6,10 +6,41 @@
 | --- | --- |
 | GitHub `araysuter/Autopoilt-Drone` | Source code, pinned dependencies, tests, launch scripts, documentation |
 | Studio `~/ai/drone-model/runs/<run-id>` | Active checkpoints, metrics, evaluation reports and recorded datasets |
-| NAS `/Volumes/ML_Checkpoints/drone-model/<run-id>` | Regular checkpoint copies and selected replay artifacts |
-| Optional private Hugging Face bucket | Off-site backup of selected checkpoints, manifests and evaluation reports |
+| NAS `/Volumes/ML_Checkpoints/drone-model` | Full versioned archive of datasets, runs, checkpoints, replays, source provenance and reports |
+| Private Hugging Face bucket `araysuter/Autopoilt-Drone` | Compact canonical dataset iterations, selected checkpoints and their verification records |
 
 GitHub does not contain model binaries, datasets, credentials or run artifacts. The Studio dashboard reads run files directly; it is not the source of truth for weights.
+
+## Retention policy clarified on 2026-11-03
+
+The NAS has the full user-configured **2.5 TB** available to this project. Keep
+well-named versions and their records; do not delete archived experiments or
+datasets merely to satisfy the earlier 100 GB experiment allowance. Use unique
+run IDs, content-addressed dataset versions, and immutable checkpoint records.
+Mutable `latest` pointers are conveniences, not a replacement for the archive.
+Verify the actual mounted volume before writing; never create a local substitute
+for a missing NAS mount.
+
+The **100 GB ceiling applies to Hugging Face**, where uploads should be selective:
+one canonical copy per published iteration, selected evaluated checkpoints, and
+small manifests/proofs. Keep intermediate checkpoints, duplicate payloads,
+derived feature caches and detailed experiment history on the NAS. A new
+training view over an existing raw release should reference that release and
+publish only its small view descriptor and provenance, rather than uploading
+the raw dataset again. Preserve existing published releases unless a deliberate
+retention change is authorized; do not enable automatic delete-mirroring.
+
+The earlier recovery-round combined 100 GB accounting is retained as historical
+evidence, not a new NAS quota. Storage retention does not change RAM/swap guards
+or bounded training-run limits. Studio files remain the active working copies;
+the NAS is the long-term archive.
+
+On 2026-11-03, raw DAgger release
+`b72dcde0ad69f8c812783ce5388de2bfe81c701c1afb8366e91d3c3e0981da68`
+was verified on both NAS and private HF: 399 objects totaling 2,537,604,308 bytes
+per destination. Every payload and archive member passed restoration checks.
+Verified private HF usage after that release was 14,248,455,400 bytes; recheck
+current account usage before each subsequent upload.
 
 ## Private Hugging Face backup
 
