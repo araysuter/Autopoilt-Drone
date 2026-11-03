@@ -6,6 +6,7 @@ three-minute preflight; a longer experiment must be requested explicitly.
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -26,6 +27,54 @@ from .training import atomic_save, mounted_nas
 from .temporal_model import MODEL_CONTRACT, PARENT_MODEL_CONTRACT, TemporalWaypointPlanner, load_temporal_state
 
 TRAINER_SCHEMA = "temporal-cached-training-v1"
+RUNTIME_CHECKPOINT_KEYS = {"model", "optimizer", "optimizer_state_dict", "scaler", "scheduler", "lr_scheduler"}
+
+
+def checkpoint_metadata(saved: dict) -> dict:
+    """Retain all JSON provenance, including nested edit ancestry, without runtime state."""
+    def copy(value):
+        if isinstance(value, dict):
+            return {key: copy(item) for key, item in value.items()
+                    if key not in RUNTIME_CHECKPOINT_KEYS and not key.startswith("rng_")}
+        if isinstance(value, (list, tuple)):
+            return [copy(item) for item in value]
+        return deepcopy(value)
+    metadata = copy(saved)
+    # Checkpoints contain trusted local tensors, but ancestry must remain reviewable
+    # JSON and must never smuggle optimizer/RNG tensors into a new run's identity.
+    json.dumps(metadata, allow_nan=False)
+    return metadata
+
+
+def initialize_temporal_weights(model: nn.Module, saved: dict, *, environment_metadata: dict,
+                                contract_hash: str) -> None:
+    """Load only temporal weights after proving the supplied frozen parent is exact."""
+    if saved.get("model_contract") != MODEL_CONTRACT or saved.get("checkpoint_type") not in (
+        "temporal-training", "evaluation-only-weight-edit"
+    ):
+        raise ValueError("Temporal initialization requires a temporal-training or evaluation-only-weight-edit checkpoint")
+    if saved.get("environment_metadata") != environment_metadata or saved.get("contract_hash") != contract_hash:
+        raise ValueError("Temporal initialization environment metadata or contract hash differs")
+    expected_metadata = model.parameter_metadata()
+    if saved.get("model_metadata") != expected_metadata:
+        raise ValueError("Temporal initialization model metadata differs from the supplied parent/contract")
+    expected = model.state_dict()
+    actual = saved.get("model")
+    if not isinstance(actual, dict) or set(actual) != set(expected):
+        raise ValueError("Temporal initialization model tensor names differ")
+    trainable_names = {name for name, value in model.named_parameters() if value.requires_grad}
+    for name, reference in expected.items():
+        value = actual[name]
+        if (not torch.is_tensor(value) or value.layout != torch.strided or value.dtype != reference.dtype
+                or value.shape != reference.shape):
+            raise ValueError(f"Temporal initialization tensor dtype/shape differs: {name}")
+        if value.is_complex() or (value.is_floating_point() and not bool(torch.isfinite(value).all())):
+            raise ValueError(f"Temporal initialization tensor is nonfinite/unsupported: {name}")
+        if name not in trainable_names and not torch.equal(value.detach().cpu(), reference.detach().cpu()):
+            raise ValueError(f"Temporal initialization frozen parent tensor differs: {name}")
+    load_temporal_state(model, saved)
+    if model.parameter_metadata() != expected_metadata:
+        raise ValueError("Temporal initialization restored incompatible model metadata")
 
 
 def file_sha256(path: Path) -> str:
@@ -34,6 +83,25 @@ def file_sha256(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def immutable_file(path: Path, *, expected_sha256: str | None = None) -> tuple[Path, str]:
+    path = Path(path).expanduser().resolve(strict=True)
+    digest = file_sha256(path)
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError(f"Immutable initialization/ledger file changed: {path}")
+    return path, digest
+
+
+def evaluation_ledger(path: Path) -> dict:
+    content = json.loads(path.read_text())
+    keys = {"development_scene_seeds", "test_selection_scene_seeds"}
+    if not isinstance(content, dict) or set(content) - keys:
+        raise ValueError("Evaluation ledger must contain only development_scene_seeds/test_selection_scene_seeds")
+    for key, values in content.items():
+        if not isinstance(values, list) or any(type(seed) is not int or seed < 0 for seed in values):
+            raise ValueError(f"Evaluation ledger {key} must be a list of nonnegative integer seeds")
+    return content
 
 
 def tensor_fingerprint(model: nn.Module, *, trainable: bool) -> str:
@@ -92,7 +160,7 @@ def loss_report(totals: dict) -> dict:
             for name, row in totals.items() if row["elements"]}
 
 
-def lineage(parent: dict, train_data, val_data) -> dict:
+def lineage(parent: dict, train_data, val_data, *, initialization=None, ledger=None) -> dict:
     """Propagate full parent reservations, including frames filtered from training."""
     fields = {key: parent[key] for key in (
         "train_scene_seeds", "validation_scene_seeds", "train_scene_ids", "validation_scene_ids",
@@ -100,32 +168,45 @@ def lineage(parent: dict, train_data, val_data) -> dict:
         "train_used_scene_seeds", "validation_used_scene_seeds", "retired_test_scene_seeds", "retired_test_seeds",
         "development_scene_seeds", "development_used_scene_seeds", "observed_test_scene_seeds",
         "test_selection_scene_seeds", "test_used_for_selection_scene_seeds", "initialization") if key in parent}
-    fields["parent_provenance"] = {key: parent[key] for key in (
-        "identity", "manifest", "lineage", "parent_identity", "parent_checkpoint", "provenance",
-        "dataset_plan", "sources", "plan") if key in parent}
+    fields["parent_provenance"] = checkpoint_metadata(parent)
+    if initialization is not None:
+        fields["temporal_initialization"] = initialization
+    if ledger is not None:
+        fields["evaluation_ledger"] = ledger
+    ancestry = {"parent": fields["parent_provenance"], "initialization": initialization, "evaluation_ledger": ledger}
     actual_train = sorted({int(e["seed"]) for e in train_data.episodes})
     actual_val = sorted({int(e["seed"]) for e in val_data.episodes})
     def seeds(value, key):
         found = set()
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                found.update(seeds(item, key))
         if isinstance(value, dict):
             for name, item in value.items():
-                if name == key and isinstance(item, list):
-                    found.update(int(v) for v in item)
-                elif isinstance(item, dict):
+                if name == key:
+                    if not isinstance(item, (list, tuple)) or any(type(seed) is not int or seed < 0 for seed in item):
+                        raise ValueError(f"Invalid ancestral seed reservations: {key}")
+                    found.update(item)
+                elif isinstance(item, (dict, list, tuple)):
                     found.update(seeds(item, key))
         return found
-    reserved_test = seeds(parent, "reserved_test_scene_seeds") | set(range(700000, 700200))
+    reserved_test = seeds(ancestry, "reserved_test_scene_seeds") | set(range(700000, 700200))
     # Existing comparison tests and development tests never enter the learner.
     excluded = reserved_test | set(range(600000, 600120)) | set(range(600200, 600280)) | set(range(650000, 650040))
-    for key in ("retired_test_scene_seeds", "retired_test_seeds", "development_scene_seeds", "development_used_scene_seeds",
-                "observed_test_scene_seeds", "test_selection_scene_seeds", "test_used_for_selection_scene_seeds"):
-        excluded |= seeds(parent, key)
+    development = set(range(600000, 600120)) | set(range(600200, 600280)) | set(range(650000, 650040))
+    for key in ("development_scene_seeds", "development_used_scene_seeds", "observed_test_scene_seeds",
+                "previously_evaluated_test_scene_seeds"):
+        development |= seeds(ancestry, key)
+    selection = set()
+    for key in ("test_selection_scene_seeds", "test_selection_seeds", "selection_scene_seeds", "test_used_for_selection_scene_seeds"):
+        selection |= seeds(ancestry, key)
+    excluded |= development | selection | seeds(ancestry, "retired_test_scene_seeds") | seeds(ancestry, "retired_test_seeds")
     if excluded.intersection(actual_train + actual_val):
         raise ValueError("Temporal cache contains reserved evaluation/development seeds")
     fields.update(train_used_scene_seeds=actual_train, validation_used_scene_seeds=actual_val,
                   train_used_scene_ids=sorted(train_data.scene_ids), validation_used_scene_ids=sorted(val_data.scene_ids),
-                  reserved_test_scene_seeds=sorted(reserved_test), development_scene_seeds=sorted(
-                      set(range(600000, 600120)) | set(range(600200, 600280)) | set(range(650000, 650040))))
+                  reserved_test_scene_seeds=sorted(reserved_test), development_scene_seeds=sorted(development),
+                  test_selection_scene_seeds=sorted(selection))
     return fields
 
 
@@ -135,7 +216,12 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--train-cache", action="append", required=True, type=Path)
     result.add_argument("--val-cache", action="append", required=True, type=Path)
     result.add_argument("--run-dir", required=True, type=Path)
-    result.add_argument("--resume", type=Path)
+    mode = result.add_mutually_exclusive_group()
+    mode.add_argument("--resume", type=Path)
+    mode.add_argument("--init-temporal-checkpoint", type=Path,
+                      help="Fresh run: verified temporal weights only; reset optimizer/RNG/counters")
+    result.add_argument("--evaluation-ledger", type=Path,
+                        help="Immutable JSON development/test-selection seed provenance; never a model input")
     result.add_argument("--epochs", type=int, default=1)
     result.add_argument("--batch-size", type=int, default=512)
     result.add_argument("--max-seconds", type=float, default=180)
@@ -183,6 +269,27 @@ def main(argv=None) -> int:
     checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
     if checkpoint and (checkpoint.get("resumable") is False or checkpoint.get("checkpoint_type") == "evaluation-only-weight-edit"):
         raise ValueError("Evaluation-only weight edits are not resumable training checkpoints")
+    initialization, initial_weights = None, None
+    if args.init_temporal_checkpoint:
+        init_path, init_hash = immutable_file(args.init_temporal_checkpoint)
+        initial_weights = torch.load(init_path, map_location="cpu", weights_only=False)
+        immutable_file(init_path, expected_sha256=init_hash)
+        initialization = {"checkpoint": str(init_path), "checkpoint_sha256": init_hash,
+                          "mode": "weights_only_fresh_optimizer_rng_counters",
+                          "source_checkpoint_metadata": checkpoint_metadata(initial_weights)}
+    elif checkpoint and checkpoint.get("identity", {}).get("initialization") is not None:
+        initialization = checkpoint["identity"]["initialization"]
+        immutable_file(Path(initialization["checkpoint"]), expected_sha256=initialization["checkpoint_sha256"])
+    ledger = None
+    old_ledger = checkpoint.get("identity", {}).get("evaluation_ledger") if checkpoint else None
+    ledger_path = args.evaluation_ledger or (Path(old_ledger["path"]) if old_ledger else None)
+    if ledger_path:
+        ledger_path, ledger_hash = immutable_file(ledger_path,
+            expected_sha256=old_ledger["sha256"] if old_ledger else None)
+        ledger = {"path": str(ledger_path), "sha256": ledger_hash, "content": evaluation_ledger(ledger_path)}
+        immutable_file(ledger_path, expected_sha256=ledger_hash)
+    if checkpoint and ledger != old_ledger:
+        raise ValueError("Resume evaluation ledger identity differs")
     parent_hash = file_sha256(args.parent_checkpoint)
     parent = torch.load(args.parent_checkpoint, map_location="cpu", weights_only=False)
     if parent.get("model_contract") != PARENT_MODEL_CONTRACT:
@@ -210,7 +317,7 @@ def main(argv=None) -> int:
                                        max_ram_gib=(budget - train_data.resident_bytes) / GIB, check_hashes=False,
                                        progress_callback=lambda _: guard.check())
     guard.check(force=True)
-    provenance = lineage(parent, train_data, val_data)
+    provenance = lineage(parent, train_data, val_data, initialization=initialization, ledger=ledger)
     weights = {name: (args.original_weight if name.startswith("original_") else 1 - args.original_weight)
                for name in train_data.source_names}
     if set(weights) - {"original_train", "corrective_train"}:
@@ -226,6 +333,10 @@ def main(argv=None) -> int:
                 "episode_balanced": not args.no_episode_balance,
                 "environment_metadata": environment_metadata, "contract_hash": contract_hash,
                 "precision": "fp32", "device": device.type, "lineage": provenance}
+    if initialization is not None:
+        identity["initialization"] = initialization
+    if ledger is not None:
+        identity["evaluation_ledger"] = ledger
     if checkpoint and checkpoint.get("identity") != identity:
         raise ValueError("Resume identity differs: parent/cache/source/model or training configuration changed")
     torch.set_num_threads(args.threads)
@@ -238,6 +349,9 @@ def main(argv=None) -> int:
     if any(item.get("encoder_sha256") != model.parameter_metadata()["encoder_sha256"]
            for item in (*train_manifests, *val_manifests)):
         raise ValueError("Cache encoder hash differs from frozen parent encoder")
+    if initial_weights is not None:
+        initialize_temporal_weights(model, initial_weights, environment_metadata=environment_metadata,
+                                    contract_hash=contract_hash)
     if checkpoint:
         load_temporal_state(model, checkpoint)
     model.to(device=device, dtype=torch.float32)
@@ -271,6 +385,12 @@ def main(argv=None) -> int:
     run.mkdir(parents=True, exist_ok=True)
     config = {key: str(v) if isinstance(v, Path) else [str(p) for p in v] if isinstance(v, list) else v
               for key, v in vars(args).items()}
+    if initialization is not None:
+        config["init_temporal_checkpoint"] = initialization["checkpoint"]
+        config["init_temporal_checkpoint_sha256"] = initialization["checkpoint_sha256"]
+    if ledger is not None:
+        config["evaluation_ledger"] = ledger["path"]
+        config["evaluation_ledger_sha256"] = ledger["sha256"]
     atomic_json(run / "config.json", config)
     atomic_json(run / "manifest.json", {"identity": identity, "simulator_only": True,
                                         "train_samples": len(train_data), "validation_samples": len(val_data),
@@ -315,6 +435,10 @@ def main(argv=None) -> int:
         write_status()
 
     def save(name="latest.pt"):
+        if initialization is not None:
+            immutable_file(Path(initialization["checkpoint"]), expected_sha256=initialization["checkpoint_sha256"])
+        if ledger is not None:
+            immutable_file(Path(ledger["path"]), expected_sha256=ledger["sha256"])
         frozen_now = tensor_fingerprint(model, trainable=False)
         temporal_now = tensor_fingerprint(model, trainable=True)
         if frozen_now != frozen_initial:

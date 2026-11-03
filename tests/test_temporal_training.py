@@ -4,6 +4,7 @@ The production CLI still requires MPS; these tests do not claim device proof.
 """
 import json
 import hashlib
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -216,6 +217,28 @@ def test_actual_temporal_trainer_checkpoint_passes_evaluator_contract(setup, tmp
     assert result
     assert saved["update_evidence"]["frozen_unchanged"]
     assert saved["update_evidence"]["temporal_updated"]
+    edited = deepcopy(saved)
+    edited.update(checkpoint_type="evaluation-only-weight-edit", resumable=False,
+                  weight_edit={"operation": "attenuate_residual"},
+                  source_checkpoint_metadata=training.checkpoint_metadata(saved))
+    edited["model"]["residual.weight"].mul_(.5)
+    edited["model"]["residual.bias"].mul_(.5)
+    edit_path = tmp_path / "actual-edited.pt"
+    torch.save(edited, edit_path)
+    ledger = tmp_path / "actual-evaluation-ledger.json"
+    ledger.write_text(json.dumps({"development_scene_seeds": list(range(700000, 700040)),
+                                 "test_selection_scene_seeds": list(range(700040, 700080))}))
+    child = tmp_path / "actual-initialized"
+    assert training.main(arguments(child) + ["--init-temporal-checkpoint", str(edit_path),
+        "--evaluation-ledger", str(ledger), "--stop-after-updates", "1"]) == 2
+    initialized = read(child)
+    restored_child = TemporalWaypointPlanner(parent)
+    load_temporal_state(restored_child, initialized)
+    validate_checkpoint(initialized, SETTINGS, [700080], evaluation_role="held_out",
+                        expected_model_metadata=restored_child.parameter_metadata())
+    for seed in (700001, 700079):
+        with pytest.raises(ValueError, match="overlap"):
+            validate_checkpoint(initialized, SETTINGS, [seed], evaluation_role="held_out")
 
 
 def test_environment_mismatch_is_rejected_before_training(setup, tmp_path):
@@ -225,3 +248,159 @@ def test_environment_mismatch_is_rejected_before_training(setup, tmp_path):
     torch.save(parent, parent_path)
     with pytest.raises(ValueError, match="environment metadata"):
         training.main(arguments(tmp_path / "bad-environment"))
+
+
+def temporal_initialization(setup, tmp_path, *, edited=True):
+    arguments, _, _ = setup
+    source_run = tmp_path / "source-training"
+    assert training.main(arguments(source_run)) == 0
+    saved = read(source_run)
+    # Deliberately poisonous runtime state must never be reused by weights-only init.
+    saved.update(epoch=99, batch_offset=987, optimizer_updates=777,
+                 rng_torch=torch.tensor([1], dtype=torch.uint8), rng_python="do not restore",
+                 rng_numpy="do not restore")
+    saved["model"]["residual.weight"].mul_(.5)
+    saved["model"]["residual.bias"].mul_(.5)
+    if edited:
+        saved.update(checkpoint_type="evaluation-only-weight-edit", resumable=False,
+                     weight_edit={"operation": "attenuate_residual", "source_checkpoint_sha256": "a" * 64},
+                     source_checkpoint_metadata={"identity": {"source_identity": {"sources": [
+                         {"test_selection_scene_seeds": [710006], "reserved_test_scene_seeds": [720000]}
+                     ]}}, "development_scene_seeds": [710007]})
+    saved["identity"]["source_identity"] = {"test_selection_scene_seeds": [710005]}
+    path = tmp_path / "temporal-initialization.pt"
+    torch.save(saved, path)
+    return path, saved
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_temporal_weights_only_init_has_fresh_optimizer_rng_and_counters(setup, tmp_path, monkeypatch, edited):
+    arguments, parent_path, _ = setup
+    initial_path, source = temporal_initialization(setup, tmp_path, edited=edited)
+    original_hash, parent_hash = sha256(initial_path), sha256(parent_path)
+    torch.manual_seed(17)
+    expected_rng_model = TinyTemporal()
+    expected_rng = torch.get_rng_state().clone()
+    del expected_rng_model
+    seen = []
+    original_step = torch.optim.AdamW.step
+    def inspect_first_step(optimizer, *args, **kwargs):
+        assert not optimizer.state
+        assert torch.equal(torch.get_rng_state(), expected_rng)
+        actual = optimizer.param_groups[0]["params"]
+        assert torch.equal(actual[0].detach(), source["model"]["residual.weight"])
+        assert torch.equal(actual[1].detach(), source["model"]["residual.bias"])
+        seen.append(True)
+        return original_step(optimizer, *args, **kwargs)
+    monkeypatch.setattr(torch.optim.AdamW, "step", inspect_first_step)
+    run = tmp_path / "fresh-init"
+    assert training.main(arguments(run) + ["--init-temporal-checkpoint", str(initial_path), "--stop-after-updates", "1"]) == 2
+    saved = read(run)
+    assert seen == [True]
+    assert saved["epoch"] == 0 and saved["batch_offset"] == 2 and saved["optimizer_updates"] == 1
+    assert all(state["step"].item() == 1 for state in saved["optimizer"]["state"].values())
+    initialization = saved["identity"]["initialization"]
+    assert initialization["checkpoint_sha256"] == original_hash
+    metadata = initialization["source_checkpoint_metadata"]
+    assert "optimizer" not in metadata and "rng_torch" not in metadata
+    assert metadata["identity"]["source_identity"]["test_selection_scene_seeds"] == [710005]
+    assert 710005 in saved["test_selection_scene_seeds"]
+    if edited:
+        assert metadata["weight_edit"] == source["weight_edit"]
+        assert metadata["source_checkpoint_metadata"] == source["source_checkpoint_metadata"]
+        assert 710006 in saved["test_selection_scene_seeds"] and 710007 in saved["development_scene_seeds"]
+        assert 720000 in saved["reserved_test_scene_seeds"]
+    assert sha256(initial_path) == original_hash and sha256(parent_path) == parent_hash
+    assert saved["update_evidence"]["frozen_unchanged"]
+
+
+def test_initialized_run_resumes_exactly_and_requires_unchanged_init_and_ledger(setup, tmp_path):
+    arguments, _, _ = setup
+    initial_path, _ = temporal_initialization(setup, tmp_path)
+    ledger = tmp_path / "evaluation-ledger.json"
+    ledger_content = {"development_scene_seeds": list(range(700000, 700040)),
+                      "test_selection_scene_seeds": list(range(700040, 700080))}
+    ledger.write_text(json.dumps(ledger_content))
+    full, resumed = tmp_path / "full-init", tmp_path / "resumed-init"
+    init_args = ["--init-temporal-checkpoint", str(initial_path), "--evaluation-ledger", str(ledger)]
+    assert training.main(arguments(full) + init_args) == 0
+    assert training.main(arguments(resumed) + init_args + ["--stop-after-updates", "1"]) == 2
+    # Resume reopens immutable initializer and ledger automatically; no init flag.
+    assert training.main(arguments(resumed) + ["--resume", str(resumed / "latest.pt")]) == 0
+    a, b = read(full), read(resumed)
+    assert a["identity"] == b["identity"]
+    for name in a["model"]:
+        assert torch.equal(a["model"][name], b["model"][name])
+    assert a["identity"]["evaluation_ledger"]["content"] == ledger_content
+    assert 700000 in a["development_scene_seeds"] and 700079 in a["test_selection_scene_seeds"]
+    assert b["config"]["init_temporal_checkpoint_sha256"] == sha256(initial_path)
+    assert b["config"]["evaluation_ledger_sha256"] == sha256(ledger)
+    ledger.write_text(json.dumps({"development_scene_seeds": [700099]}))
+    with pytest.raises(ValueError, match="Immutable.*changed"):
+        training.main(arguments(resumed) + ["--resume", str(resumed / "latest.pt")])
+    ledger.write_text(json.dumps(ledger_content))
+    initial = torch.load(initial_path, weights_only=False)
+    initial["extra_metadata"] = "changed"
+    torch.save(initial, initial_path)
+    with pytest.raises(ValueError, match="Immutable.*changed"):
+        training.main(arguments(resumed) + ["--resume", str(resumed / "latest.pt")])
+
+
+@pytest.mark.parametrize("change,message", [
+    ("frozen_tensor", "frozen parent tensor differs"),
+    ("parent_metadata", "model metadata differs"),
+    ("environment", "environment metadata"),
+    ("dtype", "dtype/shape"),
+    ("contract", "requires a temporal-training"),
+])
+def test_temporal_initialization_rejects_incompatible_source(setup, tmp_path, change, message):
+    arguments, _, _ = setup
+    initial_path, source = temporal_initialization(setup, tmp_path)
+    if change == "frozen_tensor":
+        source["model"]["parent.weight"][0, 0] += 1
+    elif change == "parent_metadata":
+        source["model_metadata"]["parent_checkpoint_sha256"] = "f" * 64
+    elif change == "environment":
+        source["environment_metadata"] = {**SETTINGS, "planner_hz": 99}
+    elif change == "dtype":
+        source["model"]["residual.weight"] = source["model"]["residual.weight"].double()
+    else:
+        source["model_contract"] = training.PARENT_MODEL_CONTRACT
+    torch.save(source, initial_path)
+    run = tmp_path / "rejected"
+    with pytest.raises(ValueError, match=message):
+        training.main(arguments(run) + ["--init-temporal-checkpoint", str(initial_path)])
+    assert not run.exists()
+
+
+def test_recursive_initialization_selection_and_ledger_seeds_cannot_enter_cache(setup, tmp_path):
+    arguments, _, _ = setup
+    initial_path, source = temporal_initialization(setup, tmp_path)
+    source["source_checkpoint_metadata"] = {"identity": {"source_identity": {"sources": [
+        {"test_selection_scene_seeds": [100]}
+    ]}}}
+    torch.save(source, initial_path)
+    with pytest.raises(ValueError, match="reserved evaluation/development seeds"):
+        training.main(arguments(tmp_path / "ancestry-leak") + ["--init-temporal-checkpoint", str(initial_path)])
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps({"development_scene_seeds": [101]}))
+    with pytest.raises(ValueError, match="reserved evaluation/development seeds"):
+        training.main(arguments(tmp_path / "ledger-leak") + ["--evaluation-ledger", str(ledger)])
+
+
+@pytest.mark.parametrize("content", [
+    {"unknown": []}, {"development_scene_seeds": [True]},
+    {"test_selection_scene_seeds": [-1]}, {"development_scene_seeds": [1.5]},
+])
+def test_invalid_evaluation_ledgers_are_rejected(setup, tmp_path, content):
+    arguments, _, _ = setup
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps(content))
+    with pytest.raises(ValueError, match="Evaluation ledger"):
+        training.main(arguments(tmp_path / "bad-ledger") + ["--evaluation-ledger", str(ledger)])
+
+
+def test_temporal_init_and_resume_are_mutually_exclusive(setup, tmp_path):
+    arguments, _, _ = setup
+    with pytest.raises(SystemExit):
+        training.main(arguments(tmp_path / "run") + ["--resume", "resume.pt", "--init-temporal-checkpoint", "init.pt"])
