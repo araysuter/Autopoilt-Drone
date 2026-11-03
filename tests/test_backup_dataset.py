@@ -302,7 +302,7 @@ def make_explicit(pair):
                 row[key] = new.name+'/'+key+'.npy'
                 row['hashes'][key] = backup.digest(new / (key+'.npy'))
             write_json(new / 'episode.json', row)
-        manifest.update(collection_config_hash=config['config_hash'],
+        manifest.update(collection_config_hash=config['config_hash'], environment='explicit_plan',
                         expert_validity_policy='mask_invalid_expert_rows_v1',
                         corrective_parent_checkpoint_sha256=config['correction_checkpoint_sha256'],
                         valid_expert_samples=0, invalid_expert_samples=20)

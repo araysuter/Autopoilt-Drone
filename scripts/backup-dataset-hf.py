@@ -289,7 +289,8 @@ def inspect_split(value, split, expected_count, suite=SUITE):
     if (len(episodes) != expected_count or manifest.get('requested_episodes') != expected_count or
             config.get('episodes') != expected_count or config.get('suite') != suite or
             config.get('split') != split or config.get('environment') != ('explicit_plan' if explicit else 'mixed') or
-            manifest.get('environment') != 'mixed' or (not explicit and config.get('start_seed') != SEEDS[split]) or
+            manifest.get('environment') != ('explicit_plan' if explicit else 'mixed') or
+            (not explicit and config.get('start_seed') != SEEDS[split]) or
             (explicit and len(planned) != expected_count) or
             config.get('environment_metadata') != metadata):
         raise ValueError('Dataset must contain the exact expected episode count and deterministic split plan')
