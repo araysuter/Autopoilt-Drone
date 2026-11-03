@@ -97,6 +97,58 @@ def assert_equal_tree(expected, actual, path='state'):
         raise AssertionError(f'{path} differs')
 
 
+
+def assert_learning_updates(model, optimizer, baseline, *, expected_steps=2):
+    """Reject a no-op optimizer and any frozen-parameter or buffer drift."""
+    parameters = dict(model.named_parameters())
+    state = model.state_dict()
+    if state.keys() != baseline.keys():
+        raise AssertionError('Model state keys differ from the initialization baseline')
+    changed_head, changed_backbone = [], []
+    frozen_count = 0
+    for name, parameter in parameters.items():
+        current = parameter.detach().cpu()
+        if not torch.isfinite(current).all():
+            raise AssertionError(f'Nonfinite parameter after updates: {name}')
+        changed = not torch.equal(current, baseline[name])
+        if not parameter.requires_grad:
+            frozen_count += 1
+            if changed:
+                raise AssertionError(f'Frozen parameter changed: {name}')
+        elif changed and name.startswith('head.'):
+            changed_head.append(name)
+        elif changed and name.startswith('backbone.'):
+            changed_backbone.append(name)
+    buffers = dict(model.named_buffers())
+    for name, value in buffers.items():
+        if not torch.equal(value.detach().cpu(), baseline[name]):
+            raise AssertionError(f'Model buffer changed (including frozen BN statistics): {name}')
+    if not changed_head:
+        raise AssertionError('No trainable head tensor changed after optimizer updates')
+    if not changed_backbone:
+        raise AssertionError('No unfrozen backbone tensor changed after optimizer updates')
+    trainable = {parameter for parameter in parameters.values() if parameter.requires_grad}
+    if not optimizer.state or set(optimizer.state) != trainable:
+        raise AssertionError('Adam state must exist for every trainable parameter and no frozen parameters')
+    for name, parameter in parameters.items():
+        if not parameter.requires_grad:
+            continue
+        adam = optimizer.state[parameter]
+        step = adam.get('step')
+        if not torch.is_tensor(step) or step.numel() != 1 or not torch.isfinite(step).all() or step.item() != expected_steps:
+            raise AssertionError(f'Adam step must equal {expected_steps}: {name}')
+        for key in ('exp_avg', 'exp_avg_sq'):
+            moment = adam.get(key)
+            if not torch.is_tensor(moment) or moment.shape != parameter.shape or not torch.isfinite(moment).all():
+                raise AssertionError(f'Adam {key} must be finite with the parameter shape: {name}')
+        if (adam['exp_avg_sq'] < 0).any():
+            raise AssertionError(f'Adam second moment must be nonnegative: {name}')
+    return {'changed_head_tensors': changed_head, 'changed_backbone_tensors': changed_backbone,
+            'unchanged_frozen_parameter_tensors': frozen_count, 'unchanged_buffer_tensors': len(buffers),
+            'adam_parameter_states': len(optimizer.state), 'adam_steps': expected_steps,
+            'adam_moments_finite': True}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dataset-plan', required=True, type=Path)
@@ -223,7 +275,9 @@ def main(argv=None):
         mirror.enqueue(run / 'latest.pt', metadata=(run / 'smoke-report.json',))
     try:
         model, optimizer, trainable = fresh()
+        baseline = cpu_tree(model.state_dict())
         step(model, optimizer); step(model, optimizer)
+        uninterrupted_updates = assert_learning_updates(model, optimizer, baseline)
         expected_model, expected_optimizer = cpu_tree(model.state_dict()), cpu_tree(optimizer.state_dict())
         del model, optimizer
         torch.mps.empty_cache()
@@ -244,6 +298,7 @@ def main(argv=None):
         step(model, optimizer)
         assert_equal_tree(expected_model, model.state_dict(), 'model')
         assert_equal_tree(expected_optimizer, optimizer.state_dict(), 'optimizer')
+        resumed_updates = assert_learning_updates(model, optimizer, baseline)
         model.eval()
         with torch.no_grad():
             images, states, targets = batches[1]
@@ -251,7 +306,8 @@ def main(argv=None):
         if not math.isfinite(validation_loss): raise AssertionError('Nonfinite validation loss')
         report.update(status='verified_local', trainable_parameters=trainable, losses=losses,
                       validation_mse=validation_loss, exact_resume_model=True, exact_resume_optimizer=True,
-                      optimizer_updates=2, memory=guard.report())
+                      optimizer_updates=2, learning_updates={'uninterrupted': uninterrupted_updates, 'resumed': resumed_updates},
+                      memory=guard.report())
         atomic_json(run / 'smoke-report.json', report)
         save(model, optimizer, 2)
         report['nas_mirror'] = mirror.close(timeout_seconds=min(30, budget()))

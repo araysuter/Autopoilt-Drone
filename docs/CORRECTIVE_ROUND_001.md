@@ -1,0 +1,57 @@
+# Corrective navigation round 001
+
+This is simulator-only imitation learning. The student receives a 224×224 RGB
+frame and 13 telemetry/goal values, and predicts three relative world-frame
+waypoints. The simulator's tracker follows them; the student never receives
+obstacle coordinates or the expert's map.
+
+## Selected parent and collection
+
+- Parent: `studio-diverse20-001/best.pt`, epoch 98.
+- SHA-256: `4c00761799d5dd8f5bad4cea8f8906fadb604232a90e2ddd490b63aa77f6aefd`.
+- Original evaluation: 43 successes, 11 collisions, and 6 boundary exits in 60 flights.
+- New training plan: 400 flights, including all 17 failed evaluation scenes and
+  383 new scenes weighted toward weak obstacle families.
+- New validation plan: 80 independent expert flights across all 20 families.
+- Fresh test reservations: 120 base-layout and 80 perturbed-layout seeds. The
+  17 reused old test scenes are permanently retired from unbiased testing.
+
+Run `scripts/prepare-corrective-round.py` once on the Studio to create the
+immutable plans under `.runtime/corrective-round-001`. This script refuses to
+overwrite an existing round.
+
+Each training frame is captured at the student's actual current position and
+paired with the expert's recommended waypoints at that same instant, before
+the next action. All failure episodes and their observations remain on disk.
+`expert_valid.npy` masks unsafe or unavailable expert targets during learning;
+`expert_status.npy` records why. Mixed expert/student control in some fresh
+flights supplies recoverable states as well as pure-student mistakes.
+
+Use `--correction-device mps --control-noise 0 --workers 4`. Tiny CPU/MPS
+prediction differences changed closed-loop outcomes in a diagnostic replay,
+so CPU collection is not interchangeable with the parent's MPS evaluation.
+The first 17 flights are staged with `--max-new-episodes 17`, checked by
+`scripts/verify-retired-rollouts.py`, then continued with `--resume` and no cap.
+Do not change the collection source revision while resuming this dataset.
+
+## Storage and fine-tuning
+
+Keep original and new datasets separately versioned on the NAS and in the
+existing private Hugging Face bucket. The new version's multi-source catalog
+references the immutable original version, avoiding duplicate uploads.
+Use `scripts/backup-dataset-hf.py` with 400/80 counts and `dataset-lineage.json`;
+verify publication and a restored archive before the main training run.
+
+The follow-on learner starts from the selected parent weights with a fresh
+optimizer. It samples original/corrective data equally, trains the output head
+and last three MobileNet feature blocks, and freezes earlier blocks and batch
+normalization running statistics. Settings: FP32, batch 768 subject to memory
+checks, compressed RAM cache, 50 epochs, no head-only warmup, learning rates
+1e-4 for the head and 3e-5 for the backbone, and an eight-hour cumulative cap.
+
+Run the bounded MPS smoke first. The main trainer checkpoints locally at epoch
+end (`--checkpoint-seconds 0`) and mirrors latest/best asynchronously to the
+mounted NAS. A pending NAS copy is reported explicitly and cannot block GPU
+training indefinitely. Old and new validation losses are reported separately.
+Training loss is not a flight-success metric; compare the resulting checkpoint
+with the parent on the reserved fresh simulated flights before judging progress.
