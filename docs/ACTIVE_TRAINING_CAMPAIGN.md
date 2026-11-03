@@ -81,6 +81,42 @@ not controls for the new suite. Preparation source and command notes are in
 `.runtime/novel48-evaluation-prep/`.
 See [the protocol](NOVEL_SCENE_PROTOCOL.md) for CLI and final-freeze details.
 
+### Current next step: training-only appearance pilot
+
+The paired appearance diagnostic is COMPLETE, 12/12 once, in 81.21 seconds.
+Original colors: 9 successes, 2 collisions, 1 boundary exit, zero timeouts.
+Same layouts with shifted colors: 3 successes, 6 collisions, 3 boundary exits.
+Seven original-only successes, one shifted-only, two both-success, two both-fail.
+This supports appearance sensitivity on the twelve base/unreflected cases;
+it does not isolate the memory-training regression or explain the entire48.
+Studio source0015a5026960bd62af0e98a0d5036ef7c910ae65 remains unchanged.
+Report SHA2566c48569ccb17b732b9a242e0d2a1f03985e502bcd84c023918c81316048e4521.
+Runtime: /Users/generator/ai/drone-appearance-eval/.runtime/appearance-control-001/
+Read exit-status.json/runtime-handoff.json, not the stale11/12 progress snapshot.
+NAS recovery-round-002/appearance-control-001 contains verified report/provenance.
+No swap growth; worker exited. No new training has started.
+
+Root authorized a SMALL appearance-data pilot after this evidence. Active agents:
+- eval_audit: versioned training-only material recipe/environment/collection,
+  fresh disjoint training and validation geometry,20families, bounded pilot.
+- sequence_data: actual changed RGB encoding and narrow explicit cache metadata
+  compatibility; never relabel old features as color augmentation.
+- temporal_training: read-only one-epoch learner initialization/objective proposal.
+- failure_code_review: review new data/cache boundaries before deployment.
+
+Do not duplicate these tasks. Code remains local until reviewed and committed
+through GitHub plugin, then direct Studio deployment to a new pinned checkout.
+Existing frozen caches cannot learn unseen pixel appearances by more epochs.
+Preserve original-skill retention; new material values must not copy evaluation
+palettes. All views of one geometry stay in one split. Do not train on960/970.
+A new run/data identity is required. No gated architecture change in this first
+appearance-only pilot; residual regression remains a separate hypothesis.
+Choose learner initialization and sampling from reviewed evidence, not blind
+epoch8 continuation. Start with one bounded epoch and actual flight checks.
+Full novel results are verified onNAS and published separately to dashboard;
+legacy40 remains unchanged. Completed proof:
+.runtime/novel48-evaluation-prep/deployment-efd626b/completed/completion-handoff.json.
+
 ### Completed novel comparison and appearance diagnosis
 
 The full comparison completed in 1,215 seconds with zero new swapouts. All three
