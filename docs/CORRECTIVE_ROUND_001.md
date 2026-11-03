@@ -58,7 +58,7 @@ verify publication and a restored archive before the main training run.
 The follow-on learner starts from the selected parent weights with a fresh
 optimizer. It samples original/corrective data equally, trains the output head
 and last three MobileNet feature blocks, and freezes earlier blocks and batch
-normalization running statistics. Settings: FP32, batch 768 subject to memory
+normalization running statistics. Settings: FP32, batch 512 subject to memory
 checks, compressed RAM cache (20 GiB ceiling with 8 GiB system and 16 GiB model
 headroom), 100 epochs, no head-only warmup, learning rates
 1e-4 for the head and 3e-5 for the backbone, and an eight-hour cumulative cap.
@@ -69,3 +69,8 @@ mounted NAS. A pending NAS copy is reported explicitly and cannot block GPU
 training indefinitely. Old and new validation losses are reported separately.
 Training loss is not a flight-success metric; compare the resulting checkpoint
 with the parent on the reserved fresh simulated flights before judging progress.
+
+The first full-cache attempt (`studio-corrective-001`, batch 768) stopped after
+two updates when the compressor-growth guard fired. No new swap was observed,
+and its recovery checkpoint was verified on the NAS. Preserve that attempt;
+`studio-corrective-002` restarts from the selected epoch-98 parent at batch 512.
