@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and optionally archive/upload completed diverse20-v1 demonstrations.
+"""Validate and optionally archive/upload completed simulator demonstrations.
 
 Default: local checksum validation and a storage estimate only. --prepare writes
 streamed per-episode archives to --staging-dir. --upload explicitly uploads those
@@ -22,6 +22,7 @@ import shutil
 import struct
 import tarfile
 import tempfile
+import time
 
 DEFAULT_BUCKET = 'araysuter/Autopoilt-Drone'
 SUITE = 'diverse20-v1'
@@ -36,7 +37,24 @@ FAMILIES = ('orchard_rows', 'staggered_poles', 'crate_yard', 'alternating_gates'
             'funnel_gates', 'side_switch', 'stepped_walls', 'mixed_orchard')
 MAX_PRIVATE_BYTES = 100_000_000_000
 SHAPES = {'frames': ('|u1', (224, 224, 3), 1), 'states': ('<f4', (13,), 4),
-          'targets': ('<f4', (3, 3), 4), 'timestamps': ('<f8', (), 8)}
+          'targets': ('<f4', (3, 3), 4), 'timestamps': ('<f8', (), 8),
+          'expert_valid': ('|b1', (), 1), 'expert_status': ('|u1', (), 1)}
+NAS_MIB_PER_SECOND = 8.0
+
+
+def paced_blocks(stream, mib_per_second=0):
+    start, total = time.monotonic(), 0
+    while True:
+        block = stream.read(1024 * 1024)
+        if not block:
+            return
+        total += len(block)
+        if mib_per_second:
+            delay = total / (mib_per_second * 1024 * 1024) - (time.monotonic() - start)
+            if delay > 0:
+                time.sleep(delay)
+        yield block
+
 
 
 def encoded(value):
@@ -47,10 +65,10 @@ def canonical_hash(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
-def digest(path):
+def digest(path, mib_per_second=0):
     result = hashlib.sha256()
     with Path(path).open('rb') as source:
-        for block in iter(lambda: source.read(1024 * 1024), b''):
+        for block in paced_blocks(source, mib_per_second):
             result.update(block)
     return result.hexdigest()
 
@@ -133,16 +151,120 @@ def manifest_location(value):
     return root, safe_file(root, 'manifest.json')
 
 
-def inspect_split(value, split, expected_count):
+def validate_flight_plan(plan, split, families):
+    if not isinstance(plan, dict) or plan.get('version') != 'planner-flight-plan-v1':
+        raise ValueError('Invalid explicit flight plan version')
+    items = plan.get('episodes')
+    provenance = plan.get('provenance', {})
+    retired = provenance.get('retired_test_seeds', [])
+    if (not isinstance(items, list) or not items or not isinstance(retired, list) or
+            any(type(seed) is not int for seed in retired) or len(set(retired)) != len(retired)):
+        raise ValueError('Invalid explicit flight plan episodes/retired seeds')
+    if retired and not re.fullmatch(r'[0-9a-f]{64}', provenance.get('retired_test_evaluation_sha256', '')):
+        raise ValueError('Retired test promotion requires evaluation SHA256')
+    lower, seen, promoted = {'train': 400000, 'validation': 500000}[split], set(), set()
+    for item in items:
+        if not isinstance(item, dict) or type(item.get('seed')) is not int or item['seed'] in seen:
+            raise ValueError('Invalid or duplicate explicit flight seed')
+        seed = item['seed']
+        seen.add(seed)
+        if (item.get('family') not in families or item.get('mode') not in ('expert', 'corrective') or
+                not isinstance(item.get('reason'), str) or not item['reason'].strip() or
+                item.get('scene_perturbation') not in (None, 'corrective-geometry-v1') or
+                (split != 'train' and item['mode'] != 'expert')):
+            raise ValueError('Invalid explicit flight family/mode/reason/perturbation')
+        if 'teacher_probability' in item and (item['mode'] != 'corrective' or
+                type(item['teacher_probability']) not in (int, float) or not 0 <= item['teacher_probability'] <= 1):
+            raise ValueError('Invalid explicit teacher probability')
+        if item.get('retired_test', False):
+            if (split != 'train' or seed not in retired or not 300000 <= seed < 400000 or
+                    item['mode'] != 'corrective' or item.get('scene_perturbation') is not None or
+                    item['reason'] != 'retired_test_failure'):
+                raise ValueError('Invalid retired test promotion')
+            promoted.add(seed)
+        elif not lower <= seed < lower+100000:
+            raise ValueError('Explicit flight seed outside fresh split range')
+    if promoted != set(retired):
+        raise ValueError('Retired test provenance differs from promoted flights')
+    return items
+
+
+def npy_payload(stream):
+    stream.seek(6)
+    version = stream.read(2)
+    width, fmt = (2, '<H') if version[0] == 1 else (4, '<I')
+    length = struct.unpack(fmt, stream.read(width))[0]
+    stream.seek(length, 1)
+
+
+def validate_validity_sidecars(root, episode):
+    legend, validity = episode.get('expert_status_legend'), episode.get('expert_status_validity')
+    if (not isinstance(legend, dict) or not legend or not isinstance(validity, dict) or
+            set(legend) != set(validity) or any(type(value) is not bool for value in validity.values()) or
+            any(not key.isdigit() or not 0 <= int(key) <= 255 or not isinstance(reason, str)
+                for key, reason in legend.items())):
+        raise ValueError('Invalid expert status legend/validity mapping')
+    counts, valid = Counter(), 0
+    with safe_file(root, episode['expert_valid']).open('rb') as masks, safe_file(root, episode['expert_status']).open('rb') as codes:
+        npy_payload(masks)
+        npy_payload(codes)
+        remaining = episode['n']
+        while remaining:
+            size = min(remaining, 1024*1024)
+            flags, statuses = masks.read(size), codes.read(size)
+            if len(flags) != size or len(statuses) != size:
+                raise ValueError('Truncated expert sidecar')
+            for flag, code in zip(flags, statuses):
+                key = str(code)
+                if flag not in (0, 1) or key not in legend or bool(flag) != validity[key]:
+                    raise ValueError('Expert mask differs from status validity')
+                valid += flag
+                counts[legend[key]] += 1
+            remaining -= size
+    if (episode.get('valid_expert_samples') != valid or
+            episode.get('invalid_expert_samples') != episode['n']-valid or
+            episode.get('expert_status_counts') != dict(counts)):
+        raise ValueError('Episode expert validity/status counts differ')
+    return valid
+
+
+def validate_lineage(lineage, splits, suite):
+    if not isinstance(lineage, dict) or lineage.get('schema') != 'planner-dataset-lineage-v1':
+        raise ValueError('Explicit collection backup requires --lineage provenance')
+    parent = lineage.get('parent_dataset', {})
+    prefix = parent.get('prefix', '')
+    if (parent.get('bucket') != DEFAULT_BUCKET or
+            not re.fullmatch(r'datasets/'+re.escape(suite)+r'/[0-9a-f]{64}', prefix) or
+            parent.get('manifest_sha256') != prefix.rsplit('/', 1)[-1]):
+        raise ValueError('Invalid immutable parent dataset reference')
+    summaries = parent.get('splits', {})
+    for name in ('train', 'validation'):
+        if (name not in summaries or any(type(summaries[name].get(key)) is not int or summaries[name][key] < 1
+                for key in ('episodes', 'rows'))):
+            raise ValueError('Parent dataset requires original split episode/row counts')
+    sha = lineage.get('parent_checkpoint_sha256', '')
+    retired = lineage.get('retired_test_seeds')
+    if not re.fullmatch(r'[0-9a-f]{64}', sha) or not isinstance(retired, list):
+        raise ValueError('Missing parent checkpoint/retired test provenance')
+    promoted = splits['train']['manifest']['collection']['flight_plan'].get('provenance', {}).get('retired_test_seeds', [])
+    if retired != promoted:
+        raise ValueError('Lineage retired test seeds differ from collection plan')
+    for name, split in splits.items():
+        expected = split['manifest'].get('corrective_parent_checkpoint_sha256')
+        if expected != sha and (name == 'train' or expected is not None):
+            raise ValueError('Lineage checkpoint differs from collection parent')
+
+
+def inspect_split(value, split, expected_count, suite=SUITE):
     root, path = manifest_location(value)
     manifest_record = source_record(root, 'manifest.json')
     manifest = read_object(path)
     if (manifest.get('schema_version') != 'planner-dataset-v1' or manifest.get('contract') != CONTRACT or
-            manifest.get('suite') != SUITE or manifest.get('status') != 'complete' or manifest.get('split') != split):
+            manifest.get('suite') != suite or manifest.get('status') != 'complete' or manifest.get('split') != split):
         raise ValueError('Expected complete diverse20-v1 ' + split + ' manifest')
     metadata = manifest.get('environment_metadata', {})
     families = metadata.get('scene_families', [])
-    if (metadata.get('scene_suite') != SUITE or metadata.get('scene_version') != SUITE or
+    if (metadata.get('scene_suite') != suite or metadata.get('scene_version') != suite or
             tuple(families) != FAMILIES or
             any(not isinstance(family, str) or not re.fullmatch(r'[a-z][a-z0-9_]*', family) for family in families) or
             metadata.get('image_size') != 224 or metadata.get('physics_hz') != 240 or
@@ -156,10 +278,19 @@ def inspect_split(value, split, expected_count):
     if config.get('config_hash') != config_hash or manifest.get('collection_config_hash') != config_hash:
         raise ValueError('Collection provenance hash mismatch')
     episodes = manifest.get('episodes', [])
+    flight_plan = config.get('flight_plan')
+    explicit = config.get('version') == 'planner-collection-v3'
+    planned = validate_flight_plan(flight_plan, split, families) if explicit else None
+    if explicit and (manifest.get('expert_validity_policy') != 'mask_invalid_expert_rows_v1' or
+            (split == 'train' and not re.fullmatch(r'[0-9a-f]{64}', manifest.get('corrective_parent_checkpoint_sha256') or ''))):
+        raise ValueError('Missing corrective validity policy or parent checkpoint identity')
+    if explicit and manifest.get('corrective_parent_checkpoint_sha256') != config.get('correction_checkpoint_sha256'):
+        raise ValueError('Corrective parent checkpoint differs from collection config')
     if (len(episodes) != expected_count or manifest.get('requested_episodes') != expected_count or
-            config.get('episodes') != expected_count or config.get('suite') != SUITE or
-            config.get('split') != split or config.get('environment') != 'mixed' or
-            manifest.get('environment') != 'mixed' or config.get('start_seed') != SEEDS[split] or
+            config.get('episodes') != expected_count or config.get('suite') != suite or
+            config.get('split') != split or config.get('environment') != ('explicit_plan' if explicit else 'mixed') or
+            manifest.get('environment') != 'mixed' or (not explicit and config.get('start_seed') != SEEDS[split]) or
+            (explicit and len(planned) != expected_count) or
             config.get('environment_metadata') != metadata):
         raise ValueError('Dataset must contain the exact expected episode count and deterministic split plan')
     if (manifest.get('source_git') != config.get('source_git') or
@@ -170,20 +301,32 @@ def inspect_split(value, split, expected_count):
     collection_record = source_record(root, 'collection.json')
     if read_object(collection_record['_source']) != config:
         raise ValueError('collection.json differs from committed manifest')
+    metadata_files = [manifest_record, collection_record]
+    if explicit:
+        record = source_record(root, 'flight-plan.json')
+        if read_object(record['_source']) != flight_plan:
+            raise ValueError('flight-plan.json differs from collection provenance')
+        metadata_files.append(record)
     entries = []
     seen = set()
     family_counts = Counter()
     mode_counts, outcomes = Counter(), Counter()
-    total_rows = 0
+    total_rows, valid_rows = 0, 0
     for index, episode in enumerate(episodes):
-        seed = SEEDS[split] + index
-        family = families[seed % len(families)]
+        item = planned[index] if explicit else None
+        seed = item['seed'] if explicit else SEEDS[split] + index
+        family = item['family'] if explicit else families[seed % len(families)]
+        scene_id = f'{family}:{seed}'
+        if explicit and item.get('scene_perturbation'):
+            scene_id += ':' + item['scene_perturbation']
         directory = f'{family}-{seed}'
         if (episode.get('seed') != seed or episode.get('family') != family or
-                episode.get('scene_id') != f'{family}:{seed}' or episode['scene_id'] in seen or
+                episode.get('scene_id') != scene_id or episode['scene_id'] in seen or
                 episode.get('collection_config_hash') != config_hash or
                 type(episode.get('n')) is not int or episode['n'] < 1):
             raise ValueError('Episode identity/count differs from deterministic plan')
+        if explicit and (episode.get('flight_plan_item') != item or episode.get('collection_mode') != item['mode']):
+            raise ValueError('Episode differs from exact explicit flight plan')
         seen.add(episode['scene_id'])
         family_counts[family] += 1
         total_rows += episode['n']
@@ -202,7 +345,10 @@ def inspect_split(value, split, expected_count):
             raise ValueError('episode.json differs from committed manifest')
         records = [episode_record]
         allocated = set()
-        for key in KEYS:
+        keys = (*KEYS, 'expert_valid', 'expert_status') if explicit else KEYS
+        if set(episode.get('hashes', {})) != set(keys):
+            raise ValueError('Episode declares unsupported or missing array hashes')
+        for key in keys:
             name = directory + '/' + key + '.npy'
             expected = episode.get('hashes', {}).get(key)
             if episode.get(key) != name or not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected):
@@ -210,23 +356,30 @@ def inspect_split(value, split, expected_count):
             record = source_record(root, name, expected)
             allocated.add(check_npy(record['_source'], key, episode['n']))
             records.append(record)
+        if explicit:
+            valid_rows += validate_validity_sidecars(root, episode)
         if len(allocated) != 1:
             raise ValueError('Episode arrays have inconsistent allocated lengths')
         entries.append({'split': split, 'directory': directory, 'scene_id': episode['scene_id'],
                         'seed': seed, 'family': family, 'n': episode['n'], 'files': records})
-    if manifest.get('n') != total_rows or len(family_counts) != 20 or len(set(family_counts.values())) != 1:
+    if (manifest.get('n') != total_rows or (not explicit and
+            (len(family_counts) != 20 or len(set(family_counts.values())) != 1))):
         raise ValueError('Manifest total rows or balanced twenty-family coverage differs')
     if manifest.get('failed_episodes', expected_count - outcomes['success']) != expected_count - outcomes['success']:
         raise ValueError('Manifest failed episode count differs from recorded outcomes')
-    return {'root': root, 'manifest': manifest, 'metadata_files': [manifest_record, collection_record],
+    if explicit and (manifest.get('valid_expert_samples') != valid_rows or
+            manifest.get('invalid_expert_samples') != total_rows - valid_rows):
+        raise ValueError('Manifest expert validity totals differ')
+    return {'root': root, 'manifest': manifest, 'metadata_files': metadata_files,
             'episodes': entries, 'summary': {'episodes': len(entries), 'rows': total_rows,
                 'family_counts': dict(sorted(family_counts.items())), 'manifest_sha256': manifest_record['sha256'],
-                'collection_modes': dict(mode_counts), 'outcomes': dict(outcomes)}}
+                'collection_modes': dict(mode_counts), 'outcomes': dict(outcomes),
+                **({'valid_expert_samples': valid_rows, 'invalid_expert_samples': total_rows-valid_rows} if explicit else {})}}
 
 
-def inspect_datasets(train_data, val_data, expected_counts=None):
+def inspect_datasets(train_data, val_data, expected_counts=None, *, suite=SUITE, lineage=None):
     counts = COUNTS if expected_counts is None else expected_counts
-    splits = {name: inspect_split(value, name, counts[name]) for name, value in
+    splits = {name: inspect_split(value, name, counts[name], suite=suite) for name, value in
               (('train', train_data), ('validation', val_data))}
     if splits['train']['root'] == splits['validation']['root']:
         raise ValueError('Training and validation source roots must differ')
@@ -237,7 +390,11 @@ def inspect_datasets(train_data, val_data, expected_counts=None):
         raise ValueError('Training and validation scene seeds overlap')
     records = [record for split in splits.values() for record in split['metadata_files']] + [
         record for split in splits.values() for row in split['episodes'] for record in row['files']]
-    return {'splits': splits, 'source_bytes': sum(row['bytes'] for row in records),
+    if any(split['manifest']['collection'].get('version') == 'planner-collection-v3' for split in splits.values()):
+        if not all(split['manifest']['collection'].get('version') == 'planner-collection-v3' for split in splits.values()):
+            raise ValueError('Do not mix legacy and explicit split formats in a new backup')
+        validate_lineage(lineage, splits, suite)
+    return {'suite': suite, 'lineage': lineage, 'splits': splits, 'source_bytes': sum(row['bytes'] for row in records),
             'source_files': len(records), 'episodes': sum(len(split['episodes']) for split in splits.values()),
             'identity': {name: split['summary'] for name, split in splits.items()}}
 
@@ -303,7 +460,9 @@ def prepare(plan, staging):
         if staging == split['root'] or staging.is_relative_to(split['root']) or split['root'].is_relative_to(staging):
             raise ValueError('Staging must be separate from dataset sources')
     staging.mkdir(parents=True, exist_ok=True)
-    identity = {'schema': 'planner-dataset-archives-v1', 'suite': SUITE, 'splits': plan['identity']}
+    identity = {'schema': 'planner-dataset-archives-v1', 'suite': plan.get('suite', SUITE), 'splits': plan['identity']}
+    if plan.get('lineage'):
+        identity['lineage'] = plan['lineage']
     identity_path = staging / 'dataset-plan.json'
     if identity_path.exists():
         if identity_path.is_symlink() or read_object(identity_path) != identity:
@@ -351,7 +510,7 @@ def prepare(plan, staging):
                 atomic_json(receipt, archive)
             records.append(archive)
             print(json.dumps({'prepared_episode': episode['scene_id'], 'split': split_name, 'archive_bytes': archive['bytes']}), flush=True)
-    provenance = {'suite': SUITE, 'model_contract': CONTRACT, 'splits': {
+    provenance = {'suite': plan.get('suite', SUITE), 'model_contract': CONTRACT, 'splits': {
         name: {'source_git': split['manifest']['source_git'], 'source_hashes': split['manifest']['source_hashes'],
                'collection_config_hash': split['manifest']['collection_config_hash'],
                'manifest_sha256': split['summary']['manifest_sha256']} for name, split in plan['splits'].items()}}
@@ -361,9 +520,9 @@ def prepare(plan, staging):
         "including failed expert flights and corrective flights, are preserved without filtering. "
         "These are privileged teacher labels in physical PyBullet simulation, not learned-policy or real-flight results.\n\n"
         "Each archives/<split>/<family>-<seed>.tar.gz contains the original four NPY files and episode.json, "
-        "including every allocated unused row. Gzip is lossless. Archive members start with <split>/, so extracting "
+        "including every allocated unused row. Explicit collection-v3 also includes the expert_valid/expert_status arrays. Gzip is lossless. Archive members start with <split>/, so extracting "
         "all archives into one fresh directory reconstructs the original layout beside the copied split manifests. "
-        "The trainer reads only each episode's n valid rows. No checkpoint, credentials, lock file or partial episode is included.\n\n"
+        "The trainer reads only each episode's n observed rows, applying expert_valid for collection-v3 labels. No checkpoint, credentials, lock file or partial episode is included.\n\n"
         "First verify each downloaded archive's SHA-256 and byte count from backup-manifest.json. Inspect tar members "
         "and extract only the listed regular relative paths into a new directory. Then verify every restored file "
         "against source_files and each split manifest before using the data or removing any source. Remote size "
@@ -379,7 +538,25 @@ def prepare(plan, staging):
                   outcomes['collision'], outcomes['out_of_bounds'], outcomes['other_failure_or_time_limit']]
         description += '| ' + ' | '.join(str(value) for value in values) + ' |\n'
     description += '\nCollision and bounds flags may overlap. Per-episode outcomes and brake/sample counts remain in the unchanged manifests and episode records.\n'
-    for name, payload in (('source-provenance.json', encoded(provenance)), ('README.md', description.encode())):
+    payloads = [('source-provenance.json', encoded(provenance))]
+    if plan.get('lineage'):
+        lineage = plan['lineage']
+        parent = lineage['parent_dataset']
+        catalog = {'schema': 'planner-multi-source-catalog-v1', 'lineage': lineage,
+            'sources': [{'role': 'original', **parent},
+                        {'role': 'corrective', 'location': 'this_version', 'splits': plan['identity']}],
+            'aggregate': {name: {key: parent['splits'][name][key]+plan['identity'][name][key]
+                                for key in ('episodes', 'rows')} for name in plan['splits']},
+            'training_rule': 'apply expert_valid only to sources that declare mask_invalid_expert_rows_v1; retain all observed rows in archives',
+            'restore_rule': 'restore each immutable source under a separate directory; never merge manifests or overwrite the original version'}
+        payloads.append(('multi-source-plan.json', encoded(catalog)))
+        description += ('\nThis version adds corrective observations and the expert_valid/expert_status NPY sidecars, including invalid-label rows. '
+                        'Training applies expert_valid; archives retain every observed and allocated row. Original data is referenced in '
+                        'multi-source-plan.json and is never reuploaded. Restore the parent immutable prefix and this prefix into separate '
+                        'directories, verify each manifest SHA-256 and every payload, then supply both source manifests to training. '
+                        'The lineage records the frozen parent checkpoint and retired test seeds, which are no longer held out.\n')
+    payloads.append(('README.md', description.encode()))
+    for name, payload in payloads:
         target = staging / name
         if target.is_symlink():
             raise ValueError('Symlinked staging metadata is forbidden')
@@ -403,7 +580,7 @@ def prepare(plan, staging):
                 'files': sorted(records, key=lambda row: row['path']),
                 'remote_verification': 'sizes only; SHA-256 restore required before source deletion'}
     manifest_bytes = encoded(manifest)
-    prefix = 'datasets/' + SUITE + '/' + hashlib.sha256(manifest_bytes).hexdigest()
+    prefix = 'datasets/' + identity['suite'] + '/' + hashlib.sha256(manifest_bytes).hexdigest()
     index = staging / 'backup-manifest.json'
     if index.is_symlink() or index.exists() and index.read_bytes() != manifest_bytes:
         raise ValueError('Existing completion manifest differs')
@@ -453,7 +630,7 @@ def mounted_nas(path):
 def verify_prepared(staging, prefix, manifest):
     staging = Path(staging).resolve(strict=True)
     marker = safe_file(staging, 'backup-manifest.json')
-    if (prefix != 'datasets/' + SUITE + '/' + digest(marker) or read_object(marker) != manifest):
+    if (prefix != 'datasets/' + manifest['suite'] + '/' + digest(marker) or read_object(marker) != manifest):
         raise ValueError('Local backup manifest differs from immutable content-hash prefix')
     for row in manifest['files']:
         source = safe_file(staging, row['path'])
@@ -467,7 +644,16 @@ def publish_nas(staging, nas_root, prefix, manifest):
     import fcntl
     staging, marker = verify_prepared(staging, prefix, manifest)
     nas = mounted_nas(nas_root)
-    parent = nas / 'datasets' / SUITE
+    if manifest.get('lineage'):
+        original = manifest['lineage']['parent_dataset']
+        parent_marker = safe_file(nas, original['prefix']+'/backup-manifest.json')
+        if digest(parent_marker, NAS_MIB_PER_SECOND) != original['manifest_sha256']:
+            raise ValueError('Referenced immutable NAS parent completion manifest checksum differs')
+        parent_index = read_object(parent_marker)
+        if any(parent_index.get('splits', {}).get(name, {}).get(key) != original['splits'][name][key]
+               for name in ('train', 'validation') for key in ('episodes', 'rows')):
+            raise ValueError('Referenced immutable NAS parent split totals differ')
+    parent = nas / 'datasets' / manifest['suite']
     if any(path.is_symlink() for path in (nas / 'datasets', parent)):
         raise ValueError('Symlinked NAS destination directories are forbidden')
     mounted_nas(nas)
@@ -490,40 +676,48 @@ def publish_nas(staging, nas_root, prefix, manifest):
                 raise ValueError('Immutable NAS version already exists with different contents')
             for row in rows:
                 mounted_nas(nas)
-                if digest(safe_file(destination, row['path'])) != row['sha256']:
+                if digest(safe_file(destination, row['path']), NAS_MIB_PER_SECOND) != row['sha256']:
                     raise ValueError('Immutable NAS version checksum differs; refusing overwrite')
             return {'status': 'already_verified', 'path': str(destination), 'version': version}
         if shutil.disk_usage(parent).free < sum(row['bytes'] for row in rows):
             raise ValueError('Insufficient free space for immutable NAS dataset version')
         mounted_nas(nas)
-        partial = Path(tempfile.mkdtemp(prefix='.' + version + '.partial-', dir=parent))
-        try:
-            # The completion marker is the last copied file, before directory publication.
-            for row in rows:
-                mounted_nas(nas)
-                source = safe_file(staging, row['path'])
-                target = partial / row['path']
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with source.open('rb') as reader, target.open('xb') as writer:
-                    shutil.copyfileobj(reader, writer, 1024 * 1024)
-                    writer.flush()
-                    os.fsync(writer.fileno())
-                mounted_nas(nas)
-                if target.stat().st_size != row['bytes'] or digest(target) != row['sha256']:
-                    raise ValueError('NAS restored payload checksum verification failed')
+        partial = parent / ('.' + version + '.partial')
+        if partial.is_symlink():
+            raise ValueError('Symlinked partial NAS version is forbidden')
+        partial.mkdir(exist_ok=True)
+        allowed = {row['path'] for row in rows} | {row['path']+'.copying' for row in rows}
+        if any(path.is_symlink() or (path.is_file() and str(path.relative_to(partial)) not in allowed)
+               for path in partial.rglob('*')):
+            raise ValueError('Partial NAS version contains unexpected or symlinked payloads')
+        # The completion marker is the last copied file, before directory publication.
+        for row in rows:
             mounted_nas(nas)
-            if destination.exists():
-                raise ValueError('Immutable NAS version appeared concurrently; refusing overwrite')
-            partial.rename(destination)
-            return {'status': 'complete_checksums_verified', 'path': str(destination), 'version': version,
-                    'payload_files': len(manifest['files']), 'source_retained': True}
-        finally:
-            if partial.exists():
-                try:
-                    mounted_nas(nas)
-                    shutil.rmtree(partial)
-                except (OSError, ValueError):
-                    pass
+            source = safe_file(staging, row['path'])
+            target = partial / row['path']
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                if target.stat().st_size != row['bytes'] or digest(safe_file(partial, row['path']), NAS_MIB_PER_SECOND) != row['sha256']:
+                    raise ValueError('Existing partial NAS payload differs; refusing overwrite')
+                continue
+            copying = target.with_name(target.name + '.copying')
+            if copying.is_symlink():
+                raise ValueError('Symlinked NAS temporary payload is forbidden')
+            with source.open('rb') as reader, copying.open('wb') as writer:
+                for block in paced_blocks(reader, NAS_MIB_PER_SECOND):
+                    writer.write(block)
+                writer.flush()
+                os.fsync(writer.fileno())
+            mounted_nas(nas)
+            if copying.stat().st_size != row['bytes'] or digest(copying, NAS_MIB_PER_SECOND) != row['sha256']:
+                raise ValueError('NAS restored payload checksum verification failed')
+            copying.rename(target)
+        mounted_nas(nas)
+        if destination.exists():
+            raise ValueError('Immutable NAS version appeared concurrently; refusing overwrite')
+        partial.rename(destination)
+        return {'status': 'complete_checksums_verified', 'path': str(destination), 'version': version,
+                'payload_files': len(manifest['files']), 'source_retained': True}
 
 
 def upload(api, bucket, prefix, manifest, staging, *, max_private_bytes=MAX_PRIVATE_BYTES, other_private_bytes=0, batch_size=16):
@@ -534,6 +728,10 @@ def upload(api, bucket, prefix, manifest, staging, *, max_private_bytes=MAX_PRIV
     if api.bucket_info(bucket_id=bucket).private is not True:
         raise ValueError('Refusing upload: destination bucket is not private')
     all_remote = list(api.list_bucket_tree(bucket_id=bucket, recursive=True))
+    if manifest.get('lineage'):
+        parent_marker = manifest['lineage']['parent_dataset']['prefix'] + '/backup-manifest.json'
+        if not any(row.path == parent_marker and getattr(row, 'size', 0) > 0 for row in all_remote):
+            raise ValueError('Referenced immutable parent completion manifest is missing from private bucket')
     existing = {row.path: row for row in all_remote if row.path.startswith(prefix + '/')}
     expected = {prefix + '/' + row['path']: row for row in manifest['files']}
     marker_name = prefix + '/backup-manifest.json'
@@ -601,6 +799,11 @@ def main(argv=None):
     parser.add_argument('--train-data', type=Path, required=True)
     parser.add_argument('--val-data', type=Path, required=True)
     parser.add_argument('--staging-dir', type=Path)
+    parser.add_argument('--suite', default=SUITE)
+    parser.add_argument('--train-episodes', type=int, default=COUNTS['train'])
+    parser.add_argument('--val-episodes', type=int, default=COUNTS['validation'])
+    parser.add_argument('--lineage', type=Path, help='Exact immutable parent/checkpoint/retired-seed JSON provenance')
+    parser.add_argument('--nas-mib-per-second', type=float, default=8, help='Bound each NAS copy/read pass (default 8 MiB/s)')
     parser.add_argument('--prepare', action='store_true', help='Create/reuse verified local episode archives')
     parser.add_argument('--upload', action='store_true', help='Explicitly upload prepared archives to existing private bucket')
     parser.add_argument('--bucket', default=DEFAULT_BUCKET)
@@ -609,8 +812,16 @@ def main(argv=None):
     parser.add_argument('--other-private-bytes', type=int, default=0,
                         help='Known private account usage outside this bucket, included in allowance estimate')
     args = parser.parse_args(argv)
+    global NAS_MIB_PER_SECOND
+    if not math.isfinite(args.nas_mib_per_second) or not 0 < args.nas_mib_per_second <= 64:
+        parser.error('--nas-mib-per-second must be greater than zero and at most 64')
+    NAS_MIB_PER_SECOND = args.nas_mib_per_second
+    if not re.fullmatch(r'[a-z][a-z0-9-]*', args.suite) or min(args.train_episodes, args.val_episodes) < 1:
+        parser.error('Invalid suite or episode counts')
     if args.staging_dir is not None:
         args.staging_dir = args.staging_dir.expanduser().resolve()
+    if args.lineage and args.bucket != DEFAULT_BUCKET:
+        parser.error('Lineage publication must use the existing private parent bucket')
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', args.bucket):
         parser.error('--bucket must be namespace/name')
     if (args.prepare or args.upload or args.nas_root) and args.staging_dir is None:
@@ -618,8 +829,10 @@ def main(argv=None):
     if not 0 < args.max_private_bytes <= MAX_PRIVATE_BYTES or args.other_private_bytes < 0:
         parser.error('Storage estimate must be nonnegative and allowance at most 100 GB')
     try:
-        plan = inspect_datasets(args.train_data, args.val_data)
-        result = {'action': 'validate_only', 'suite': SUITE, 'bucket': args.bucket,
+        plan = inspect_datasets(args.train_data, args.val_data,
+            expected_counts={'train': args.train_episodes, 'validation': args.val_episodes},
+            suite=args.suite, lineage=read_object(args.lineage) if args.lineage else None)
+        result = {'action': 'validate_only', 'suite': args.suite, 'bucket': args.bucket,
                   'episodes': plan['episodes'], 'source_files': plan['source_files'],
                   'source_bytes': plan['source_bytes'], 'splits': plan['identity'],
                   'archive_memory': 'streaming fixed-size buffers, no dataset-sized allocation',

@@ -150,7 +150,7 @@ def test_corrective_labels_are_current_teacher_and_behavior_is_recorded(tmp_path
     checkpoint = tmp_path / 'fake.pt'
     checkpoint.write_bytes(b'checkpoint')
     calls = []
-    def student(checkpoint, frame, state, expected_hash):
+    def student(checkpoint, frame, state, expected_hash, device='cpu'):
         calls.append((frame[0, 0, 0], state[0]))
         return np.zeros((3, 3), np.float32)
     monkeypatch.setattr(data, '_correction_predict', student)
@@ -206,7 +206,7 @@ def test_explicit_failed_flight_retains_invalid_observation_and_current_labels(t
         calls.append(('teacher', env.steps))
         return np.full((3, 3), env.steps / 100, np.float32), {
             'valid': env.steps == 0, 'reason': 'original_route' if env.steps == 0 else 'no_safe_route'}
-    def student(checkpoint, frame, state, expected_hash):
+    def student(checkpoint, frame, state, expected_hash, device='cpu'):
         calls.append(('student', int(state[0])))
         return np.zeros((3, 3), np.float32)
     class FailedEnv(TinyEnv):
@@ -278,3 +278,150 @@ def test_explicit_validation_has_validity_tracking_and_rejects_reserved_seed(tmp
         data.collect_dataset(tmp_path / 'overlap', suite='diverse20-v1', split='validation',
                              flight_plan=plan, max_steps=1, disjoint_from=[path])
     assert not (tmp_path / 'overlap').exists()
+
+
+def test_correction_device_rejects_invalid_unavailable_and_fallback(tmp_path, monkeypatch):
+    import torch
+    checkpoint = tmp_path / 'fake.pt'
+    checkpoint.write_bytes(b'checkpoint')
+    monkeypatch.setattr(torch.backends.mps, 'is_available', lambda: False)
+    with pytest.raises(ValueError, match='cpu or mps'):
+        data.collect_dataset(tmp_path / 'bad', correction_device='cuda')
+    with pytest.raises(ValueError, match='checkpoint'):
+        data.collect_dataset(tmp_path / 'unused', correction_device='mps')
+    options = dict(suite='diverse20-v1', episodes=20, corrective_episodes=20,
+                   start_seed=100000, correction_checkpoint=checkpoint, correction_device='mps')
+    with pytest.raises(RuntimeError, match='no device fallback'):
+        data.collect_dataset(tmp_path / 'unavailable', **options)
+    assert not (tmp_path / 'unavailable').exists()
+    monkeypatch.setenv('PYTORCH_ENABLE_MPS_FALLBACK', '1')
+    with pytest.raises(ValueError, match='FALLBACK'):
+        data.collect_dataset(tmp_path / 'fallback', **options)
+    assert not (tmp_path / 'fallback').exists()
+
+
+def test_correction_actor_device_hash_cache_and_deterministic_setup(tmp_path, monkeypatch):
+    import sys
+    import types
+    import torch
+    checkpoint = tmp_path / 'actor.pt'
+    checkpoint.write_bytes(b'checkpoint')
+    initialized, loaded, moved, observed, settings = [], [], [], [], []
+    class TinyActor:
+        def __init__(self, **kwargs):
+            initialized.append(kwargs)
+        def to(self, device):
+            moved.append(device)
+            return self
+        def eval(self):
+            return self
+        def __call__(self, frame, state):
+            observed.append((frame.shape, state.shape))
+            return torch.zeros((1, 3, 3))
+    module = types.ModuleType('drone_nav.planner_model')
+    module.MobileNetWaypointPlanner = TinyActor
+    module.load_planner_state = lambda model, saved: loaded.append(saved)
+    monkeypatch.setitem(sys.modules, 'drone_nav.planner_model', module)
+    monkeypatch.setattr(data, '_CORRECTION_MODEL', None)
+    monkeypatch.setattr(data, '_CORRECTION_PATH', None)
+    monkeypatch.setattr(torch, 'load', lambda *args, **kwargs: {'config': {'fine_tune_blocks': 4}})
+    monkeypatch.setattr(torch.backends.mps, 'is_available', lambda: True)
+    monkeypatch.delenv('PYTORCH_ENABLE_MPS_FALLBACK', raising=False)
+    monkeypatch.setattr(torch, 'set_num_threads', lambda value: settings.append(('threads', value)))
+    monkeypatch.setattr(torch, 'manual_seed', lambda value: settings.append(('seed', value)))
+    monkeypatch.setattr(torch, 'use_deterministic_algorithms', lambda value: settings.append(('deterministic', value)))
+    original_to = torch.Tensor.to
+    def fake_to(tensor, device, *args, **kwargs):
+        return tensor if device == 'mps' else original_to(tensor, device, *args, **kwargs)
+    monkeypatch.setattr(torch.Tensor, 'to', fake_to)
+    frame, state = np.zeros((224, 224, 3), np.uint8), np.zeros(13, np.float32)
+    digest = data.file_hash(checkpoint)
+    for device in ('cpu', 'cpu', 'mps', 'mps', 'cpu'):
+        result = data._correction_predict(str(checkpoint), frame, state, digest, device=device)
+        assert result.shape == (3, 3)
+    assert moved == ['cpu', 'mps', 'cpu']
+    assert len(initialized) == len(loaded) == 3 and len(observed) == 5
+    assert initialized == [{'pretrained': False, 'fine_tune_blocks': 4}] * 3
+    assert settings == [('threads', 2), ('seed', 0), ('deterministic', True)] * 3
+    with pytest.raises(ValueError, match='checkpoint changed'):
+        data._correction_predict(str(checkpoint), frame, state, 'f'*64, device='cpu')
+
+
+def test_explicit_mps_actor_provenance_and_device_change_cannot_resume(tmp_path, monkeypatch):
+    import torch
+    from drone_nav import planner_sim
+    fake_sim(monkeypatch)
+    monkeypatch.setattr(torch.backends.mps, 'is_available', lambda: True)
+    monkeypatch.delenv('PYTORCH_ENABLE_MPS_FALLBACK', raising=False)
+    monkeypatch.setattr(planner_sim, 'expert_waypoints_with_status', lambda env: (
+        np.zeros((3, 3), np.float32), {'valid': True, 'reason': 'original_route'}))
+    calls = []
+    def actor(checkpoint, frame, state, expected_hash, device='cpu'):
+        calls.append(device)
+        return np.zeros((3, 3), np.float32)
+    monkeypatch.setattr(data, '_correction_predict', actor)
+    checkpoint = tmp_path / 'fake.pt'
+    checkpoint.write_bytes(b'checkpoint')
+    plan = explicit_plan([{'seed': 400005, 'family': DIVERSE_FAMILIES[5], 'mode': 'corrective',
+                           'reason': 'weak_family', 'teacher_probability': 0}])
+    options = dict(suite='diverse20-v1', max_steps=9, flight_plan=plan,
+                   correction_checkpoint=checkpoint, correction_device='mps')
+    path = data.collect_dataset(tmp_path / 'mps', **options)
+    manifest = data.validate_manifest(path)
+    assert calls == ['mps', 'mps']
+    settings = manifest['collection']['correction_actor_settings']
+    assert settings['device'] == manifest['corrective_actor_device'] == 'mps'
+    assert settings['torch_intraop_threads'] == 2 and settings['torch_seed'] == 0
+    assert settings['deterministic_algorithms'] is True and settings['mps_fallback'] is False
+    assert manifest['episodes'][0]['corrective_actor_settings'] == manifest['corrective_actor_settings'] == settings
+    original = path.read_bytes()
+    data.collect_dataset(path.parent, resume=True, **options)
+    assert path.read_bytes() == original and calls == ['mps', 'mps']
+    with pytest.raises(ValueError, match='configuration'):
+        data.collect_dataset(path.parent, resume=True, **{**options, 'correction_device': 'cpu'})
+    changed = json.loads(path.read_text())
+    changed['episodes'][0]['corrective_actor_device'] = 'cpu'
+    path.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match='actor provenance'):
+        data.validate_manifest(path)
+
+
+def test_runtime_collection_cap_preserves_full_plan_and_partial_resume_identity(tmp_path, monkeypatch):
+    from drone_nav import planner_sim
+    fake_sim(monkeypatch)
+    seen = []
+    def teacher(env):
+        seen.append(env.seed)
+        return np.zeros((3, 3), np.float32), {'valid': True, 'reason': 'original_route'}
+    monkeypatch.setattr(planner_sim, 'expert_waypoints_with_status', teacher)
+    plan = explicit_plan([{'seed': 500010+i, 'family': DIVERSE_FAMILIES[i], 'mode': 'expert',
+                           'reason': 'fresh_validation'} for i in range(3)])
+    options = dict(suite='diverse20-v1', split='validation', max_steps=1, flight_plan=plan)
+    path = data.collect_dataset(tmp_path / 'staged', max_new_episodes=1, **options)
+    partial = json.loads(path.read_text())
+    config_bytes = (path.parent / 'collection.json').read_bytes()
+    plan_bytes = (path.parent / 'flight-plan.json').read_bytes()
+    assert partial['status'] == 'collecting' and len(partial['episodes']) == 1
+    assert partial['requested_episodes'] == partial['collection']['episodes'] == 3
+    assert len(partial['collection']['flight_plan']['episodes']) == 3
+    assert 'max_new_episodes' not in partial['collection']
+    with pytest.raises(ValueError, match='not complete'):
+        data.validate_manifest(path)
+    data.collect_dataset(path.parent, resume=True, max_new_episodes=1, **options)
+    assert json.loads(path.read_text())['status'] == 'collecting'
+    assert len(json.loads(path.read_text())['episodes']) == 2
+    assert (path.parent / 'collection.json').read_bytes() == config_bytes
+    data.collect_dataset(path.parent, resume=True, **options)
+    complete = data.validate_manifest(path)
+    assert complete['status'] == 'complete' and len(complete['episodes']) == 3
+    assert complete['collection_config_hash'] == partial['collection_config_hash']
+    assert seen == [500010, 500011, 500012]
+    assert (path.parent / 'collection.json').read_bytes() == config_bytes
+    assert (path.parent / 'flight-plan.json').read_bytes() == plan_bytes
+
+
+@pytest.mark.parametrize('cap', [0, -1, True, 1.5])
+def test_invalid_runtime_collection_cap_rejected_before_output_creation(tmp_path, cap):
+    with pytest.raises(ValueError, match='positive integer'):
+        data.collect_dataset(tmp_path / 'bad', suite='diverse20-v1', max_new_episodes=cap)
+    assert not (tmp_path / 'bad').exists()

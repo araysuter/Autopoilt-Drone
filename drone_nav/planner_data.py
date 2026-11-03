@@ -103,6 +103,24 @@ def validate_manifest(manifest_path, check_hashes=True):
                 collection.get('suite') != suite or collection.get('split') != manifest['split'] or
                 collection.get('environment_metadata') != settings):
             raise ValueError('incomplete or inconsistent collection plan')
+        if 'correction_actor_settings' in collection:
+            actor = collection['correction_actor_settings']
+            device = collection.get('correction_device')
+            if collection.get('correction_checkpoint_sha256'):
+                required = {'version': 'planner-correction-actor-v1', 'device': device,
+                            'torch_intraop_threads': 2, 'torch_seed': 0,
+                            'deterministic_algorithms': True, 'mps_fallback': False}
+                if (device not in ('cpu', 'mps') or not isinstance(actor, dict) or
+                        any(actor.get(key) != value for key, value in required.items()) or
+                        not isinstance(actor.get('torch_version'), str)):
+                    raise ValueError('invalid corrective actor provenance')
+            elif device is not None or actor is not None:
+                raise ValueError('actor provenance supplied without a corrective checkpoint')
+            for episode in episodes:
+                corrective = episode['collection_mode'] == 'corrective'
+                if (episode.get('corrective_actor_device') != (device if corrective else None) or
+                        episode.get('corrective_actor_settings') != (actor if corrective else None)):
+                    raise ValueError('episode corrective actor provenance differs')
         if collection.get('version') == COLLECTION_VERSION:
             plan = normalize_plan(collection['flight_plan'], manifest['split'], _suite_families(suite))
             if len(plan['episodes']) != len(episodes):
@@ -177,6 +195,10 @@ def validate_manifest(manifest_path, check_hashes=True):
                 raise ValueError('manifest expert validity totals differ')
         if manifest.get('corrective_parent_checkpoint_sha256') != manifest['collection'].get('correction_checkpoint_sha256'):
             raise ValueError('corrective checkpoint lineage differs')
+        if 'correction_actor_settings' in manifest['collection']:
+            if (manifest.get('corrective_actor_device') != manifest['collection']['correction_device'] or
+                    manifest.get('corrective_actor_settings') != manifest['collection']['correction_actor_settings']):
+                raise ValueError('manifest corrective actor provenance differs')
     return manifest
 
 
@@ -438,24 +460,49 @@ _CORRECTION_MODEL = None
 _CORRECTION_PATH = None
 
 
-def _correction_predict(checkpoint, frame, state, expected_hash=None):
-    # CPU inference creates corrective simulation states; this is not training.
+def _validate_correction_device(device):
+    if device not in ('cpu', 'mps'):
+        raise ValueError('correction_device must be cpu or mps')
+    if device == 'mps':
+        if os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK') == '1':
+            raise ValueError('Disable PYTORCH_ENABLE_MPS_FALLBACK for MPS corrective collection')
+        import torch
+        if not torch.backends.mps.is_available():
+            raise RuntimeError('MPS corrective actor requested but unavailable; no device fallback is allowed')
+
+
+def _correction_actor_settings(device):
+    """Match planner_evaluate's batch-one inference setup explicitly."""
+    _validate_correction_device(device)
+    import torch
+    return {'version': 'planner-correction-actor-v1', 'device': device,
+            'torch_intraop_threads': 2, 'torch_seed': 0,
+            'deterministic_algorithms': True, 'mps_fallback': False,
+            'torch_version': str(torch.__version__)}
+
+
+def _correction_predict(checkpoint, frame, state, expected_hash=None, device='cpu'):
+    # Actor inference creates corrective simulator states; training is separate.
     global _CORRECTION_MODEL, _CORRECTION_PATH
+    _validate_correction_device(device)
     import torch
     from .planner_model import MobileNetWaypointPlanner, load_planner_state
-    cache_key = (checkpoint, expected_hash)
+    cache_key = (checkpoint, expected_hash, device)
     if _CORRECTION_PATH != cache_key:
         if expected_hash is not None and file_hash(checkpoint) != expected_hash:
             raise ValueError('correction checkpoint changed during collection')
-        torch.set_num_threads(1)
+        torch.set_num_threads(2)
+        torch.manual_seed(0)
+        torch.use_deterministic_algorithms(True)
         saved = torch.load(checkpoint, map_location='cpu', weights_only=False)
-        model = MobileNetWaypointPlanner(pretrained=False)
+        model = MobileNetWaypointPlanner(pretrained=False,
+            fine_tune_blocks=saved.get('config', {}).get('fine_tune_blocks', 3)).to(device)
         load_planner_state(model, saved)
         model.eval()
         _CORRECTION_MODEL, _CORRECTION_PATH = model, cache_key
     with torch.inference_mode():
-        result = _CORRECTION_MODEL(torch.from_numpy(frame.copy())[None],
-                                   torch.from_numpy(state.copy())[None])[0].numpy()
+        result = _CORRECTION_MODEL(torch.from_numpy(frame.copy())[None].to(device),
+                                   torch.from_numpy(state.copy())[None].to(device))[0].cpu().numpy()
     if result.shape != (3, 3) or not np.isfinite(result).all():
         raise ValueError('correction policy returned invalid waypoints')
     return result
@@ -536,7 +583,8 @@ def _collect_episode_unlocked(job):
                 # its teacher label. No post-action state enters that sample.
                 if item['mode'] == 'corrective' and rng.random() >= item.get('teacher_probability', config['teacher_probability']):
                     plan = _correction_predict(config['correction_checkpoint'], obs['frame'], obs['state'],
-                                               config['correction_checkpoint_sha256'])
+                                               config['correction_checkpoint_sha256'],
+                                               device=config.get('correction_device', 'cpu'))
                     student_samples += 1
                 tracker.set_plan(plan, obs['state'])
             action = tracker.action(obs['state'])
@@ -566,6 +614,9 @@ def _collect_episode_unlocked(job):
                        expert_status_legend={str(code): reason for reason, code in status_codes.items()},
                        expert_status_validity=status_validity,
                        expert_status_counts=status_counts)
+    if 'correction_actor_settings' in config:
+        episode['corrective_actor_device'] = config['correction_device'] if item['mode'] == 'corrective' else None
+        episode['corrective_actor_settings'] = config['correction_actor_settings'] if item['mode'] == 'corrective' else None
     _atomic_json(partial/'episode.json', episode)
     partial.rename(final)
     return episode
@@ -581,6 +632,11 @@ def _resume_episode(output, config, item):
             raise ValueError('resume episode identity differs')
     if record.get('collection_mode') != item['mode'] or record.get('collection_config_hash') != config['config_hash']:
         raise ValueError('resume episode provenance differs')
+    if 'correction_actor_settings' in config:
+        corrective = item['mode'] == 'corrective'
+        if (record.get('corrective_actor_device') != (config['correction_device'] if corrective else None) or
+                record.get('corrective_actor_settings') != (config['correction_actor_settings'] if corrective else None)):
+            raise ValueError('resume actor provenance differs')
     if not isinstance(record.get('n'), int) or record['n'] < 1:
         raise ValueError('resume episode has invalid row count')
     keys = ['frames', 'states', 'targets', 'timestamps']
@@ -600,15 +656,22 @@ def collect_dataset(output, split='train', start_seed=0, episodes=18,
                     max_steps=4800, max_seconds=60., environment='mixed',
                     control_noise=.025, suite='outdoor-v1', workers=1, resume=False,
                     corrective_episodes=0, correction_checkpoint=None, teacher_probability=.75,
-                    flight_plan=None, disjoint_from=()):
+                    flight_plan=None, disjoint_from=(), correction_device='cpu',
+                    max_new_episodes=None):
     """Collect an immutable plan with per-episode commits and deterministic order.
 
     New-suite collection may resume completed episodes only when configuration,
     sources, checkpoint and hashes match. Incomplete episodes restart from their
     original seed. Failures remain labeled outcomes, never silently discarded.
     """
+    if correction_device not in ('cpu', 'mps'):
+        raise ValueError('correction_device must be cpu or mps')
+    if max_new_episodes is not None and (type(max_new_episodes) is not int or max_new_episodes < 1):
+        raise ValueError('max_new_episodes must be a positive integer')
+    if correction_device != 'cpu' and not correction_checkpoint:
+        raise ValueError('correction device requires a corrective checkpoint')
     if suite == 'outdoor-v1':
-        if workers != 1 or resume or corrective_episodes or correction_checkpoint or flight_plan:
+        if workers != 1 or resume or corrective_episodes or correction_checkpoint or flight_plan or max_new_episodes is not None:
             raise ValueError('parallel/resumable/corrective collection requires a new suite')
         return _collect_legacy(output, split, start_seed, episodes, max_steps,
                                max_seconds, environment, control_noise)
@@ -645,6 +708,8 @@ def collect_dataset(output, split='train', start_seed=0, episodes=18,
               'correction_checkpoint_sha256': file_hash(checkpoint) if checkpoint else None,
               'source_hashes': _collection_sources(), 'source_git': _source_git(),
               'environment_metadata': settings}
+    config.update(correction_device=correction_device if checkpoint else None,
+                  correction_actor_settings=_correction_actor_settings(correction_device) if checkpoint else None)
     if explicit is not None:
         from .scene_suite import scene_perturbation_settings
         config.update(version=COLLECTION_VERSION, flight_plan=explicit, start_seed=None,
@@ -700,6 +765,10 @@ def collect_dataset(output, split='train', start_seed=0, episodes=18,
                 jobs.append({'output': str(output), 'config': config, 'item': item})
             else:
                 completed[item['seed']] = record
+        # This is a coordinator work budget, never part of immutable dataset
+        # identity. Verify every committed episode before limiting pending work.
+        if max_new_episodes is not None:
+            jobs = jobs[:max_new_episodes]
         def save_manifest():
             ordered = [completed[item['seed']] for item in plan if item['seed'] in completed]
             manifest = {'schema_version': SCHEMA_VERSION, 'contract': CONTRACT,
@@ -712,6 +781,8 @@ def collect_dataset(output, split='train', start_seed=0, episodes=18,
                 'failed_episodes': sum(not record['outcome'].get('success', False) for record in ordered)}
             if explicit is not None:
                 manifest.update(corrective_parent_checkpoint_sha256=config['correction_checkpoint_sha256'],
+                                corrective_actor_device=config['correction_device'],
+                                corrective_actor_settings=config['correction_actor_settings'],
                                 expert_validity_policy='mask_invalid_expert_rows_v1',
                                 valid_expert_samples=sum(record['valid_expert_samples'] for record in ordered),
                                 invalid_expert_samples=sum(record['invalid_expert_samples'] for record in ordered))
@@ -733,7 +804,8 @@ def collect_dataset(output, split='train', start_seed=0, episodes=18,
                     save_manifest()
                     print(json.dumps({'seed': record['seed'], 'family': record['family'], 'n': record['n'],
                                       'mode': record['collection_mode'], 'outcome': record['outcome']}), flush=True)
-        validate_manifest(output/'manifest.json', check_hashes=False)
+        if len(completed) == episodes:
+            validate_manifest(output/'manifest.json', check_hashes=False)
     return output/'manifest.json'
 
 
@@ -752,6 +824,9 @@ def main(argv=None):
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--corrective-episodes', type=int, default=0)
     parser.add_argument('--correction-checkpoint', type=Path)
+    parser.add_argument('--correction-device', choices=('cpu', 'mps'), default='cpu')
+    parser.add_argument('--max-new-episodes', type=int,
+                        help='Runtime-only cap on pending flights; resume preserves the full original plan')
     parser.add_argument('--teacher-probability', type=float, default=.75)
     parser.add_argument('--flight-plan', type=Path)
     parser.add_argument('--disjoint-from', type=Path, action='append', default=[])

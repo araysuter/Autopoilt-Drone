@@ -141,6 +141,36 @@ def test_checkpoint_rejects_missing_or_mismatched_metadata_and_seed_overlap():
         validate_checkpoint({**saved, 'model_contract': 'old'}, expected, [20000])
 
 
+def test_heldout_guard_includes_ancestral_splits_and_retired_tests():
+    expected = {'scene_suite': 'diverse20-v1'}
+    saved = {'model_contract': MODEL_CONTRACT, 'environment_metadata': expected,
+             'train_scene_seeds': [400000], 'validation_scene_seeds': [500000],
+             'initialization': {'reserved_train_scene_seeds': [100000, 400000],
+                                'reserved_validation_scene_seeds': [200000, 500000],
+                                'retired_test_scene_seeds': [300007],
+                                'reserved_test_scene_seeds': list(range(600000, 600120))},
+             'manifest': {'lineage': [{'retired_test_seeds': [300008]}]}}
+    for contaminated in (100000, 200000, 300007, 300008, 400000, 500000):
+        with pytest.raises(ValueError, match='overlap'):
+            validate_checkpoint(saved, expected, [contaminated])
+    fresh = list(range(600000, 600120)) + list(range(600200, 600280))
+    report = validate_checkpoint(saved, expected, fresh)
+    assert report['evaluation_scene_seeds'] == fresh
+    assert report['training_scene_count'] == report['validation_scene_count'] == 2
+    assert report['retired_test_scene_count'] == 2
+    assert report['excluded_scene_seeds'] == [100000, 200000, 300007, 300008, 400000, 500000]
+    assert any(row['path'].endswith('reserved_train_scene_seeds') for row in report['reservation_sources'])
+
+
+@pytest.mark.parametrize('invalid', [None, '100000', [100000.5], [True], [-1]])
+def test_heldout_guard_rejects_malformed_inherited_reservations(invalid):
+    saved = {'model_contract': MODEL_CONTRACT, 'environment_metadata': {},
+             'train_scene_seeds': [400000], 'validation_scene_seeds': [500000],
+             'initialization': {'reserved_train_scene_seeds': invalid}}
+    with pytest.raises(ValueError, match='seed reservations'):
+        validate_checkpoint(saved, {}, [600000])
+
+
 def test_output_never_overwrites(tmp_path):
     output = tmp_path / 'existing.json'
     output.write_text('preserve')
@@ -170,15 +200,16 @@ def test_observed_cadence_and_camera_alignment_are_checked():
         run(env_factory=WrongTracker, episodes=1)
 
 
-@pytest.mark.parametrize('suite,environment,start_seed', [
-    ('outdoor-v1', 'grove', 20000), ('diverse20-v1', 'mixed', 300000)])
-def test_real_physics_cadence_bounded(suite, environment, start_seed):
+@pytest.mark.parametrize('suite,environment,start_seed,scene_perturbation', [
+    ('outdoor-v1', 'grove', 20000, None), ('diverse20-v1', 'mixed', 300000, None),
+    ('diverse20-v1', 'mixed', 600200, 'corrective-geometry-v1')])
+def test_real_physics_cadence_bounded(suite, environment, start_seed, scene_perturbation):
     pytest.importorskip('pybullet')
     pytest.importorskip('gym_pybullet_drones')
     from drone_nav.planner_sim import PlannerEnv, WaypointTracker, expert_waypoints
     result = evaluate_rollouts(predict, env_factory=PlannerEnv, tracker_factory=WaypointTracker,
         expert=expert_waypoints, environment=environment, start_seed=start_seed,
-        suite=suite, episodes=1, max_steps=9)
+        suite=suite, episodes=1, max_steps=9, scene_perturbation=scene_perturbation)
     assert result['status'] == 'complete'
     row = result['episodes'][0]
     assert row['planner_inferences'] == 2
@@ -235,6 +266,28 @@ def test_diverse_suite_reports_all_twenty_families_and_keeps_seed_schedule():
         (seed, scene_family('diverse20-v1', 'mixed', seed)) for seed in range(300000, 300040)]
 
 
+def test_perturbed_evaluation_passes_recipe_to_environment_and_labels_each_episode():
+    from drone_nav.scene_suite import scene_perturbation_settings
+    received = []
+    class PerturbedEnv(Env):
+        def __init__(self, *, suite, scene_perturbation, **kwargs):
+            received.append((suite, scene_perturbation))
+            super().__init__(**kwargs)
+    result = run(suite='diverse20-v1', env_factory=PerturbedEnv,
+                 scene_perturbation='corrective-geometry-v1',
+                 start_seed=600200, episodes=2, max_steps=1)
+    assert received == [('diverse20-v1', 'corrective-geometry-v1')] * 2
+    assert result['evaluation_profile'] == 'corrective-geometry-v1'
+    assert result['scene_perturbation_settings'] == scene_perturbation_settings('corrective-geometry-v1')
+    assert all(row['scene_perturbation'] == row['evaluation_profile'] == 'corrective-geometry-v1'
+               for row in result['episodes'])
+    assert 'environment_metadata' not in result  # Added by CLI using unchanged base contract.
+    with pytest.raises(ValueError, match='requires diverse20'):
+        run(scene_perturbation='corrective-geometry-v1')
+    with pytest.raises(ValueError, match='Unknown scene perturbation'):
+        run(suite='diverse20-v1', scene_perturbation='unknown')
+
+
 def test_suite_coverage_reports_missing_families_in_bounded_smoke():
     class DiverseEnv(Env):
         def __init__(self, *, suite, **kwargs):
@@ -262,9 +315,10 @@ def test_checkpoint_suite_derived_and_explicit_mismatch_rejected():
     assert len(evaluation_families('diverse20-v1', 'mixed')) == 20
 
 
-@pytest.mark.parametrize('suite,start_seed,episodes,family_count', [
-    ('outdoor-v1', 20000, 6, 3), ('diverse20-v1', 300000, 40, 20)])
-def test_cli_derives_suite_defaults_without_torchvision(tmp_path, suite, start_seed, episodes, family_count):
+@pytest.mark.parametrize('suite,start_seed,episodes,family_count,scene_perturbation', [
+    ('outdoor-v1', 20000, 6, 3, None), ('diverse20-v1', 300000, 40, 20, None),
+    ('diverse20-v1', 300000, 40, 20, 'corrective-geometry-v1')])
+def test_cli_derives_suite_defaults_without_torchvision(tmp_path, suite, start_seed, episodes, family_count, scene_perturbation):
     import torch
     from drone_nav.planner_sim import planner_settings
     settings = planner_settings(suite)
@@ -286,20 +340,24 @@ def test_cli_derives_suite_defaults_without_torchvision(tmp_path, suite, start_s
         def __call__(self, frame, state):
             return torch.zeros((1, 3, 3))
     class DiverseEnv(Env):
-        def __init__(self, *, suite='outdoor-v1', **kwargs):
-            received.append((suite, kwargs['family']))
+        def __init__(self, *, suite='outdoor-v1', scene_perturbation=None, **kwargs):
+            received.append((suite, kwargs['family'], scene_perturbation))
             super().__init__(**kwargs)
     fake_module = SimpleNamespace(MobileNetWaypointPlanner=FakePlanner,
                                   load_planner_state=lambda model, saved: None)
     with patch.dict(sys.modules, {'drone_nav.planner_model': fake_module}), \
          patch('drone_nav.planner_sim.PlannerEnv', DiverseEnv), \
          patch('drone_nav.planner_sim.WaypointTracker', Tracker):
+        extra = ['--scene-perturbation', scene_perturbation] if scene_perturbation else []
         assert main(['--checkpoint', str(checkpoint), '--output', str(output),
-                     '--device', 'cpu', '--max-steps', '1']) == 0
+                     '--device', 'cpu', '--max-steps', '1', *extra]) == 0
     result = json.loads(output.read_text())
     assert result['start_seed'] == start_seed and result['episodes_per_mode'] == episodes
     assert result['environment_metadata'] == settings
+    assert result['scene_perturbation'] == scene_perturbation
+    assert result['evaluation_profile'] == (scene_perturbation or f'{suite}-base')
     assert result['scene_suite'] == suite
-    assert len(received) == episodes and all(actual == suite for actual, _ in received)
-    assert len({family for _, family in received}) == family_count
+    assert len(received) == episodes and all(actual == suite and recipe == scene_perturbation
+                                            for actual, _, recipe in received)
+    assert len({family for _, family, _ in received}) == family_count
     assert result['family_coverage']['normal']['all_families_evaluated'] is True

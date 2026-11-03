@@ -10,6 +10,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+from numbers import Integral
 import os
 from pathlib import Path
 import subprocess
@@ -57,12 +58,62 @@ def validate_checkpoint(saved: dict, expected_settings: dict, seeds: list[int]) 
     validation = saved.get('validation_scene_seeds', manifest.get('validation_scene_seeds', manifest.get('eval_scene_seeds')))
     if train is None or validation is None:
         raise ValueError('Checkpoint must declare train_scene_seeds and validation_scene_seeds')
-    used = {int(seed) for seed in train} | {int(seed) for seed in validation}
+    # Initialization preserves ancestral split reservations even when a child
+    # trains on only a selected subset. Test seeds retired for corrections are
+    # permanently contaminated, including under another geometry recipe.
+    fields = {
+        'training': ('train_scene_seeds', 'reserved_train_scene_seeds', 'train_used_scene_seeds'),
+        'validation': ('validation_scene_seeds', 'reserved_validation_scene_seeds',
+                       'validation_used_scene_seeds', 'eval_scene_seeds'),
+        'retired_test': ('retired_test_scene_seeds', 'retired_test_seeds'),
+    }
+    containers = ('manifest', 'initialization', 'lineage', 'parent_checkpoint', 'parent',
+                  'provenance', 'identity', 'parent_identity', 'dataset_plan', 'sources', 'plan')
+    reservations = {category: set() for category in fields}
+    sources = []
+
+    def collect(node, path):
+        if isinstance(node, list):
+            for index, entry in enumerate(node):
+                collect(entry, f'{path}[{index}]')
+            return
+        if not isinstance(node, dict):
+            return
+        for category, keys in fields.items():
+            for key in keys:
+                if key not in node:
+                    continue
+                values = node[key]
+                if not isinstance(values, (list, tuple, set)) or any(
+                        not isinstance(seed, Integral) or isinstance(seed, bool) or seed < 0 for seed in values):
+                    raise ValueError(f'Invalid checkpoint seed reservations at {path}.{key}')
+                values = {int(seed) for seed in values}
+                reservations[category].update(values)
+                sources.append({'path': f'{path}.{key}', 'category': category, 'scene_count': len(values)})
+        for key in containers:
+            if key in node:
+                collect(node[key], f'{path}.{key}')
+
+    collect(saved, 'checkpoint')
+    used = set().union(*reservations.values())
     overlap = used.intersection(seeds)
     if overlap:
-        raise ValueError(f'Held-out scene seeds overlap training/validation: {sorted(overlap)}')
-    return {'training_scene_count': len(set(train)), 'validation_scene_count': len(set(validation)),
+        raise ValueError(f'Held-out scene seeds overlap training/validation or retired tests: {sorted(overlap)}')
+    return {'training_scene_count': len(reservations['training']),
+            'validation_scene_count': len(reservations['validation']),
+            'retired_test_scene_count': len(reservations['retired_test']),
+            'excluded_scene_seeds': sorted(used), 'reservation_sources': sources,
             'evaluation_scene_seeds': seeds, 'overlap': []}
+
+
+def evaluation_profile(suite: str, scene_perturbation: str | None = None) -> dict:
+    """Geometry provenance stays separate from the checkpoint tensor contract."""
+    from .scene_suite import DIVERSE_SUITE, scene_perturbation_settings
+    recipe = scene_perturbation_settings(scene_perturbation)
+    if scene_perturbation is not None and suite != DIVERSE_SUITE:
+        raise ValueError('Scene perturbation requires diverse20-v1')
+    return {'evaluation_profile': scene_perturbation or f'{suite}-base',
+            'scene_perturbation': scene_perturbation, 'scene_perturbation_settings': recipe}
 
 
 def family_for_seed(environment: str, seed: int, suite='outdoor-v1') -> str:
@@ -109,7 +160,7 @@ def evaluate_rollouts(predict: Callable | None, *, env_factory: Callable,
                       tracker_factory: Callable, expert: Callable, environment='mixed',
                       start_seed=20000, episodes=6, max_steps=4800, modes=('normal',),
                       teacher=False, max_seconds=None, clock=time.monotonic,
-                      frame_callback=None, suite='outdoor-v1') -> dict:
+                      frame_callback=None, suite='outdoor-v1', scene_perturbation=None) -> dict:
     """Run bounded episodes. Injected factories keep testing independent of torch.
 
     ``predict`` receives only copied ``frame`` and ``state`` arrays. The callback
@@ -124,6 +175,7 @@ def evaluate_rollouts(predict: Callable | None, *, env_factory: Callable,
     if not teacher and predict is None:
         raise ValueError('A student predictor is required')
     families = evaluation_families(suite, environment)
+    profile = evaluation_profile(suite, scene_perturbation)
     effective_modes = ('teacher',) if teacher else tuple(modes)
     started = clock()
     expired = lambda: max_seconds is not None and clock() - started >= max_seconds
@@ -138,6 +190,8 @@ def evaluate_rollouts(predict: Callable | None, *, env_factory: Callable,
             env_options = {'family': family, 'max_steps': max_steps}
             if suite != 'outdoor-v1':
                 env_options['suite'] = suite
+            if scene_perturbation is not None:
+                env_options['scene_perturbation'] = scene_perturbation
             with env_factory(**env_options) as env:
                 if hasattr(env, 'dt') and (not np.isclose(env.dt, 1 / 240) or env.substeps != 3):
                     raise ValueError('Observed physics settings differ from 240 Hz / 3 substeps contract')
@@ -198,6 +252,7 @@ def evaluate_rollouts(predict: Callable | None, *, env_factory: Callable,
                         break
                 # Protect JSON serialization against numpy scalars in simulator info.
                 row = {'mode': mode, 'seed': seed, 'family': family, 'suite': suite, 'complete': complete,
+                       'evaluation_profile': profile['evaluation_profile'], 'scene_perturbation': scene_perturbation,
                        'stop_reason': ('terminal' if terminated else 'episode_time_limit') if complete else 'wall_time_budget',
                        'planner_inferences': inferences, 'altitude_violation_steps': violations,
                        'planner_timestamps': planner_times,
@@ -223,7 +278,7 @@ def evaluate_rollouts(predict: Callable | None, *, env_factory: Callable,
             'requested_episodes': requested, 'completed_episodes': completed,
             'episodes_per_mode': episodes, 'start_seed': start_seed, 'max_steps': max_steps,
             'max_seconds': max_seconds, 'wall_seconds': clock() - started,
-            'environment': environment, 'scene_suite': suite, 'environment_families': list(families),
+            'environment': environment, 'scene_suite': suite, 'environment_families': list(families), **profile,
             'family_coverage': coverage, 'modes': list(effective_modes),
             'summary': {mode: summarize([r for r in records if r['mode'] == mode]) for mode in effective_modes},
             'summary_by_family': {family: {mode: summarize([r for r in records if r['family'] == family and r['mode'] == mode])
@@ -322,6 +377,8 @@ def main(argv=None):
     parser.add_argument('--environment', default='mixed', help='mixed or a family in the selected scene suite')
     parser.add_argument('--suite', choices=('outdoor-v1', 'diverse20-v1'),
                         help='Derived from checkpoint; legacy suite by default for teacher previews')
+    parser.add_argument('--scene-perturbation', choices=('corrective-geometry-v1',),
+                        help='Optional geometry recipe; tensor/camera/cadence contract remains unchanged')
     parser.add_argument('--start-seed', type=int, default=None)
     parser.add_argument('--episodes', type=int, default=None)
     parser.add_argument('--max-steps', type=int, default=4800)
@@ -372,13 +429,15 @@ def main(argv=None):
     args.start_seed = args.start_seed if args.start_seed is not None else (300000 if suite == 'diverse20-v1' else 20000)
     args.episodes = args.episodes if args.episodes is not None else (40 if suite == 'diverse20-v1' else 6)
     evaluation_families(suite, args.environment)
+    evaluation_profile(suite, args.scene_perturbation)
     settings = planner_settings(suite)
     video = EvaluationVideo(args.video, teacher=args.teacher) if args.video else None
     try:
         result = evaluate_rollouts(predict, env_factory=PlannerEnv, tracker_factory=WaypointTracker,
             expert=expert_waypoints, environment=args.environment, start_seed=args.start_seed,
             episodes=args.episodes, max_steps=args.max_steps, modes=args.modes,
-            teacher=args.teacher, max_seconds=args.max_seconds, frame_callback=video, suite=suite)
+            teacher=args.teacher, max_seconds=args.max_seconds, frame_callback=video, suite=suite,
+            scene_perturbation=args.scene_perturbation)
     except BaseException:
         if video:
             video.close(publish=False)
