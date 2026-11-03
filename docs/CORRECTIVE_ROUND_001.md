@@ -34,6 +34,19 @@ The first 17 flights are staged with `--max-new-episodes 17`, checked by
 `scripts/verify-retired-rollouts.py`, then continued with `--resume` and no cap.
 Do not change the collection source revision while resuming this dataset.
 
+Collection completed on the Studio with all 17 retired failures reproducing
+their saved MPS outcomes. The 400 training flights contain 133,481 images:
+120,327 have valid expert targets and 13,154 remain archived but masked from
+learning. Outcomes were 282 successes, 78 collisions, 33 boundary exits, and
+7 timeouts; these are collection outcomes, not a new held-out model score.
+All 80 expert validation flights succeeded and supplied 28,759 valid images.
+The new total is 162,240 images, or 381,624 including the original dataset.
+
+The prepared archive version is
+`64e844be63712ad7b141936a13aa131538c17d942d6e6b7fe89c5105e4f51c81`,
+with 4,927,263,693 payload bytes. Publication verification is recorded separately
+in `.runtime/corrective-round-001/backup-result.json` on the Studio.
+
 ## Storage and fine-tuning
 
 Keep original and new datasets separately versioned on the NAS and in the
@@ -46,7 +59,8 @@ The follow-on learner starts from the selected parent weights with a fresh
 optimizer. It samples original/corrective data equally, trains the output head
 and last three MobileNet feature blocks, and freezes earlier blocks and batch
 normalization running statistics. Settings: FP32, batch 768 subject to memory
-checks, compressed RAM cache, 50 epochs, no head-only warmup, learning rates
+checks, compressed RAM cache (20 GiB ceiling with 8 GiB system and 16 GiB model
+headroom), 50 epochs, no head-only warmup, learning rates
 1e-4 for the head and 3e-5 for the backbone, and an eight-hour cumulative cap.
 
 Run the bounded MPS smoke first. The main trainer checkpoints locally at epoch
