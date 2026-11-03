@@ -253,6 +253,92 @@ the normal candidate controls were 0/8 and parent controls 8/8 by construction.
 Neither is a broad remedy. The private dashboard retains the normal 40-course
 result; diagnostic rates do not replace it.
 
+Three instrumented candidate replays (650040, 650043, 650050) then reproduced
+their saved outcomes and terminal times exactly. The original parent was also
+evaluated on each candidate observation as a shadow prediction, not as a claim
+that it could recover from those states. No new parent flights were required.
+
+The two destination failures reached 31.3 cm and 28.2 cm from the goal, outside
+the 22 cm success radius. At some of these states the residual changed a
+toward-goal parent prediction into an away-from-goal target. In 650050 at 36.5 s,
+the first candidate offset was only 5.86 cm long, so the tracker's existing
+8 cm skip rule selected the second offset, approximately (-22.7, -8.4) cm,
+while the goal displacement was (+27.9, +4.5) cm. Thus waypoint consistency and
+the tracker's selection rule matter, not just first-waypoint RMSE. In the
+collision case, a same-state parent selected segment was clear while the
+candidate selected segment was not at 32.9 s. Geometry was used only for this
+post-hoc diagnostic, never as a student input.
+
+A bounded CPU-only count of the actual epoch sampler found 5,067/246,325
+samples (2.06%) within 0.5 m, 12,665 (5.14%) within 1 m, and 25,446 (10.33%)
+within 2 m of the goal. No rows are inside the success radius because collection
+stops there. Near-goal rows were not removed by invalid-label masks. The teacher
+correctly truncates waypoints at the destination; no unit/frame mismatch or
+deliberate teacher overshoot was found. These counts alone do not prove the
+sampling distribution causes the failure.
+
+One epoch cannot rule out undertraining or an early nonmonotonic regression.
+The next bounded test therefore continued the identical recipe for two more
+epochs, preserving epoch 1, with both later checkpoints checked on these same
+three consumed development cases. It changed neither the CNN, loss, sampling,
+nor controller; these cases alone cannot establish general performance. A 100-epoch
+run remains conditional on actual navigation evidence.
+
+The unchanged continuation completed epochs 2 and 3 in 484.18 seconds (964 new
+updates), then stopped. No new swap occurred, the frozen parent stayed identical,
+and the epoch-1 checkpoint was preserved. Both later epoch-latest snapshots were
+hash-verified against NAS. These are the checkpoints actually saved at each
+epoch, rather than an older file merely named `best`.
+
+| Epoch | Train objective | Validation objective | Teacher waypoint RMSE | Legacy parent drift | Actual-action DAgger parent drift |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.007125 | 0.009475 | 23.43 cm | 4.44 cm | 13.80 cm |
+| 2 | 0.002754 | 0.008906 | 22.77 cm | 4.00 cm | 14.40 cm |
+| 3 | 0.002133 | 0.008701 | 22.55 cm | 3.66 cm | 14.33 cm |
+
+Epoch-2 SHA256: `2a6dedebe5269d031d84943b7063862cf9a70cd965a6011eeae6fca562a3c3cc`.
+Epoch-3 SHA256: `9161f64e76cd8397002b59ed376690a17e32d4d0a1af8c066e7e310e972e5e23`.
+Epoch 3 was selected by lower validation objective before a subsequent full
+40-course development comparison. Lower loss alone is not a flight improvement.
+
+The six targeted flights finished in 66.01 seconds on MPS with unchanged source
+and checkpoints. Epoch 2 solved orchard_rows 650040 and sparse_forest 650050,
+but still collided in alternating_gates 650043. Epoch 3 retained the sparse-forest
+success but lost the orchard success to a boundary exit; its sampled closest
+approach was 23.86 cm, just outside the 22 cm success radius. At that closest
+observation both parent shadow and candidate pointed away, so this later failure
+cannot be attributed solely to a large instantaneous residual. The gate collision
+persisted. This is improvement on some selected failures, not a monotonically
+improving policy or a new general success estimate.
+
+The subsequent normal 40-course development comparison completed in 418.91
+seconds. Only the 40 epoch-3 candidate flights were new; the unchanged parent's
+40 verified control records were reused. The candidate was selected by validation
+objective before these flights, not by inspecting their outcomes.
+
+| Policy | Successes | Collisions | Boundary exits | Timeouts |
+| --- | ---: | ---: | ---: | ---: |
+| Original parent control | 34/40 (85%) | 5 | 1 | 0 |
+| Retention epoch 1 | 15/40 (37.5%) | 8 | 15 | 2 |
+| Retention epoch 3 | 23/40 (57.5%) | 5 | 9 | 3 |
+
+Additional fitting improved the new policy by eight successes (20 percentage
+points) on this development set: thirteen previously failed courses were rescued
+and five previous successes were lost. It still trails the parent by eleven
+successes. This rules out calling the extra epochs ineffective; it does not
+establish that a 100-epoch continuation or a replacement CNN will surpass the
+parent. The original remains selected. All runs stopped at epoch 3 and after
+the declared evaluations; no epoch 4 or final held-out evaluation was launched.
+The next experiment should distinguish continued fitting from targeted
+near-goal/recovery supervision, retaining original skills and checking actual
+flight outcomes. The architecture feasibility report remains a research review,
+not a tested replacement model.
+
+The dashboard now shows the complete epoch-3 development evaluation (57.5%
+success, 12.5% collision), with the parent's 85% comparison separately recorded.
+The prior epoch-1 evaluation was archived rather than deleted. All candidate and
+reused-parent flight reports were verified against NAS; no new swap occurred.
+
 The trainer has a 50-epoch ceiling and at most five additional completed epochs
 per invocation. Start with a bounded stage, then compare actual learned-policy
 flights against the unchanged parent on fixed development scenes. Select using

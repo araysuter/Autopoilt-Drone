@@ -2,7 +2,7 @@
 
 Research checked 2026-11-03 against primary papers, maintainer model cards, and official documentation. This is a simulator-only research recommendation; no models were downloaded, trained, exported, or deployed for this review.
 
-**TL;DR:** both short memory pilots regressed, so a YOLO pivot or 100-epoch run is not justified yet. Inspect the correction's failure traces, then test one evidenced head change using the existing MobileNet. If an encoder comparison becomes warranted, EfficientNet-B0 is the simplest replacement to integrate; MobileNetV4 Conv Small is an efficiency-oriented alternative. Neither is proven better for this task.
+**TL;DR:** keep MobileNet for the next controlled experiment. The memory policy improved from 15/40 successes after one epoch to 23/40 after three, but the original still leads at 34/40. A YOLO pivot or 100-epoch commitment is not justified yet. Test continued fitting versus targeted near-goal/recovery supervision before changing the vision encoder. If an encoder comparison becomes warranted, EfficientNet-B0 is the simplest replacement to integrate; MobileNetV4 Conv Small is an efficiency-oriented alternative. Neither is proven better for this task.
 
 ## What the current result establishes
 
@@ -52,7 +52,11 @@ The code already feeds current state directly into the frozen parent head. The l
 
 MSE’s conditional mean can fall between valid routes when targets are multimodal; this is a hypothesis here, not an established cause. [Implicit Behavioral Cloning](https://arxiv.org/abs/2109.00137) studies multi-valued policy functions; [MultiPath](https://proceedings.mlr.press/v100/chai20a.html) demonstrates scored trajectory modes for behavior prediction, not this navigation controller.
 
-**Next step:** inspect a small matched set of earliest divergent failure states: parent/teacher/new waypoint directions, residual magnitude and tanh saturation, current goal/velocity, and nearby training targets with comparable histories. Check whether the correction destroys an otherwise adequate parent route, or whether conflicting targets/spatial aliasing explain it. Then test **one** evidenced head change in a short matched pilot with the same groups, masks, retention budget, and closed-loop courses. A CNN swap cannot itself resolve ambiguous supervision or a correction that overrides the parent badly.
+**Follow-up evidence:** three instrumented failed flights reproduced saved outcomes. Two reached within 28–31 cm of the destination, then missed the 22 cm success radius; the correction sometimes reversed a toward-goal parent prediction. In one case, its first waypoint fell inside the controller's 8 cm skip threshold and the second pointed backward. The collision case also showed a clear parent selected segment becoming an unclear candidate selected segment at the same observation. Parent shadows are not recovery-flight evidence, and these three selected failures are not a general success estimate. See [recovery results](RECOVERY_ROUND_002.md).
+
+One epoch was too little to exclude undertraining. Two more identical epochs improved the full development result to 23/40 (5 collisions, 9 boundary exits, 3 timeouts), still below the parent's 34/40. Epoch 3 was selected by validation objective before the 40 new candidate flights; existing parent controls were reused. On the three selected failures, epoch 2 solved two and epoch 3 solved one, showing that validation loss does not monotonically track individual flight outcomes. No epoch 4 or final held-out evaluation was launched.
+
+The next bounded comparison should distinguish further fitting from goal-distance sampling/targeted recovery supervision while preserving original skills. Test one head change only if the resulting evidence warrants it, keeping groups, masks, retention budget, and closed-loop courses comparable. A CNN swap cannot itself resolve ambiguous supervision or a correction that overrides the parent badly.
 
 ## Bounded encoder pilot, only if still needed
 
