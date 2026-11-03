@@ -2,6 +2,8 @@ import json
 import argparse
 import contextlib
 import io
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -152,6 +154,56 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("['Candidate','Flights','Success','Collision','Out of bounds','Timeout']", HTML)
         self.assertIn('comparisonTables(box,run.candidate_comparisons)', HTML)
         self.assertNotIn('innerHTML', HTML)
+
+    def test_edited_candidate_scale_is_optional_numeric_bounded_and_allowlisted(self):
+        self.write('experiment.json', {'model_contract': PLANNER_CONTRACT})
+        row = {'name': 'edited', 'completed_episodes': 20, 'success': .75,
+               'collision': .15, 'out_of_bounds': .1}
+        for scale in (0, .1, .5, 1):
+            self.write('candidate-comparison.json', {'evaluations': [{'evaluation_role': 'held_out',
+                       'candidates': [dict(row, residual_scale=scale, checkpoint='/secret/winner.pt')]}]})
+            actual = snapshot(self.root)['runs'][0]['candidate_comparisons'][0]['candidates'][0]
+            self.assertEqual(actual, dict(row, residual_scale=scale))
+        for scale in (True, '0.1', '/secret', {'path': '/secret'}, -.1, 1.01, float('nan'), float('inf')):
+            self.write('candidate-comparison.json', {'evaluations': [{'evaluation_role': 'held_out',
+                       'candidates': [dict(row, residual_scale=scale)]}]})
+            actual = snapshot(self.root)['runs'][0]['candidate_comparisons'][0]['candidates'][0]
+            self.assertEqual(actual, row)
+            self.assertNotIn('/secret', json.dumps(actual))
+        for name in ('parent', 'memory', 'memory_reset'):
+            self.write('candidate-comparison.json', {'evaluations': [{'evaluation_role': 'development',
+                       'candidates': [dict(row, name=name, residual_scale=.1)]}]})
+            actual = snapshot(self.root)['runs'][0]['candidate_comparisons'][0]['candidates'][0]
+            self.assertEqual(actual, dict(row, name=name))
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for executing dashboard JavaScript')
+    def test_comparison_table_renders_edit_strength_and_preserves_legacy_label(self):
+        # Execute the actual table renderer with a minimal DOM, including its
+        # textContent assignments, rather than duplicating label formatting.
+        script = HTML.split('<script>', 1)[1].split('</script>', 1)[0]
+        script = script.split('refresh();setInterval', 1)[0]
+        harness = r'''
+const document={createElement:tag=>({tag,style:{},children:[],append(child){this.children.push(child)}})};
+'''
+        harness += script + r'''
+const labels=[];
+function texts(node){return [node.textContent,...node.children.flatMap(texts)].filter(v=>v!==undefined)}
+for(let scale of [.1,.5,undefined]){
+ const root=document.createElement('div');
+ comparisonTables(root,[{evaluation_role:'held_out',candidates:[{name:'edited',residual_scale:scale,completed_episodes:20,success:.75,collision:.15,out_of_bounds:.1}]}]);
+ labels.push(texts(root));
+}
+console.log(JSON.stringify(labels));
+'''
+        result = subprocess.run([shutil.which('node'), '-e', harness], text=True, capture_output=True, check=True)
+        rendered = json.loads(result.stdout)
+        self.assertIn('Edited memory (10% correction)', rendered[0])
+        self.assertIn('Edited memory (50% correction)', rendered[1])
+        self.assertIn('Memory (edited)', rendered[2])
+        for table in rendered:
+            self.assertIn('Fresh held-out comparison', table)
+            self.assertIn('Candidate', table)
+            self.assertIn('75%', table)
 
     def test_traversal_and_external_symlinks_are_rejected(self):
         outside = Path(self.tmp.name) / 'secret.json'

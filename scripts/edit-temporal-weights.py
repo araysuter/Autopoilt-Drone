@@ -109,7 +109,8 @@ def attenuate_residual(checkpoint: Mapping, scale: float, *, source_sha256: str)
               "relative_l2_all_model_tensors": math.sqrt(delta_squared / base_squared),
               "parent_and_other_tensors_bitwise_unchanged": True,
               "evaluation": {"status": "not_evaluated", "development_seeds": {"start": 650000, "count": 40},
-                             "fresh_final_seed_start": 700000, "final_rule": "Choose once on development; final evaluation cannot guide edits"},
+                             "fresh_final_seed_start": None,
+                             "final_rule": "Reserve unused scenes from the immutable evaluation ledger after development selection; final outcomes cannot guide edits"},
               "created_at": datetime.now(timezone.utc).isoformat()}
     result = {"model_contract": MODEL_CONTRACT, "model": edited,
               "checkpoint_type": EDIT_TYPE, "resumable": False,
