@@ -34,7 +34,8 @@ def planner_metrics(record, is_planner):
 def flight_scores(report, is_planner):
     if (not is_planner or report.get('model_contract') not in PLANNER_CONTRACTS
             or report.get('status') != 'complete'
-            or report.get('evaluation_kind') != 'simulator_learned_policy_replay'):
+            or report.get('evaluation_kind') not in {
+                'simulator_learned_policy_replay', 'simulator_learned_temporal_policy_replay'}):
         return None
     summary = report.get('summary', {})
     normal = summary.get('normal', {}) if isinstance(summary, dict) else {}
@@ -152,6 +153,8 @@ def snapshot(root: Path, now=None):
                      'metrics': [planner_metrics(item, is_planner) for item in metrics],
                      'progress': numbers(experiment, ('completed_epochs', 'requested_epochs')),
                      'is_waypoint_planner': is_planner, 'flight_scores': flights,
+                     'flight_evaluation_role': flight_report.get('evaluation_role')
+                         if flight_report.get('evaluation_role') in ('development', 'held_out') else 'unspecified',
                      'phases': [{'name': p.get('name') if isinstance(p.get('name'), str) and p.get('name') in
                                  ('initial', 'warm', 'corrections', 'merge', 'final', 'evaluation',
                                   'warm-development', 'final-development') else 'stage',
@@ -195,7 +198,7 @@ function render(data){let main=document.getElementById('runs');main.replaceChild
  let head=el('div',undefined,box);head.className='chart-head';el('h3','Loss',head);let toggle=el('button','Log scale',head);toggle.setAttribute('aria-pressed',String(logarithmic));toggle.onclick=()=>{logarithmic=!logarithmic;render(data)};legend(box);plot(box,run.metrics,['train_mse','eval_mse'],'MSE (m²)',logarithmic);let cap=el('p','Lower is better. Validation uses separate simulated scenes that are not used for gradient updates.',box);cap.className='caption';
  if(run.is_waypoint_planner){el('h3','Waypoint error',box);legend(box);plot(box,run.metrics,['train_waypoint_rmse_cm','eval_waypoint_rmse_cm'],'3D waypoint RMSE (cm)');let note=el('p','Lower is better. This is the same loss expressed as a 3D distance: 100 × √(3 × MSE). It measures agreement with expert waypoints, not distance from an obstacle.',box);note.className='caption'}
  el('h3','Simulated flight results',box);let flight=run.flight_scores;let fc=el('div',undefined,box);fc.className='cards';for(let [label,key] of [['Success rate','success'],['Collision rate','collision']]){let c=card(fc,label,flight?fmt(flight[key]*100)+'%':'Not evaluated yet');if(flight){let b=el('div',undefined,c);b.className='flight-bar';let f=el('div',undefined,b);f.style.width=flight[key]*100+'%';if(key==='collision')f.style.background='#ff9b4a'}}
- let fn=el('p',flight?'Measured on '+flight.completed_episodes+' completed held-out flights with the evaluated checkpoint. Success: higher is better. Collisions: lower is better. Other outcomes, such as timeouts, mean these rates need not sum to 100%.':'These rates require completed test flights with the learned model. They are not inferred from loss and are not available per epoch for this run.',box);fn.className='caption';
+ let role=run.flight_evaluation_role==='development'?'development':run.flight_evaluation_role==='held_out'?'held-out':'evaluation';let fn=el('p',flight?'Measured on '+flight.completed_episodes+' completed '+role+' flights with the evaluated checkpoint. Success: higher is better. Collisions: lower is better. Other outcomes, such as timeouts, mean these rates need not sum to 100%.':'These rates require completed test flights with the learned model. They are not inferred from loss and are not available per epoch for this run.',box);fn.className='caption';
  let details=el('details',undefined,box);el('summary','How to read these metrics',details);el('p','Training loss is collected while weights are updating; validation is measured after each epoch. Watch validation error as well as training error. Low waypoint error alone does not prove the drone can finish a flight. Simulator results do not certify real-world flight.',details);el('p',data.process_status,details);
  }}
 async function refresh(){try{let response=await fetch('/api/runs',{cache:'no-store'});if(!response.ok)throw Error();render(await response.json());document.getElementById('error').textContent=''}catch(e){document.getElementById('error').textContent='Refresh failed; displayed data may be stale.'}}

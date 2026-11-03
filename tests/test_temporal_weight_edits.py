@@ -131,3 +131,55 @@ def test_actual_temporal_policy_attenuation_moves_predictions_toward_parent():
             assert torch.equal(candidate.parent.state_dict()[key], tensor)
     finally:
         torch.set_num_threads(old_threads)
+
+
+def test_saved_edit_loads_and_passes_evaluator_contract_with_complete_split_provenance(tmp_path):
+    """Exercise the actual artifact boundary, not only the pure edit mapping."""
+    from test_temporal_model import FakeParent
+    from test_temporal_evaluate import checkpoint as evaluation_checkpoint
+    from drone_nav.temporal_model import PARENT_MODEL_CONTRACT, TemporalWaypointPlanner, load_temporal_state
+    from drone_nav.temporal_evaluate import validate_checkpoint
+    from drone_nav.planner_evaluate import checkpoint_suite
+    import hashlib
+
+    old_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        parent = FakeParent()
+        model = TemporalWaypointPlanner(parent)
+        model.load_parent({"model_contract": PARENT_MODEL_CONTRACT, "model": parent.state_dict()},
+                          checkpoint_sha256="b" * 64)
+        with torch.no_grad():
+            model.residual.bias.fill_(.1)
+        checkpoint = evaluation_checkpoint()
+        checkpoint.update({"model": model.state_dict(), "model_metadata": model.parameter_metadata(),
+                           "checkpoint_type": "temporal-training", "resumable": True,
+                           "source_commit": "e" * 40})
+        checkpoint["environment_metadata"].update({"scene_suite": "diverse20-v1", "nested_camera_contract": {"latency_seconds": 0}})
+        checkpoint["contract_hash"] = hashlib.sha256(json.dumps(checkpoint["environment_metadata"], sort_keys=True,
+                                                               separators=(",", ":")).encode()).hexdigest()
+        source, output = tmp_path / "trained-best.pt", tmp_path / "half-residual.pt"
+        torch.save(checkpoint, source)
+        audit = edit.create_edit(source, output)
+        saved = torch.load(output, map_location="cpu", weights_only=False)
+        restored = TemporalWaypointPlanner(FakeParent())
+        load_temporal_state(restored, saved)
+        assert checkpoint_suite(saved) == "diverse20-v1"
+        for key in ("environment_metadata", "contract_hash", "source_commit", "train_scene_seeds",
+                    "validation_scene_seeds", "reserved_test_scene_seeds", "development_scene_seeds", "initialization"):
+            assert saved[key] == checkpoint[key]
+        settings = checkpoint["environment_metadata"]
+        dev = validate_checkpoint(saved, settings, [650000], expected_model_metadata=restored.parameter_metadata())
+        final = validate_checkpoint(saved, settings, [700000], expected_model_metadata=restored.parameter_metadata(),
+                                    evaluation_role="held_out")
+        assert dev["scene_counts"] == validate_checkpoint(checkpoint, settings, [650000])["scene_counts"]
+        assert dev["development_overlap"] == [650000]
+        assert final["unseen_test_claim"] is True
+        with pytest.raises(ValueError, match="overlap"):
+            validate_checkpoint(saved, settings, [400000])
+        with pytest.raises(ValueError, match="overlap"):
+            validate_checkpoint(saved, settings, [650000], evaluation_role="held_out")
+        assert saved["resumable"] is False and "optimizer" not in saved
+        assert audit["source_checkpoint_sha256"] == edit.file_sha256(source)
+    finally:
+        torch.set_num_threads(old_threads)

@@ -89,12 +89,13 @@ class DashboardTests(unittest.TestCase):
         self.write('experiment.json', {'model_contract': TEMPORAL_CONTRACT})
         (self.root / 'metrics.jsonl').write_text('{"epoch": 1, "eval_mse": 0.0012}\n')
         report = {'model_contract': TEMPORAL_CONTRACT, 'status': 'complete',
-                  'evaluation_kind': 'simulator_learned_policy_replay',
+                  'evaluation_kind': 'simulator_learned_temporal_policy_replay', 'evaluation_role': 'development',
                   'summary': {'normal': {'success': .5, 'collision': .25, 'completed_episodes': 4}}}
         self.write('evaluation.json', report)
         run = snapshot(self.root)['runs'][0]
         self.assertAlmostEqual(run['metrics'][0]['eval_waypoint_rmse_cm'], 6)
         self.assertEqual(run['flight_scores'], report['summary']['normal'])
+        self.assertEqual(run['flight_evaluation_role'], 'development')
         self.write('evaluation.json', dict(report, model_contract=PLANNER_CONTRACT))
         self.assertIsNone(snapshot(self.root)['runs'][0]['flight_scores'])
 

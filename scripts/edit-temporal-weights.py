@@ -117,9 +117,14 @@ def attenuate_residual(checkpoint: Mapping, scale: float, *, source_sha256: str)
                            "edited_model_sha256": after_hash, "source_identity": deepcopy(checkpoint.get("identity"))},
               "source_checkpoint_metadata": source_metadata, "weight_edit": report}
     # Keep evaluation/environment and data provenance where existing consumers expect it.
-    for key in ("config", "model_metadata", "parameter_metadata", "reserved_test_scene_seeds", "initialization"):
-        if key in checkpoint:
-            result[key] = deepcopy(checkpoint[key])
+    inference_provenance = {
+        "config", "model_metadata", "parameter_metadata", "environment_metadata", "contract_hash", "source_commit",
+        "initialization", "parent_provenance", "lineage", "provenance", "manifest", "dataset_plan",
+        "sources", "plan", "retired_test_seeds", "test_selection_seeds",
+    }
+    for key, value in checkpoint.items():
+        if key in inference_provenance or key.endswith(("_scene_seeds", "_scene_ids")):
+            result[key] = deepcopy(value)
     return result, report
 
 
