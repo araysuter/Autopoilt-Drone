@@ -55,10 +55,13 @@ Verify actual MPS forward/backward, unchanged frozen parameters, saved checkpoin
 restoration, NAS hashes, and bounded training before a longer run. Report
 validation loss separately from actual flight success, collision, and timeout.
 The previous 200 test scenes are now development evidence. Development seeds
-650000–650039 are available for candidate comparisons; 700000–700199 remain
-reserved for a separately declared final test after candidate selection.
+650000–650039 are used for candidate comparisons. The initial pilot consumed
+700000–700039; the expanded ten-edit search reserves 700040–700079 for a separate
+confirmation after selection. Later fresh tests must avoid all consumed seeds.
 
-The direct-weight-edit experiment is separate: halve only the learned temporal
-residual's final weights and bias in an evaluation-only copy, then compare it
-with the untouched memory candidate. See `WEIGHT_EDIT_EXPERIMENT.md`. No edit
-overwrites a parent, and no edited optimizer state is resumed.
+The direct-weight-edit experiment scales only the learned temporal residual's
+final weights and bias in independent evaluation-only copies and compares them
+with the untouched memory candidate and original parent. See
+`WEIGHT_EDIT_EXPERIMENT.md`. No edit overwrites a parent, and no edited optimizer
+state is resumed. A verified weights-only initializer supports a fresh training
+run if a candidate earns that follow-up through closed-loop evaluation.

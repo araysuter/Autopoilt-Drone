@@ -1,4 +1,4 @@
-# Direct temporal weight edit: one bounded candidate
+# Direct temporal weight edits: bounded candidate comparison
 
 This simulator-only experiment changes a copy of a trained temporal checkpoint
 without an optimizer or gradients. The unchanged parent and temporal model stay
@@ -10,9 +10,11 @@ waypoint coordinates. The frozen CNN, parent head, projection and GRU weights
 remain bitwise identical. The causal 16-observation contract, action bounds,
 normalization, hidden-state reset and 10 Hz observation rate stay the same.
 
-Exactly one candidate is scheduled: `--residual-scale 0.5`. There is no random
-search, recurrent-gate change or second scaling candidate. A gate-bias edit
-would need evidence of a specific memory-retention defect, which is absent.
+The initial pilot tested `--residual-scale 0.5`. The user subsequently authorized
+ten independent candidates: scales 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8,
+and 0.9, each derived directly from the same untouched trained checkpoint.
+Scale zero is a parent-equivalent control. There is no random search or
+recurrent-gate change; those would require a separate justified hypothesis.
 
 ## Run and audit
 
@@ -39,6 +41,12 @@ The new artifact has `checkpoint_type: evaluation-only-weight-edit` and
 `resumable: false`, and carries no optimizer or RNG resume state. Trainers must
 reject it for resume. Loading it for inference uses the existing temporal model
 contract. This is an evaluation candidate, not a newly trained continuation.
+After selection, `temporal_training --init-temporal-checkpoint` can load its
+weights into a fresh run with a new optimizer, RNG and epoch counter. It verifies
+the exact frozen parent, model/environment/cache metadata, and immutable source
+hash. This is distinct from `--resume`, which still rejects evaluation-only
+edits. Supply `--evaluation-ledger` to retain consumed development/test seeds;
+both initializer and ledger are hashed and rechecked on subsequent resume.
 
 ## Selection and evaluation
 
@@ -54,6 +62,15 @@ a fresh 700000-series final split. Do not use final outcomes to choose another
 edit. Every reported result must identify its split, episode count and source
 checkpoint. An unchanged-memory win or null result is a valid outcome; the
 script's successful write does not establish improved navigation.
+
+The initial half-residual pilot completed 16/20 development flights versus the
+parent's 15/20, but only 29/40 fresh flights versus the parent's 35/40. Thus it
+did not establish an improvement. Seeds 700000–700039 are now consumed and must
+not be reused as fresh confirmation. The expanded search ranks candidates on
+650000–650039 by success, then fewer collisions, then fewer timeouts; it reserves
+700040–700079 for one separately frozen selection. The search is bounded to
+four evaluator processes and one hour. No candidate is automatically promoted
+or trained merely because it wins among edited alternatives.
 
 ## Relationship to the article
 
