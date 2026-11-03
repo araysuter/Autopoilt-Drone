@@ -214,6 +214,124 @@ def checkpoint():
                                     'source_sha256': {name: 'e' * 64 for name in evaluation.INFERENCE_SOURCE_FILES}}}}
 
 
+def retention_checkpoint():
+    saved = checkpoint()
+    saved['identity'].update(schema=evaluation.TRAINER_RETENTION,
+        train_source_weights={'anchor': .25, 'retention': .25, 'dagger': .5},
+        validation_source_weights={'anchor': .5, 'dagger': .5},
+        anchor_supervision='frozen_parent_prediction', retention_supervision='frozen_parent_prediction',
+        dagger_supervision='verified_new_teacher_valid_endpoints', epoch_samples=25)
+    saved['identity']['source']['source_sha256']['retention_features.py'] = 'e' * 64
+    return saved
+
+
+@pytest.fixture
+def retained_references(tmp_path, monkeypatch):
+    # Reuse the cache module's tiny real-array fixtures. Only raw RGB validation
+    # and the separately tested teacher-quality gate are isolated here; the real
+    # retention validator verifies actor bytes, source masks and view semantics.
+    from test_retention_features import make_retention_source, make_view
+    from test_recovery_features import anchor, ENVIRONMENT, ENCODER
+    from drone_nav import recovery_training
+    monkeypatch.setattr('drone_nav.dagger_data.validate_dagger_manifest',
+                        lambda path, **kwargs: json.loads(Path(path).read_text()))
+    raw, train, parent, quality = make_retention_source(tmp_path / 'train')
+    _, val, _, _ = make_retention_source(tmp_path / 'val', split='validation', base_seed=900000)
+    anchor_train = anchor(tmp_path / 'anchor-train', parent)
+    anchor_val = anchor(tmp_path / 'anchor-val', parent, split='validation', seed=200000)
+    view = make_view(train, raw, parent, tmp_path / 'retention.json')
+    ledger = tmp_path / 'ledger.json'
+    ledger.write_text(json.dumps({'development_scene_seeds': [650040], 'test_selection_scene_seeds': [700000],
+                                  'reserved_test_scene_seeds': [700120]}))
+    ref = lambda path: {'path': str(path), 'sha256': evaluation.checkpoint_sha256(path)}
+    saved = retention_checkpoint()
+    saved['model_metadata'].update(parent_checkpoint_sha256=ref(parent)['sha256'], encoder_sha256=ENCODER)
+    saved['environment_metadata'] = ENVIRONMENT
+    saved['contract_hash'] = evaluation.canonical_sha256(ENVIRONMENT)
+    saved['identity'].update(environment_metadata=ENVIRONMENT, contract_hash=saved['contract_hash'])
+    saved['train_scene_seeds'] = [100000, 800000, 800001, 800002]
+    saved['validation_scene_seeds'] = [200000, 900000, 900001, 900002]
+    saved['identity']['references'] = {'parent': ref(parent), 'teacher_quality': ref(quality),
+        'evaluation_ledger': ref(ledger), 'train_caches': [ref(anchor_train), ref(train)],
+        'validation_caches': [ref(anchor_val), ref(val)], 'retention_views': [ref(view)]}
+    teacher = {'quality_report_sha256': ref(quality)['sha256']}
+    saved['identity']['teacher'] = teacher
+    monkeypatch.setattr(recovery_training, 'verify_teacher_quality', lambda *args: teacher)
+    return saved, view, train, val
+
+
+def test_both_training_schemas_validate_without_changing_the_model_contract():
+    old, new = checkpoint(), retention_checkpoint()
+    assert old['model_contract'] == new['model_contract']
+    assert evaluation.validate_checkpoint(old, old['environment_metadata'], [650040])['evaluation_role'] == 'development'
+    assert evaluation.validate_checkpoint(new, new['environment_metadata'], [650040])['evaluation_role'] == 'development'
+    for changes in (
+        {'train_source_weights': {'anchor': .5, 'retention': 0., 'dagger': .5}},
+        {'validation_source_weights': {'anchor': .25, 'retention': .25, 'dagger': .5}},
+        {'retention_supervision': 'raw_teacher_labels'},
+        {'source_weights': {'anchor': .5, 'dagger': .5}},
+    ):
+        changed = deepcopy(new)
+        changed['identity'].update(changes)
+        with pytest.raises(ValueError, match='weights or supervision'):
+            evaluation.validate_checkpoint(changed, changed['environment_metadata'], [650040])
+
+
+def test_v2_references_verify_real_retention_masks_and_unchanged_base_epoch(retained_references):
+    saved, view, train, _ = retained_references
+    checked = evaluation.verify_references(saved)
+    assert checked == saved['identity']['references']
+    descriptor = json.loads(view.read_text())
+    assert descriptor['included_count'] == descriptor['n'] == 18
+    assert descriptor['source_teacher_endpoint_count'] == 17
+    assert descriptor['teacher_invalid_parent_target_rows'] == 1
+    assert np.load(descriptor['episodes'][0]['source_endpoint_mask_ref']['path'])[1] == 0
+    assert saved['identity']['epoch_samples'] == 25  # No extra retention optimizer budget.
+
+
+@pytest.mark.parametrize('mutation', ['view_mask', 'teacher_mask_flag', 'wrong_actor', 'missing_view',
+                                    'duplicate_view', 'inflated_epoch', 'v1_extra_view', 'validation_group'])
+def test_v2_reference_tampering_and_cross_objective_overlap_remain_strict(retained_references, mutation):
+    saved, view, _, val = retained_references
+    if mutation in ('view_mask', 'teacher_mask_flag', 'wrong_actor'):
+        descriptor = json.loads(view.read_text())
+        if mutation == 'view_mask':
+            descriptor['episodes'][0]['retention_mask']['sha256'] = '0' * 64
+        elif mutation == 'teacher_mask_flag':
+            descriptor['source_DAgger_masks_unchanged'] = False
+        else:
+            descriptor['behavior_checkpoint_sha256'] = 'f' * 64
+        view.write_text(json.dumps(descriptor))
+        # Even a changed descriptor with a matching outer file hash must fail
+        # the real selection/actor/mask provenance validator.
+        saved['identity']['references']['retention_views'][0]['sha256'] = evaluation.checkpoint_sha256(view)
+    elif mutation == 'missing_view':
+        saved['identity']['references']['retention_views'] = []
+    elif mutation == 'duplicate_view':
+        saved['identity']['references']['retention_views'] *= 2
+    elif mutation == 'inflated_epoch':
+        saved['identity']['epoch_samples'] += 18
+    elif mutation == 'v1_extra_view':
+        saved['identity']['schema'] = evaluation.TRAINER_V1
+    else:
+        changed = json.loads(val.read_text())
+        selected = json.loads(view.read_text())['episodes'][0]
+        changed['episodes'][0]['scene_group_id'] = selected['scene_group_id']
+        val.write_text(json.dumps(changed))
+        saved['identity']['references']['validation_caches'][1]['sha256'] = evaluation.checkpoint_sha256(val)
+    with pytest.raises(ValueError):
+        evaluation.verify_references(saved)
+
+
+def test_v2_retention_validation_source_is_bound_to_training_source():
+    saved = retention_checkpoint()
+    current = deepcopy(saved['identity']['source'])
+    evaluation.validate_training_source(saved, current)
+    current['source_sha256']['retention_features.py'] = 'f' * 64
+    with pytest.raises(ValueError, match='source differs'):
+        evaluation.validate_training_source(saved, current)
+
+
 def test_strict_model_metadata_training_identity_and_frozen_evidence():
     saved = checkpoint()
     settings = saved['environment_metadata']

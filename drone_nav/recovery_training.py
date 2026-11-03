@@ -28,7 +28,7 @@ from .planner_training import atomic_json, source_identity
 from .temporal_training import file_sha256, immutable_file, require_mps, tensor_fingerprint, verified_environment
 from .training import atomic_save, mounted_nas
 
-TRAINER_SCHEMA = "action-recovery-training-v1"
+TRAINER_SCHEMA = "action-recovery-training-v2-retention"
 SEED_ALIASES = {
     "train_scene_seeds": ("train_scene_seeds", "reserved_train_scene_seeds", "train_used_scene_seeds"),
     "validation_scene_seeds": ("validation_scene_seeds", "reserved_validation_scene_seeds", "validation_used_scene_seeds", "eval_scene_seeds"),
@@ -161,8 +161,8 @@ The residual penalty is a configurable hypothesis in pre-tanh coordinates.
 It applies only to DAgger; no clamp or edited ancestor is introduced.
 """
     features, states, actions, lengths, targets = batch
-    if len(labels) != len(targets) or set(labels) - {"anchor", "dagger"}:
-        raise ValueError("Recovery objective requires anchor/dagger labels for every example")
+    if len(labels) != len(targets) or set(labels) - {"anchor", "retention", "dagger"}:
+        raise ValueError("Recovery objective requires anchor/retention/dagger labels for every example")
     components = model.forward_components(features, states, actions, lengths)
     prediction = components["prediction"].float()
     parent = components["parent_prediction"].detach().float()
@@ -197,11 +197,135 @@ def file_ref(path) -> dict:
     return {"path": str(path), "sha256": sha}
 
 
+def sampler_audit(dataset, order) -> dict:
+    """Record realized quotas and repeated endpoints, including intentional views."""
+    counts = np.bincount(dataset.endpoints[order, 0], minlength=len(dataset.episodes))
+    episodes, source_counts = [], {}
+    for index, episode in enumerate(dataset.episodes):
+        source = episode["source_name"]
+        selected = order[dataset.endpoints[order, 0] == index]
+        eligible = len(episode["endpoint_indices"])
+        source_counts[source] = source_counts.get(source, 0) + len(selected)
+        episodes.append({"source": source, "episode_id": episode["episode_id"], "seed": int(episode["seed"]),
+                         "eligible_endpoints": eligible, "sampled_endpoints": int(counts[index]),
+                         "unique_sampled_endpoints": len(np.unique(selected)),
+                         "mean_repetitions_per_eligible_endpoint": len(selected) / eligible if eligible else 0.})
+    return {"epoch_samples": len(order), "source_counts": source_counts, "episodes": episodes,
+            "retention_overlap": getattr(dataset, "retention_overlap_report", {})}
+
+
+class EpochArchives:
+    """Local-first immutable epoch versions with recoverable, bounded NAS queues.
+
+    Each version name hashes BOTH checkpoint file digests and the training
+    identity. Ordinary mutable latest/best paths remain separate. NAS I/O uses
+    the existing isolated mirror worker; the learner only writes local files.
+    """
+    def __init__(self, run, nas_root, identity, *, mirror_factory=None):
+        self.run, self.nas_root = Path(run), nas_root
+        self.root = self.run / "epoch-archives"
+        self.root.mkdir(exist_ok=True)
+        self.identity_sha256 = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if mirror_factory is None:
+            from .checkpoint_mirror import CheckpointMirror
+            mirror_factory = CheckpointMirror
+        self.mirror_factory = mirror_factory
+        self.entries, self.managers = {}, {}
+        old_index = self.root / "index.json"
+        previous = json.loads(old_index.read_text()).get("versions", []) if old_index.exists() else []
+        previous = {item["version"]: item for item in previous}
+        for path in sorted(self.root.glob("*/epoch.json")):
+            manifest = json.loads(path.read_text())
+            if manifest["identity_sha256"] != self.identity_sha256:
+                raise ValueError("Immutable epoch archive training identity differs")
+            self._verify_version(path.parent, manifest)
+            entry = {**manifest, "directory": str(path.parent), "mirror": previous.get(path.parent.name, {}).get("mirror", {"status": "pending"})}
+            self.entries[path.parent.name] = entry
+            if nas_root and entry["mirror"].get("status") != "complete":
+                self._queue(path.parent)
+        self._persist()
+
+    def _verify_version(self, directory, manifest):
+        content = {key: manifest[key] for key in ("epoch", "identity_sha256", "checkpoints")}
+        digest = hashlib.sha256(json.dumps(content, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        expected = f"{self.run.name}.epoch-{manifest['epoch']:03d}-{digest}"
+        if directory.name != expected or manifest.get("version") != expected:
+            raise ValueError("Immutable epoch archive version name differs")
+        if set(manifest["checkpoints"]) != {"latest.pt", "best.pt"}:
+            raise ValueError("Immutable epoch archive requires latest and best")
+        for name, digest in manifest["checkpoints"].items():
+            path = directory / name
+            if path.is_symlink() or file_sha256(path) != digest:
+                raise ValueError("Immutable epoch checkpoint SHA256 differs")
+
+    def _queue(self, directory):
+        manager = self.mirror_factory(directory, self.nas_root, immutable=True)
+        self.managers[directory.name] = manager
+        manager.enqueue(directory / "latest.pt", metadata=(directory / "epoch.json",))
+        manager.enqueue(directory / "best.pt")
+
+    def _persist(self):
+        atomic_json(self.root / "index.json", {"schema": "recovery-immutable-epoch-archives-v1",
+                    "identity_sha256": self.identity_sha256, "versions": list(self.entries.values())})
+
+    def snapshot(self, epoch):
+        checkpoints = {name: file_sha256(self.run / name) for name in ("latest.pt", "best.pt")}
+        content = {"epoch": epoch, "identity_sha256": self.identity_sha256, "checkpoints": checkpoints}
+        digest = hashlib.sha256(json.dumps(content, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        version = f"{self.run.name}.epoch-{epoch:03d}-{digest}"
+        directory = self.root / version
+        manifest = {**content, "version": version}
+        if directory.exists():
+            self._verify_version(directory, manifest)
+            return self.entries[version]
+        directory.mkdir()
+        for name in checkpoints:
+            try:
+                os.link(self.run / name, directory / name)
+            except OSError:
+                import shutil
+                with (self.run / name).open("rb") as source, (directory / name).open("xb") as target:
+                    shutil.copyfileobj(source, target)
+                    target.flush(); os.fsync(target.fileno())
+        atomic_json(directory / "epoch.json", manifest)
+        self._verify_version(directory, manifest)
+        self.entries[version] = {**manifest, "directory": str(directory),
+                                 "mirror": {"status": "pending" if self.nas_root else "local_only"}}
+        self._persist()
+        if self.nas_root:
+            self._queue(directory)
+        return self.entries[version]
+
+    def report(self):
+        changed = False
+        for name, manager in list(self.managers.items()):
+            state = manager.report()
+            if not state.get("pending") and state.get("status") in ("idle", "complete"):
+                state = manager.close(timeout_seconds=0)
+                del self.managers[name]
+            if self.entries[name]["mirror"] != state:
+                self.entries[name]["mirror"] = state
+                changed = True
+        if changed:
+            self._persist()
+        return list(self.entries.values())
+
+    def close(self, *, timeout_seconds=5):
+        deadline = time.monotonic() + timeout_seconds
+        for name, manager in list(self.managers.items()):
+            self.entries[name]["mirror"] = manager.close(timeout_seconds=max(0., deadline - time.monotonic()))
+            del self.managers[name]
+        self._persist()
+        return self.report()
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--parent-checkpoint", required=True, type=Path)
     parser.add_argument("--train-cache", required=True, action="append", type=Path)
     parser.add_argument("--val-cache", required=True, action="append", type=Path)
+    parser.add_argument("--retention-view", required=True, action="append", type=Path,
+                        help="Verified successful parent flights with real previous-action history; parent targets only")
     parser.add_argument("--teacher-quality-report", required=True, type=Path)
     parser.add_argument("--evaluation-ledger", required=True, type=Path)
     parser.add_argument("--run-dir", required=True, type=Path)
@@ -217,7 +341,8 @@ def build_parser():
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float, default=1.)
-    parser.add_argument("--anchor-weight", type=float, default=.5)
+    parser.add_argument("--anchor-weight", type=float, default=.25)
+    parser.add_argument("--retention-weight", type=float, default=.25)
     parser.add_argument("--focus-fraction", type=float, default=.5)
     parser.add_argument("--residual-penalty", type=float, default=0.)
     parser.add_argument("--max-resident-gib", type=float, default=12)
@@ -236,7 +361,8 @@ def main(argv=None) -> int:
             args.max_seconds, args.learning_rate, args.grad_clip, args.max_resident_gib,
             args.model_memory_reserve_gib, args.threads)) or args.epochs > 50 or args.stop_after_epochs > args.epochs
             or any(not math.isfinite(v) or v < 0 for v in (args.weight_decay, args.residual_penalty))
-            or not 0 < args.anchor_weight < 1 or not 0 <= args.focus_fraction <= 1
+            or not 0 < args.anchor_weight < 1 or not 0 < args.retention_weight < 1
+            or args.anchor_weight + args.retention_weight >= 1 or not 0 <= args.focus_fraction <= 1
             or not 8 <= args.memory_reserve_gib <= 64 or not 0 < args.memory_check_seconds <= 10
             or (args.stop_after_updates is not None and args.stop_after_updates < 1)):
         parser.error("Invalid positive budget/rate, source/focus weight, regularization or memory guard setting")
@@ -252,13 +378,15 @@ def main(argv=None) -> int:
     if args.resume and (not run.is_dir() or args.resume.resolve().parent != run):
         raise ValueError("Resume checkpoint must belong to this run directory")
     checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
-    if checkpoint and (checkpoint.get("checkpoint_type") != "recovery-training" or checkpoint.get("resumable") is not True):
-        raise ValueError("Only unedited recovery-training checkpoints can resume")
+    if checkpoint and (checkpoint.get("checkpoint_type") != "recovery-training" or checkpoint.get("resumable") is not True
+                       or checkpoint.get("identity", {}).get("schema") != TRAINER_SCHEMA):
+        raise ValueError("Only unedited retention-schema recovery-training checkpoints can resume; legacy v1 requires a fresh run")
     if args.stop_after_epochs > (checkpoint["epoch"] if checkpoint else 0) + 5:
         raise ValueError("Each recovery invocation may complete at most five additional epochs before review")
     refs = {"parent": file_ref(args.parent_checkpoint), "teacher_quality": file_ref(args.teacher_quality_report),
             "evaluation_ledger": file_ref(args.evaluation_ledger),
-            "train_caches": [file_ref(p) for p in args.train_cache], "validation_caches": [file_ref(p) for p in args.val_cache]}
+            "train_caches": [file_ref(p) for p in args.train_cache], "validation_caches": [file_ref(p) for p in args.val_cache],
+            "retention_views": [file_ref(p) for p in args.retention_view]}
     parent = torch.load(refs["parent"]["path"], map_location="cpu", weights_only=False)
     if parent.get("model_contract") != PARENT_MODEL_CONTRACT or parent.get("resumable") is False:
         raise ValueError("Recovery parent must be the unchanged original single-frame planner")
@@ -268,32 +396,40 @@ def main(argv=None) -> int:
     report = json.loads(Path(refs["teacher_quality"]["path"]).read_text())
     guard = MemoryGuard(reserve_bytes=int(args.memory_reserve_gib * GIB), interval_seconds=args.memory_check_seconds,
                         baseline=checkpoint.get("memory", {}).get("baseline") if checkpoint else None)
-    from .recovery_features import RecoverySequenceDataset, estimate_recovery_cache_bytes, validate_recovery_cache_splits
-    train_manifests, val_manifests = validate_recovery_cache_splits(args.train_cache, args.val_cache)
+    from .retention_features import RetentionSequenceDataset, estimate_retention_cache_bytes, validate_retention_training_splits
+    train_manifests, val_manifests, view_manifests = validate_retention_training_splits(args.train_cache, args.val_cache, args.retention_view)
     manifests = [*train_manifests, *val_manifests]
     settings, contract_hash = verified_environment(parent, manifests)
     teacher = verify_teacher_quality(report, manifests, refs["teacher_quality"]["sha256"])
     if any(m.get("parent_checkpoint_sha256") != refs["parent"]["sha256"] for m in manifests):
         raise ValueError("Recovery feature cache frozen parent differs")
-    estimated = estimate_recovery_cache_bytes(args.train_cache) + estimate_recovery_cache_bytes(args.val_cache)
+    estimated = estimate_retention_cache_bytes(args.train_cache, retention_view_paths=args.retention_view) + estimate_retention_cache_bytes(args.val_cache)
     headroom = guard.preflight(estimated + int(args.model_memory_reserve_gib * GIB), stage="recovery resident features")
     budget = min(int(args.max_resident_gib * GIB), max(0, headroom - int(args.model_memory_reserve_gib * GIB)))
     if estimated > budget:
         raise MemoryGuardError("Combined recovery features exceed the explicit resident RAM ceiling")
-    train_data = RecoverySequenceDataset(args.train_cache, split="train", context_length=args.context_length,
+    train_data = RetentionSequenceDataset(args.train_cache, retention_view_paths=args.retention_view, split="train", context_length=args.context_length,
         resident=True, max_ram_gib=budget / GIB, check_hashes=False, progress_callback=lambda _: guard.check())
-    val_data = RecoverySequenceDataset(args.val_cache, split="validation", context_length=args.context_length,
+    val_data = RetentionSequenceDataset(args.val_cache, split="validation", context_length=args.context_length,
         resident=True, max_ram_gib=(budget - train_data.resident_bytes) / GIB, check_hashes=False, progress_callback=lambda _: guard.check())
     provenance = split_provenance(parent, train_data, val_data, ledger)
-    if set(train_data.source_names) != {"anchor", "dagger"} or set(val_data.source_names) != {"anchor", "dagger"}:
-        raise ValueError("Both anchor and DAgger sources are required in each grouped split")
-    weights = {"anchor": args.anchor_weight, "dagger": 1 - args.anchor_weight}
+    if set(train_data.source_names) != {"anchor", "retention", "dagger"} or set(val_data.source_names) != {"anchor", "dagger"}:
+        raise ValueError("Training requires anchor/retention/DAgger; validation remains anchor/DAgger only")
+    weights = {"anchor": args.anchor_weight, "retention": args.retention_weight,
+               "dagger": 1 - args.anchor_weight - args.retention_weight}
+    validation_weights = {"anchor": .5, "dagger": .5}
+    epoch_samples = int(train_data.base_epoch_samples)
+    if epoch_samples < 1:
+        raise ValueError("Retention training requires an unchanged positive base epoch sample count")
     identity = {"schema": TRAINER_SCHEMA, "model_contract": model_contract(args.context_length), "references": refs,
                 "source": source_identity(), "teacher": teacher, "seed": args.seed, "epochs": args.epochs,
                 "context_length": args.context_length, "batch_size": args.batch_size, "learning_rate": args.learning_rate,
                 "weight_decay": args.weight_decay, "grad_clip": args.grad_clip, "threads": args.threads,
-                "source_weights": weights, "focus_fraction": args.focus_fraction, "episode_balanced": True,
+                "train_source_weights": weights, "validation_source_weights": validation_weights,
+                "epoch_samples": epoch_samples, "focus_fraction": args.focus_fraction, "episode_balanced": True,
                 "residual_penalty": args.residual_penalty, "anchor_supervision": "frozen_parent_prediction",
+                "retention_supervision": "frozen_parent_prediction",
+                "retention_overlap": getattr(train_data, "retention_overlap_report", {}),
                 "dagger_supervision": "verified_new_teacher_valid_endpoints", "precision": "fp32",
                 "environment_metadata": settings, "contract_hash": contract_hash, "seed_reservations": provenance}
     if checkpoint and checkpoint.get("identity") != identity:
@@ -319,7 +455,7 @@ def main(argv=None) -> int:
     temporal_initial = tensor_fingerprint(model, trainable=True)
     if checkpoint:
         epoch, offset, updates = checkpoint["epoch"], checkpoint["batch_offset"], checkpoint["optimizer_updates"]
-        if not 0 <= epoch <= args.epochs or not 0 <= offset <= len(train_data):
+        if not 0 <= epoch <= args.epochs or not 0 <= offset <= epoch_samples:
             raise ValueError("Invalid recovery checkpoint epoch/batch offset")
         best, totals, previous_seconds = checkpoint["best_validation_objective"], checkpoint["train_source_totals"], checkpoint["cumulative_wall_seconds"]
         temporal_initial = checkpoint["update_evidence"]["initial_temporal_sha256"]
@@ -338,7 +474,8 @@ def main(argv=None) -> int:
     config = {key: str(value) if isinstance(value, Path) else [str(p) for p in value] if isinstance(value, list) else value
               for key, value in vars(args).items()}
     atomic_json(run / "config.json", config)
-    atomic_json(run / "manifest.json", {"identity": identity, "simulator_only": True, "train_samples": len(train_data),
+    atomic_json(run / "manifest.json", {"identity": identity, "simulator_only": True, "train_samples": epoch_samples,
+                                        "eligible_train_endpoints_including_views": len(train_data),
                                         "validation_samples": len(val_data), "resident_bytes": train_data.resident_bytes + val_data.resident_bytes})
     metrics_path = run / "metrics.jsonl"
     if checkpoint and metrics_path.exists():
@@ -349,6 +486,7 @@ def main(argv=None) -> int:
     if nas:
         from .checkpoint_mirror import CheckpointMirror
         mirror = CheckpointMirror(run, nas)
+    epoch_archives = EpochArchives(run, nas, identity)
     started, session_updates, stopped = time.monotonic(), 0, False
     status = {"status": "running", "model_contract": model.model_contract, "device": device.type,
               "run_name": run.name, "simulator_only": True, "precision": "fp32"}
@@ -362,6 +500,7 @@ def main(argv=None) -> int:
                       optimizer_updates=updates, session_optimizer_updates=session_updates,
                       timestamp_utc=datetime.now(timezone.utc).isoformat(),
                       cumulative_wall_seconds=previous_seconds + time.monotonic() - started, memory=guard.report())
+        status["epoch_archives"] = epoch_archives.report()
         if mirror:
             status["nas_mirror"] = mirror.report()
         atomic_json(run / "heartbeat.json", status)
@@ -406,7 +545,11 @@ def main(argv=None) -> int:
     try:
         diagnostic("training_start")
         while epoch < args.epochs and not expired():
-            order = train_data.epoch_order(args.seed + epoch, source_weights=weights, episode_balanced=True, focus_fraction=args.focus_fraction)
+            order = train_data.epoch_order(args.seed + epoch, num_samples=epoch_samples, source_weights=weights,
+                                          episode_balanced=True, focus_fraction=args.focus_fraction)
+            if len(order) != epoch_samples:
+                raise ValueError("Retention sampler changed the base epoch sample count")
+            epoch_sampling = sampler_audit(train_data, order)
             model.train()
             while offset < len(order) and not expired():
                 guard.check(mps=torch.mps if device.type == "mps" else None)
@@ -446,11 +589,16 @@ def main(argv=None) -> int:
             if seen != len(val_data):
                 break
             evaluations = reports(validation)
-            if set(evaluations) != set(weights):
+            if set(evaluations) != set(validation_weights):
                 raise ValueError("Validation lacks a usable anchor/DAgger source")
-            score = sum(weights[name] * evaluations[name]["objective"] for name in weights)
-            metric = {"epoch": epoch + 1, "training_sources": reports(totals), "validation_sources": evaluations,
-                      "validation_objective": score, "validation_source_weights": weights,
+            score = sum(validation_weights[name] * evaluations[name]["objective"] for name in validation_weights)
+            training_reports = reports(totals)
+            metric = {"epoch": epoch + 1, "training_sources": training_reports, "validation_sources": evaluations,
+                      "training_objective": sum(weights[name] * training_reports[name]["objective"] for name in weights),
+                      "training_source_weights": weights,
+                      "validation_objective": score, "validation_source_weights": validation_weights,
+                      "validation_actual_action_dagger_parent_drift_mse": evaluations["dagger"]["parent_deviation_mse"],
+                      "sampler_audit": epoch_sampling,
                       "optimizer_updates": updates, "residual_penalty": args.residual_penalty,
                       "device": device.type, "precision": "fp32", "simulator_only": True}
             with metrics_path.open("a") as stream:
@@ -465,6 +613,8 @@ def main(argv=None) -> int:
             if improved:
                 save("best.pt")
             save()
+            epoch_archives.snapshot(epoch)
+            write_status()
             print(json.dumps(metric), flush=True)
         status["status"] = "complete" if epoch == args.epochs else "interrupted" if stopped else "epoch_budget" if epoch >= args.stop_after_epochs else (
             "update_budget" if args.stop_after_updates is not None and session_updates >= args.stop_after_updates else "time_budget")
@@ -485,6 +635,7 @@ def main(argv=None) -> int:
             signal.signal(sig, handler)
         if mirror:
             status["nas_mirror"] = mirror.close(timeout_seconds=5)
+        status["epoch_archives"] = epoch_archives.close(timeout_seconds=5)
         write_status()
 
 

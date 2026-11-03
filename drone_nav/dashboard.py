@@ -33,10 +33,14 @@ def recovery_metrics(record):
         if not isinstance(container, dict):
             continue
         sources[prefix] = {name: numbers(values, ('samples', 'objective', 'supervision_mse', 'parent_deviation_mse'))
-                           for name, values in container.items() if name in ('anchor', 'dagger') and isinstance(values, dict)}
+                           for name, values in container.items() if name in ('anchor', 'retention', 'dagger') and isinstance(values, dict)}
         for name, source_field, output_field in (
                 ('dagger', 'supervision_mse', 'dagger_waypoint_rmse_cm'),
-                ('anchor', 'parent_deviation_mse', 'anchor_drift_cm')):
+                ('anchor', 'parent_deviation_mse', 'anchor_drift_cm'),
+                ('dagger', 'parent_deviation_mse', 'dagger_parent_drift_cm'),
+                ('retention', 'parent_deviation_mse', 'retention_drift_cm')):
+            if name == 'retention' and prefix != 'train':
+                continue  # Retention is a training objective, not a validation split.
             mse = sources[prefix].get(name, {}).get(source_field)
             if mse is not None and 0 <= mse <= 1e300:
                 result[prefix + '_' + output_field] = 100 * math.sqrt(3 * mse)
@@ -46,7 +50,9 @@ def recovery_metrics(record):
             result[prefix + '_objective'] = objective
     # Earlier recovery records have no top-level training objective. Derive the
     # actual average from observed per-source objectives and sample counts.
-    if 'train_objective' not in result and set(sources.get('train', {})) == {'anchor', 'dagger'}:
+    known_train = set(record.get('training_sources', {})) & {'anchor', 'retention', 'dagger'} if isinstance(record.get('training_sources'), dict) else set()
+    if ('train_objective' not in result and {'anchor', 'dagger'} <= known_train
+            and set(sources.get('train', {})) == known_train):
         values = sources['train'].values()
         if all(0 <= value.get('objective', -1) <= 1e300 and 1 <= value.get('samples', 0) <= 1e300
                and int(value['samples']) == value['samples'] for value in values):
@@ -276,17 +282,20 @@ function plot(parent,rows,keys,yLabel,log=false){
  keys.forEach((key,i)=>{let d='',pen=false;const color=['#65aaff','#ff9b4a'][i];for(let row of points){let v=row[key];if(!Number.isFinite(v)||v<0||(log&&v<=0)){pen=false;continue}d+=(pen?' L':' M')+X(row.epoch)+','+Y(v);pen=true}svgEl('path',{d,fill:'none',stroke:color,'stroke-width':2,'stroke-linejoin':'round'},svg);for(let row of points){let v=row[key];if(!Number.isFinite(v)||v<0||(log&&v<=0))continue;let c=svgEl('circle',{cx:X(row.epoch),cy:Y(v),r:4,fill:color,opacity:.15},svg);svgEl('title',{},c,(i?'Validation':'Training')+' · epoch '+row.epoch+' · '+fmt(v)+' '+yLabel)}});
 }
 function card(parent,label,value){let c=el('div',undefined,parent);c.className='card';el('span',label,c);el('strong',value,c);return c}
-function legend(parent){let l=el('div',undefined,parent);l.className='legend';for(let name of ['Training','Validation']){let x=el('span',undefined,l);let dot=el('i',undefined,x);dot.className='dot '+(name==='Training'?'train':'validation');x.append(document.createTextNode(name))}}
+function legend(parent,names=['Training','Validation']){let l=el('div',undefined,parent);l.className='legend';for(let name of names){let x=el('span',undefined,l);let dot=el('i',undefined,x);dot.className='dot '+(name==='Training'?'train':'validation');x.append(document.createTextNode(name))}}
 function comparisonTables(parent,groups){
  const labels={parent:'Parent',memory:'Memory',edited:'Memory (edited)',followon:'After further training',memory_reset:'Memory reset'};
  for(let group of groups||[]){el('h3',group.evaluation_role==='development'?'Development comparison':'Fresh held-out comparison',parent);let table=el('table',undefined,parent);table.style.width='100%';table.style.margin='12px 0 24px';let header=el('tr',undefined,el('thead',undefined,table));for(let label of ['Candidate','Flights','Success','Collision','Out of bounds','Timeout']){let th=el('th',label,header);th.scope='col';th.style.textAlign='left'}let body=el('tbody',undefined,table);for(let row of group.candidates){let tr=el('tr',undefined,body);let label=row.name==='edited'&&Number.isFinite(row.residual_scale)&&row.residual_scale>=0&&row.residual_scale<=1?'Edited memory ('+fmt(row.residual_scale*100)+'% correction)':labels[row.name];el('td',label,tr);el('td',fmt(row.completed_episodes),tr);for(let key of ['success','collision','out_of_bounds','timeout'])el('td',Number.isFinite(row[key])?fmt(row[key]*100)+'%':'—',tr)}}
 }
 function recoveryCharts(parent,rows){
  let last=rows.at(-1)||{};
- for(let [title,keys,unit,note] of [
+ const charts=[
   ['DAgger teacher waypoint error',['train_dagger_waypoint_rmse_cm','eval_dagger_waypoint_rmse_cm'],'3D waypoint RMSE (cm)','Agreement with the accepted recovery teacher on DAgger examples. Lower is better.'],
-  ['Frozen-parent anchor drift',['train_anchor_drift_cm','eval_anchor_drift_cm'],'3D drift from parent (cm)','Deviation from the frozen parent on anchor examples. Lower means better retention of parent behavior.']
- ]){el('h3',title,parent);legend(parent);plot(parent,rows,keys,unit);let noteEl=el('p','Training '+fmt(last[keys[0]])+' cm · Validation '+fmt(last[keys[1]])+' cm. '+note,parent);noteEl.className='caption'}
+  ['Frozen-parent anchor drift',['train_anchor_drift_cm','eval_anchor_drift_cm'],'3D drift from parent (cm)','Deviation from the frozen parent on legacy anchor examples with unavailable action history.']
+ ];
+ if(rows.some(row=>Number.isFinite(row.train_dagger_parent_drift_cm)||Number.isFinite(row.eval_dagger_parent_drift_cm)))charts.push(['DAgger drift from parent',['train_dagger_parent_drift_cm','eval_dagger_parent_drift_cm'],'3D drift from parent (cm)','Deviation from the frozen parent on DAgger observations with recorded action history. This is separate from agreement with the recovery teacher.']);
+ if(rows.some(row=>Number.isFinite(row.train_retention_drift_cm)))charts.push(['Successful-flight retention drift',['train_retention_drift_cm'],'3D drift from parent (cm)','Deviation from the frozen parent on recorded successful parent flights. This is a training-only source; validation remains on legacy anchors and DAgger examples.']);
+ for(let [title,keys,unit,note] of charts){el('h3',title,parent);legend(parent,keys.length===1?['Training']:['Training','Validation']);plot(parent,rows,keys,unit);let reading='Training '+fmt(last[keys[0]])+' cm';if(keys.length>1)reading+=' · Validation '+fmt(last[keys[1]])+' cm';let noteEl=el('p',reading+'. '+note,parent);noteEl.className='caption'}
 }
 function render(data){let main=document.getElementById('runs');main.replaceChildren();if(!data.runs.length)el('p','No run records found.',main);
  for(let run of data.runs){let box=el('section',undefined,main);el('h2',run.name,box);let p=el('p',run.status+' · updated '+fmt(run.updated_seconds_ago)+' seconds ago',box);p.className='muted';let last=run.metrics.at(-1)||{};let epoch=last.epoch??run.progress.completed_epochs??0;let total=run.progress.requested_epochs;let cards=el('div',undefined,box);cards.className='cards';card(cards,'Epoch',fmt(epoch)+(total?' / '+fmt(total):''));

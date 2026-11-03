@@ -154,6 +154,63 @@ class DashboardTests(unittest.TestCase):
                         'validation_sources': {'dagger': {'supervision_mse': bad}}}) + '\n')
             self.assertEqual(snapshot(self.root)['runs'][0]['metrics'][0], {'epoch': 2})
 
+    def test_retention_and_actual_action_dagger_drift_are_distinct_from_legacy_anchors(self):
+        from drone_nav.dashboard import ACTION_TEMPORAL_CONTRACTS
+        self.write('experiment.json', {'model_contract': next(iter(ACTION_TEMPORAL_CONTRACTS))})
+        metric = {'epoch': 1, 'validation_objective': .05,
+                  'training_sources': {
+                      'anchor': {'samples': 2, 'objective': .01, 'parent_deviation_mse': .000075},
+                      'retention': {'samples': 2, 'objective': .03, 'parent_deviation_mse': .0003,
+                                    'raw_manifest': '/secret/retention-manifest.json'},
+                      'dagger': {'samples': 4, 'objective': .06, 'supervision_mse': .000075,
+                                 'parent_deviation_mse': .0012}},
+                  'validation_sources': {
+                      'anchor': {'samples': 2, 'parent_deviation_mse': .0003},
+                      'dagger': {'samples': 2, 'supervision_mse': .0003, 'parent_deviation_mse': .0048},
+                      'retention': {'samples': 2, 'parent_deviation_mse': .03}}}
+        (self.root / 'metrics.jsonl').write_text(json.dumps(metric) + '\n')
+        run = snapshot(self.root)['runs'][0]
+        values = run['metrics'][0]
+        self.assertAlmostEqual(values['train_objective'], .04)
+        self.assertAlmostEqual(values['train_anchor_drift_cm'], 1.5)
+        self.assertAlmostEqual(values['train_retention_drift_cm'], 3)
+        self.assertAlmostEqual(values['train_dagger_waypoint_rmse_cm'], 1.5)
+        self.assertAlmostEqual(values['train_dagger_parent_drift_cm'], 6)
+        self.assertAlmostEqual(values['eval_dagger_parent_drift_cm'], 12)
+        self.assertNotIn('eval_retention_drift_cm', values)
+        self.assertNotIn('/secret', json.dumps(run))
+        # A malformed retention group cannot silently disappear from an inferred
+        # three-source training objective, or become a zero-drift observation.
+        metric['training_sources']['retention'] = '/secret'
+        (self.root / 'metrics.jsonl').write_text(json.dumps(metric) + '\n')
+        values = snapshot(self.root)['runs'][0]['metrics'][0]
+        self.assertNotIn('train_objective', values)
+        self.assertNotIn('train_retention_drift_cm', values)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for executing dashboard JavaScript')
+    def test_retention_render_has_separate_dagger_and_training_only_retention_curves(self):
+        script = HTML.split('<script>', 1)[1].split('</script>', 1)[0].split('refresh();setInterval', 1)[0]
+        harness = r'''
+const document={createElement:tag=>({tag,style:{},children:[],append(child){this.children.push(child)}})};
+'''
+        harness += script + r'''
+const root=document.createElement('div');const plots=[],legends=[];
+plot=(parent,rows,keys,unit)=>plots.push({keys,unit});legend=(parent,names)=>legends.push(names);
+recoveryCharts(root,[{epoch:1,train_dagger_waypoint_rmse_cm:1.5,eval_dagger_waypoint_rmse_cm:3,
+ train_anchor_drift_cm:1.5,eval_anchor_drift_cm:3,train_dagger_parent_drift_cm:6,
+ eval_dagger_parent_drift_cm:12,train_retention_drift_cm:3}]);
+function texts(node){return [node.textContent,...node.children.flatMap(texts)].filter(value=>value!==undefined)}
+console.log(JSON.stringify({texts:texts(root),plots,legends}));
+'''
+        result = subprocess.run([shutil.which('node'), '-e', harness], text=True, capture_output=True, check=True)
+        rendered = json.loads(result.stdout)
+        self.assertIn('DAgger drift from parent', rendered['texts'])
+        self.assertIn('Successful-flight retention drift', rendered['texts'])
+        self.assertIn('Frozen-parent anchor drift', rendered['texts'])
+        self.assertEqual(rendered['plots'][-2]['keys'], ['train_dagger_parent_drift_cm', 'eval_dagger_parent_drift_cm'])
+        self.assertEqual(rendered['plots'][-1]['keys'], ['train_retention_drift_cm'])
+        self.assertEqual(rendered['legends'][-1], ['Training'])
+
     def test_recovery_flight_cards_require_verified_complete_normal_evaluation(self):
         from drone_nav.dashboard import ACTION_TEMPORAL_CONTRACTS, RECOVERY_EVALUATION_KIND
         contract = next(iter(ACTION_TEMPORAL_CONTRACTS))

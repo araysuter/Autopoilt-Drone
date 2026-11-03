@@ -1,6 +1,7 @@
 """Real local checkpoint snapshots with deterministic delayed/failing NAS workers."""
 import json
 import os
+import hashlib
 from pathlib import Path
 import threading
 import time
@@ -9,6 +10,99 @@ import pytest
 
 from drone_nav import checkpoint_mirror as mirror_module
 from drone_nav.checkpoint_mirror import CheckpointMirror
+
+
+def test_immutable_archive_worker_is_idempotent_and_refuses_conflicting_history(paths, workers):
+    run, nas = paths
+    source = save(run, "latest.pt", b"epoch-one-checkpoint")
+    job = {"nas_root": str(nas), "run_name": run.name, "name": "latest.pt", "snapshot": str(source),
+           "sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "metadata": {"epoch.json": '{"epoch":1}'},
+           "immutable": True}
+    mirror_module._copy_job(job)
+    destination = nas / run.name / "latest.pt"
+    original = destination.read_bytes(), destination.stat().st_mtime_ns
+    mirror_module._copy_job(job)
+    assert (destination.read_bytes(), destination.stat().st_mtime_ns) == original
+    source = save(run, "latest.pt", b"conflicting-epoch-checkpoint")
+    job.update(snapshot=str(source), sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match="conflicting bytes"):
+        mirror_module._copy_job(job)
+    assert destination.read_bytes() == original[0]
+    metadata = nas / run.name / "epoch.json"
+    job["metadata"] = {"epoch.json": '{"epoch":999}'}
+    with pytest.raises(ValueError, match="conflicting bytes"):
+        mirror_module._copy_job(job)
+    assert metadata.read_text() == '{"epoch":1}'
+    assert destination.read_bytes() == original[0]
+
+
+def test_immutable_partial_resumes_verified_prefix_without_replacing_history(paths, workers):
+    run, nas = paths
+    source = run / "source.pt"
+    content = b"checkpoint-state-" * 100000
+    source.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+    destination = nas / "epoch.pt"
+    partial = nas / f".immutable-epoch.pt-{digest}.partial"
+    partial.write_bytes(content[:1200000])
+    result = mirror_module._immutable_copy(nas, destination, source, digest)
+    assert result["resumed_bytes"] == 1200000
+    assert result["publication"] in ("hard_link_exclusive", "darwin_rename_exclusive")
+    assert destination.read_bytes() == content and not partial.exists()
+    assert mirror_module._immutable_copy(nas, destination, source, digest)["status"] == "identical_existing"
+    bad_destination = nas / "bad.pt"
+    bad_partial = nas / f".immutable-bad.pt-{digest}.partial"
+    bad_partial.write_bytes(b"unverified-prefix")
+    with pytest.raises(ValueError, match="partial prefix differs"):
+        mirror_module._immutable_copy(nas, bad_destination, source, digest)
+    assert bad_partial.read_bytes() == b"unverified-prefix" and not bad_destination.exists()
+
+
+def test_immutable_publication_refuses_destination_that_appears_during_copy(paths, workers, monkeypatch):
+    run, nas = paths
+    source = run / "source.pt"; source.write_bytes(b"new-checkpoint")
+    destination = nas / "epoch.pt"
+    publish = mirror_module._exclusive_publish
+    def concurrent_writer(temporary, target):
+        target.write_bytes(b"pre-existing-archived-history")
+        return publish(temporary, target)
+    monkeypatch.setattr(mirror_module, "_exclusive_publish", concurrent_writer)
+    with pytest.raises(ValueError, match="appeared with conflicting bytes"):
+        mirror_module._immutable_copy(nas, destination, source, hashlib.sha256(source.read_bytes()).hexdigest())
+    assert destination.read_bytes() == b"pre-existing-archived-history"
+
+
+def test_immutable_manager_persists_mode_and_failed_conflicts_cannot_resume_mutably(paths, workers):
+    run, nas = paths
+    target = nas / run.name
+    target.mkdir(); (target / "latest.pt").write_bytes(b"archived-history")
+    mirror = CheckpointMirror(run, nas, immutable=True, retry_seconds=.05)
+    try:
+        mirror.enqueue(save(run, "latest.pt", b"different-checkpoint"))
+        eventually(lambda: mirror.report()["failures"] > 0)
+        processes, _ = workers
+        assert processes[0].job["immutable"] is True
+        assert (target / "latest.pt").read_bytes() == b"archived-history"
+    finally:
+        mirror.close(timeout_seconds=0)
+    with pytest.raises(ValueError, match="immutability mode differs"):
+        CheckpointMirror(run, nas)
+
+
+@pytest.mark.skipif(os.sys.platform != "darwin", reason="Mac-specific atomic exclusive rename fallback")
+def test_mac_exclusive_rename_fallback_does_not_assume_NAS_hard_links(tmp_path, monkeypatch):
+    import errno
+    source, target = tmp_path / "complete.partial", tmp_path / "epoch.pt"
+    source.write_bytes(b"verified-complete")
+    def unsupported(*args):
+        raise OSError(errno.EOPNOTSUPP, "hard links unavailable")
+    monkeypatch.setattr(mirror_module.os, "link", unsupported)
+    assert mirror_module._exclusive_publish(source, target) == "darwin_rename_exclusive"
+    assert target.read_bytes() == b"verified-complete" and not source.exists()
+    source.write_bytes(b"different")
+    with pytest.raises(FileExistsError):
+        mirror_module._exclusive_publish(source, target)
+    assert target.read_bytes() == b"verified-complete" and source.read_bytes() == b"different"
 
 
 def eventually(predicate, seconds=3):

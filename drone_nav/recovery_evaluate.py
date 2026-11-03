@@ -23,6 +23,8 @@ from .planner_evaluate import (checkpoint_sha256, checkpoint_suite, evaluate_rol
     evaluation_families, evaluation_profile, family_for_seed, summarize)
 
 SCHEMA = 'recovery-evaluation-v1'
+TRAINER_V1 = 'action-recovery-training-v1'
+TRAINER_RETENTION = 'action-recovery-training-v2-retention'
 MODES = ('normal', 'short_context16', 'action_zero')
 HISTORICAL_DEVELOPMENT = tuple(range(600000, 600120)) + tuple(range(600200, 600280)) + tuple(range(650000, 650040))
 CONSUMED_TEST_SEEDS = tuple(range(700000, 700120))
@@ -37,7 +39,7 @@ SEED_ALIASES = {
 }
 SOURCE_FILES = ('recovery_evaluate.py', 'action_temporal_model.py', 'dagger_data.py',
                 'planner_evaluate.py', 'planner_model.py', 'planner_sim.py', 'outdoor_env.py',
-                'scene_suite.py', 'scenes.py', 'sim.py', 'recovery_training.py', 'recovery_teacher.py')
+                'scene_suite.py', 'scenes.py', 'sim.py', 'recovery_training.py', 'recovery_teacher.py', 'retention_features.py')
 INFERENCE_SOURCE_FILES = ('action_temporal_model.py', 'dagger_data.py', 'planner_model.py',
                           'planner_sim.py', 'outdoor_env.py', 'scene_suite.py', 'scenes.py', 'sim.py')
 
@@ -65,6 +67,22 @@ def source_identity():
             'source_sha256': {name: checkpoint_sha256(root / 'drone_nav' / name) for name in SOURCE_FILES}}
 
 
+def validate_supervision_policy(identity):
+    """The retention schema changes supervision/sampling, not inference inputs."""
+    schema = identity.get('schema')
+    if schema not in (TRAINER_V1, TRAINER_RETENTION):
+        raise ValueError('Unsupported recovery training schema')
+    if schema == TRAINER_RETENTION:
+        expected = {'train_source_weights': {'anchor': .25, 'retention': .25, 'dagger': .5},
+                    'validation_source_weights': {'anchor': .5, 'dagger': .5},
+                    'anchor_supervision': 'frozen_parent_prediction',
+                    'retention_supervision': 'frozen_parent_prediction',
+                    'dagger_supervision': 'verified_new_teacher_valid_endpoints'}
+        if 'source_weights' in identity or any(identity.get(key) != value for key, value in expected.items()):
+            raise ValueError('Retention training/validation weights or supervision semantics differ')
+    return schema
+
+
 def validate_checkpoint(saved, expected_settings, seeds, *, expected_model_metadata=None,
                         evaluation_role='development', selected_candidate=False):
     from .action_temporal_model import context_length_from_contract, contract_metadata
@@ -73,8 +91,9 @@ def validate_checkpoint(saved, expected_settings, seeds, *, expected_model_metad
     context = context_length_from_contract(saved.get('model_contract'))
     if (saved.get('checkpoint_type') != 'recovery-training' or saved.get('resumable') is not True
             or not isinstance(saved.get('identity'), dict)
-            or saved['identity'].get('schema') != 'action-recovery-training-v1'):
+            or saved['identity'].get('schema') not in (TRAINER_V1, TRAINER_RETENTION)):
         raise ValueError('Only unedited recovery-training checkpoints may be evaluated')
+    validate_supervision_policy(saved['identity'])
     if evaluation_role not in ('development', 'held_out'):
         raise ValueError('Invalid evaluation role')
     if evaluation_role == 'held_out' and not selected_candidate:
@@ -138,9 +157,10 @@ def validate_training_source(saved, current_source):
     identity = saved['identity'].get('source')
     recorded = identity.get('source_sha256') if isinstance(identity, dict) else None
     current = current_source.get('source_sha256')
+    required = INFERENCE_SOURCE_FILES + (('retention_features.py',) if saved['identity'].get('schema') == TRAINER_RETENTION else ())
     if not isinstance(recorded, dict) or not isinstance(current, dict) or any(
             not is_sha256(recorded.get(name)) or recorded.get(name) != current.get(name)
-            for name in INFERENCE_SOURCE_FILES):
+            for name in required):
         raise ValueError('Inference model/command/simulator source differs from training identity')
 
 
@@ -151,7 +171,9 @@ def verify_references(saved):
     if not isinstance(references, dict):
         raise ValueError('Checkpoint lacks immutable training references')
     required = {'parent', 'teacher_quality', 'evaluation_ledger', 'train_caches', 'validation_caches'}
-    if set(references) != required:
+    schema = validate_supervision_policy(saved['identity'])
+    expected_keys = required | ({'retention_views'} if schema == TRAINER_RETENTION else set())
+    if set(references) != expected_keys:
         raise ValueError('Checkpoint training reference keys differ')
     checked = {}
     def check(reference):
@@ -199,6 +221,48 @@ def verify_references(saved):
     for key, values in ledger.items():
         if not set(values) <= seed_list(saved.get(key), key):
             raise ValueError('Checkpoint does not preserve evaluation ledger reservations')
+    if schema == TRAINER_RETENTION:
+        from .retention_features import validate_retention_view, RETENTION_SCHEMA, SELECTION_POLICY, TARGET_SEMANTICS
+        if any({manifest['source_name'] for manifest in manifests if manifest['split'] == split} != {'anchor', 'dagger'}
+               for split in ('train', 'validation')):
+            raise ValueError('Retention pilot requires separate anchor/DAgger base sources in each split')
+        base_counts = [manifest.get('included_count') for manifest in manifests if manifest['split'] == 'train']
+        if (any(type(count) is not int or count < 1 for count in base_counts)
+                or type(saved['identity'].get('epoch_samples')) is not int
+                or saved['identity']['epoch_samples'] != sum(base_counts)):
+            raise ValueError('Retention epoch sample count must equal unchanged base training endpoints')
+        values = references['retention_views']
+        if not isinstance(values, list) or not values or len(values) > 16:
+            raise ValueError('Retention references must be a bounded nonempty list')
+        checked['retention_views'] = [check(value) for value in values]
+        train_refs = {(item['path'], item['sha256']) for item in checked['train_caches']}
+        train_seeds = seed_list(saved.get('train_scene_seeds'), 'training')
+        val_seeds = seed_list(saved.get('validation_scene_seeds'), 'validation')
+        val_groups = {episode['scene_group_id'] for manifest in manifests if manifest['split'] == 'validation'
+                      for episode in manifest['episodes'] if 'scene_group_id' in episode}
+        seen = set()
+        for reference in checked['retention_views']:
+            view = validate_retention_view(reference['path'], check_hashes=True)
+            source = view.get('source_cache_ref', {})
+            expected = {'schema_version': RETENTION_SCHEMA, 'source_name': 'retention', 'split': 'train',
+                        'selection_policy': SELECTION_POLICY, 'target_semantics': TARGET_SEMANTICS,
+                        'parent_checkpoint_sha256': saved['model_metadata']['parent_checkpoint_sha256'],
+                        'behavior_checkpoint_sha256': saved['model_metadata']['parent_checkpoint_sha256'],
+                        'encoder_sha256': saved['model_metadata']['encoder_sha256'],
+                        'source_contract_hash': saved['contract_hash'], 'source_environment_metadata': saved['environment_metadata'],
+                        'teacher_labels_not_supervision': True, 'source_DAgger_masks_unchanged': True,
+                        'actions_semantics': 'unchanged-source-previous-interval-mean4-last4-availability1'}
+            if any(view.get(key) != value for key, value in expected.items()):
+                raise ValueError('Retention view parent/action/selection supervision differs from checkpoint')
+            if (source.get('path'), source.get('sha256')) not in train_refs:
+                raise ValueError('Retention view does not alias the exact existing TRAIN cache')
+            for episode in view['episodes']:
+                key = (source['sha256'], episode['episode_id'])
+                if key in seen:
+                    raise ValueError('Duplicate retention episode across objective views')
+                seen.add(key)
+                if episode['seed'] not in train_seeds or episode['seed'] in val_seeds or episode['scene_group_id'] in val_groups:
+                    raise ValueError('Retention view crosses training/validation seed or group lineage')
     return checked
 
 

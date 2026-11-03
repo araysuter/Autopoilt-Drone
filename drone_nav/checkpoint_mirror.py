@@ -69,12 +69,84 @@ def _mounted(path: Path) -> Path:
     return path
 
 
+def _exclusive_publish(temporary: Path, destination: Path) -> str:
+    """Publish without replacing any destination, including a concurrent writer."""
+    try:
+        os.link(temporary, destination)
+        temporary.unlink()
+        return "hard_link_exclusive"
+    except FileExistsError:
+        raise
+    except OSError:
+        if sys.platform != "darwin":
+            raise
+    # macOS exposes atomic exclusive rename for filesystems (including SMB)
+    # that do not support hard links. RENAME_EXCL=0x4 is defined in sys/stdio.h.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = libc.renamex_np
+    rename.argtypes, rename.restype = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint], ctypes.c_int
+    if rename(os.fsencode(temporary), os.fsencode(destination), 0x00000004) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(destination))
+    return "darwin_rename_exclusive"
+
+
+def _immutable_copy(root: Path, destination: Path, source: Path | bytes, expected: str) -> dict:
+    """Idempotent immutable publish; only verified unpublished prefixes resume."""
+    _mounted(root)
+    if destination.is_symlink():
+        raise ValueError("Immutable NAS destination must not be a symlink")
+    if destination.exists():
+        if not destination.is_file() or _digest(destination) != expected:
+            raise ValueError("Immutable NAS destination has conflicting bytes; refusing overwrite")
+        return {"status": "identical_existing", "resumed_bytes": 0, "sha256": expected}
+    partial = destination.with_name(f".immutable-{destination.name}-{expected}.partial")
+    if partial.is_symlink():
+        raise ValueError("Immutable NAS partial must not be a symlink")
+    import io
+    input_stream = io.BytesIO(source) if isinstance(source, bytes) else Path(source).open("rb")
+    resumed = 0
+    with input_stream as inp, partial.open("r+b" if partial.exists() else "x+b") as out:
+        # A wrong prefix is never silently discarded or written over. It is an
+        # unpublished artifact requiring review, not an archived checkpoint.
+        while block := out.read(1024 * 1024):
+            if inp.read(len(block)) != block:
+                raise ValueError("Immutable NAS partial prefix differs; refusing overwrite")
+            resumed += len(block)
+        for block in iter(lambda: inp.read(1024 * 1024), b""):
+            _mounted(root)
+            out.write(block)
+        out.flush()
+        os.fsync(out.fileno())
+    if _digest(partial) != expected:
+        raise ValueError("Immutable NAS completed partial SHA256 differs")
+    _mounted(root)
+    try:
+        method = _exclusive_publish(partial, destination)
+    except FileExistsError:
+        if destination.is_symlink() or _digest(destination) != expected:
+            raise ValueError("Immutable NAS destination appeared with conflicting bytes; refusing overwrite")
+        partial.unlink()
+        method = "identical_concurrent_destination"
+    _mounted(root)
+    if _digest(destination) != expected:
+        raise ValueError("Immutable NAS published SHA256 differs")
+    return {"status": "published", "resumed_bytes": resumed, "publication": method, "sha256": expected}
+
+
 def _copy_job(job: dict) -> None:
     root = _mounted(Path(job["nas_root"]))
     target = root / job["run_name"]
     if target.is_symlink():
         raise ValueError("NAS run directory must not be a symlink")
     target.mkdir(exist_ok=True)
+    if job.get("immutable", False):
+        for name, contents in job["metadata"].items() if job["name"] == "latest.pt" else ():
+            data = contents.encode("utf-8")
+            _immutable_copy(root, target / name, data, hashlib.sha256(data).hexdigest())
+        _immutable_copy(root, target / job["name"], Path(job["snapshot"]), job["sha256"])
+        return
     # Shared run metadata belongs to latest only. An older best never regresses it.
     for name, contents in job["metadata"].items() if job["name"] == "latest.pt" else ():
         _mounted(root)
@@ -136,7 +208,7 @@ class CheckpointMirror:
     """
 
     def __init__(self, run: Path, nas_root: Path, *, timeout_seconds: float = 30,
-                 retry_seconds: float = 10):
+                 retry_seconds: float = 10, immutable: bool = False):
         if not all(math.isfinite(v) and v > 0 for v in (timeout_seconds, retry_seconds)):
             raise ValueError("Mirror timeout and retry interval must be finite and positive")
         self.run = Path(run).resolve(strict=True)
@@ -146,6 +218,7 @@ class CheckpointMirror:
         if self.owner_fd is None:
             raise RuntimeError("Another checkpoint mirror manager owns this run")
         self.nas_root = str(Path(nas_root).expanduser())
+        self.immutable = bool(immutable)
         self.timeout, self.retry = timeout_seconds, retry_seconds
         self.lock = threading.RLock()
         self.wake, self.stop = threading.Event(), threading.Event()
@@ -160,6 +233,8 @@ class CheckpointMirror:
                     if (snapshot.parent != self.spool or snapshot.name != f'pending-{job["generation"]}.pt'
                             or job["name"] != name or len(job["sha256"]) != 64):
                         raise ValueError("Invalid recovered checkpoint mirror spool")
+                    if job.get("immutable", False) != self.immutable:
+                        raise ValueError("Recovered checkpoint mirror immutability mode differs")
                     self.pending[name] = job
             self.state = {"status": "pending" if self.pending else "idle", "failures": 0,
                           "last_error": None, "last_success": None}
@@ -212,6 +287,8 @@ class CheckpointMirror:
             job = {"generation": generation, "name": source.name, "snapshot": str(snapshot),
                    "sha256": _digest(snapshot), "nas_root": self.nas_root, "run_name": self.run.name,
                    "metadata": texts if source.name == "latest.pt" else {}}
+            if self.immutable:
+                job["immutable"] = True
             # Commit the pointer only after the immutable snapshot is durable.
             _json(self.spool / (source.name + ".json"), job)
             previous = self.pending.get(source.name)

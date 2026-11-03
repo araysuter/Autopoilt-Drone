@@ -70,24 +70,32 @@ class Guard:
 
 
 class Dataset:
-    def __init__(self, paths, *, split, context_length, **kwargs):
+    def __init__(self, paths, *, split, context_length, retention_view_paths=(), **kwargs):
         self.context_length, self.split = context_length, split
         self.cache_manifests = [json.loads(Path(p).read_text()) for p in paths]
         self.source_names = [m["source_name"] for m in self.cache_manifests]
-        self.episodes = [{"seed": seed} for seed in ((100, 800000) if split == "train" else (200, 900000))]
+        self.has_retention = bool(retention_view_paths)
+        if self.has_retention:
+            self.source_names.append("retention")
+        seeds = (100, 800000, 800000) if self.has_retention else ((100, 800000) if split == "train" else (200, 900000))
+        self.episodes = [{"seed": seed, "episode_id": f"episode-{i}", "source_name": ["anchor", "dagger", "retention"][i],
+                          "endpoint_indices": np.arange(i * 4, i * 4 + 4)} for i, seed in enumerate(seeds)]
+        self.endpoints = np.asarray([(i, row) for i in range(len(seeds)) for row in range(4)], dtype=np.int64)
+        self.base_epoch_samples = 8
+        self.retention_overlap_report = {"retention_rows": 4, "rows_also_dagger_valid": 3, "rows_dagger_invalid": 1} if self.has_retention else {}
         self.scene_ids = {f"scene-{e['seed']}" for e in self.episodes}
         self.resident_bytes = 1024
 
     def __len__(self):
-        return 8
+        return 12 if self.has_retention else 8
 
     def source_labels(self, indices):
-        return ["anchor" if i < 4 else "dagger" for i in indices]
+        return ["anchor" if i < 4 else "retention" if i >= 8 else "dagger" for i in indices]
 
-    def epoch_order(self, seed, *, source_weights, episode_balanced, focus_fraction):
-        assert source_weights == {"anchor": .5, "dagger": .5}
+    def epoch_order(self, seed, *, num_samples, source_weights, episode_balanced, focus_fraction):
+        assert source_weights == {"anchor": .25, "retention": .25, "dagger": .5} and num_samples == 8
         assert episode_balanced and focus_fraction == .5
-        return np.random.default_rng(seed).permutation(8)
+        return np.random.default_rng(seed).permutation([0, 1, 8, 9, 4, 5, 6, 7])
 
     def batch(self, indices):
         features = np.zeros((len(indices), self.context_length, 3840), np.float32)
@@ -95,10 +103,11 @@ class Dataset:
         actions = np.zeros((len(indices), self.context_length, 9), np.float32)
         targets = np.full((len(indices), 3, 3), .2, np.float32)
         for row, i in enumerate(indices):
-            features[row, 0, :2] = [i / 10, 1 - i / 10]
-            if i < 4:
+            physical = i - 4 if i >= 8 else i
+            features[row, 0, :2] = [physical / 10, 1 - physical / 10]
+            if i < 4 or i >= 8:
                 targets[row] = np.nan  # This old teacher must not supervise anchors.
-            else:
+            if i >= 4:
                 actions[row, 0, -1] = 1
         return features, states, actions, np.ones(len(indices), np.int64), targets
 
@@ -136,12 +145,16 @@ def setup(tmp_path, monkeypatch):
                                 teacher_contract=TEACHER["teacher_contract"], teacher_source_sha256=TEACHER["teacher_source_sha256"])
             path.write_text(json.dumps(manifest))
             paths.append(path)
-    module = SimpleNamespace(RecoverySequenceDataset=Dataset, estimate_recovery_cache_bytes=lambda paths: 1024,
-        validate_recovery_cache_splits=lambda train, val: ([json.loads(p.read_text()) for p in train], [json.loads(p.read_text()) for p in val]))
-    monkeypatch.setitem(sys.modules, "drone_nav.recovery_features", module)
+    view = tmp_path / "retention.json"
+    view.write_text(json.dumps({"source_name": "retention", "retained_rows": 4}))
+    module = SimpleNamespace(RetentionSequenceDataset=Dataset, estimate_retention_cache_bytes=lambda paths, **kwargs: 1024,
+        validate_retention_training_splits=lambda train, val, views: ([json.loads(p.read_text()) for p in train],
+            [json.loads(p.read_text()) for p in val], [json.loads(p.read_text()) for p in views]))
+    monkeypatch.setitem(sys.modules, "drone_nav.retention_features", module)
     def arguments(run):
         return ["--parent-checkpoint", str(parent), "--train-cache", str(paths[0]), "--train-cache", str(paths[1]),
                 "--val-cache", str(paths[2]), "--val-cache", str(paths[3]), "--teacher-quality-report", str(quality),
+                "--retention-view", str(view),
                 "--evaluation-ledger", str(ledger), "--run-dir", str(run), "--epochs", "2", "--stop-after-epochs", "2",
                 "--batch-size", "2", "--threads", "1", "--allow-local-smoke"]
     return arguments, parent, quality, ledger, paths
@@ -155,12 +168,14 @@ def test_original_anchor_ignores_old_targets_and_penalty_applies_only_to_dagger(
     model = TinyRecovery()
     with torch.no_grad():
         model.residual.bias.fill_(.3)
-    batch = tuple(torch.from_numpy(a) for a in Dataset([], split="train", context_length=128).batch([0, 4]))
-    loss, rows = training.objective(model, batch, ["anchor", "dagger"], residual_penalty=.1)
+    batch = tuple(torch.from_numpy(a) for a in Dataset([], split="train", context_length=128).batch([0, 8, 4]))
+    loss, rows = training.objective(model, batch, ["anchor", "retention", "dagger"], residual_penalty=.1)
     assert torch.isfinite(loss)
     assert rows[0, 0].item() == pytest.approx(.09)
     assert rows[0, 0].item() == rows[0, 1].item()  # Anchor receives no logit penalty.
-    assert rows[1, 0].item() - rows[1, 1].item() == pytest.approx(.009)
+    assert rows[1, 0].item() == rows[1, 1].item() == pytest.approx(.09)
+    assert batch[2][1, 0, 8] == 1  # Retention keeps real previous-action availability.
+    assert rows[2, 0].item() - rows[2, 1].item() == pytest.approx(.009)
     loss.backward()
     assert model.residual.bias.grad is not None and torch.isfinite(model.residual.bias.grad).all()
     assert all(p.grad is None for p in model.parent.parameters())
@@ -189,7 +204,16 @@ def test_interrupted_recovery_resume_exactly_matches_uninterrupted(setup, tmp_pa
     assert (full / "metrics.jsonl").read_text() == (resumed / "metrics.jsonl").read_text()
     metrics = json.loads((full / "metrics.jsonl").read_text().splitlines()[0])
     assert metrics["validation_source_weights"] == {"anchor": .5, "dagger": .5}
+    assert metrics["training_source_weights"] == {"anchor": .25, "retention": .25, "dagger": .5}
+    assert metrics["sampler_audit"]["source_counts"] == {"anchor": 2, "dagger": 4, "retention": 2}
+    assert metrics["sampler_audit"]["epoch_samples"] == 8
+    assert metrics["sampler_audit"]["retention_overlap"]["rows_dagger_invalid"] == 1
+    assert metrics["validation_actual_action_dagger_parent_drift_mse"] == metrics["validation_sources"]["dagger"]["parent_deviation_mse"]
     assert set(metrics["validation_sources"]) == {"anchor", "dagger"}
+    assert "retention" in metrics["training_sources"]
+    assert a["identity"]["schema"] == "action-recovery-training-v2-retention"
+    assert a["identity"]["epoch_samples"] == 8 and "source_weights" not in a["identity"]
+    assert a["identity"]["retention_supervision"] == "frozen_parent_prediction"
     assert a["model_contract"] == model_contract(128)
     assert a["train_scene_seeds"] == [100, 800000]
     assert a["validation_scene_seeds"] == [200, 900000]
@@ -245,6 +269,63 @@ def test_resume_rejects_changed_cache_and_eval_only_checkpoint(setup, tmp_path):
     torch.save({"checkpoint_type": "evaluation-only-weight-edit", "resumable": False}, edited)
     with pytest.raises(ValueError, match="Only unedited"):
         training.main(arguments(run) + ["--resume", str(edited)])
+    legacy = run / "legacy-v1.pt"
+    torch.save({"checkpoint_type": "recovery-training", "resumable": True,
+                "identity": {"schema": "action-recovery-training-v1"}}, legacy)
+    with pytest.raises(ValueError, match="legacy v1 requires a fresh run"):
+        training.main(arguments(run) + ["--resume", str(legacy)])
+
+
+class FakeMirror:
+    instances = []
+    def __init__(self, run, nas, *, immutable=False):
+        assert immutable is True
+        self.run, self.nas, self.enqueued = run, nas, []
+        self.state = {"status": "idle", "pending": {}}
+        self.instances.append(self)
+
+    def enqueue(self, path, **kwargs):
+        self.enqueued.append(path.name)
+        self.state = {"status": "pending", "pending": {name: "generation" for name in self.enqueued}}
+
+    def report(self):
+        return self.state
+
+    def close(self, *, timeout_seconds):
+        self.state = {"status": "stopped_pending", "pending": self.state["pending"]} if self.state["pending"] else {"status": "complete", "pending": {}}
+        return self.state
+
+
+def test_epoch_snapshots_are_immutable_versions_and_pending_NAS_queues_recover(tmp_path):
+    run = tmp_path / "run"
+    run.mkdir()
+    training.atomic_save({"epoch": 1}, run / "latest.pt")
+    training.atomic_save({"epoch": 1}, run / "best.pt")
+    FakeMirror.instances = []
+    archive = training.EpochArchives(run, tmp_path / "mounted-NAS-test-double", {"schema": "v2"}, mirror_factory=FakeMirror)
+    first = archive.snapshot(1)
+    first_path = Path(first["directory"])
+    original_sha = training.file_sha256(first_path / "latest.pt")
+    assert FakeMirror.instances[-1].enqueued == ["latest.pt", "best.pt"]
+    training.atomic_save({"epoch": 2}, run / "latest.pt")
+    assert training.file_sha256(first_path / "latest.pt") == original_sha
+    assert torch.load(first_path / "latest.pt", weights_only=False)["epoch"] == 1
+    archive.snapshot(2)
+    assert len(archive.report()) == 2
+    archive.close(timeout_seconds=0)
+    recovered = training.EpochArchives(run, tmp_path / "mounted-NAS-test-double", {"schema": "v2"}, mirror_factory=FakeMirror)
+    assert len(recovered.managers) == 2
+    assert all(manager.enqueued == ["latest.pt", "best.pt"] for manager in recovered.managers.values())
+    for manager in recovered.managers.values():
+        manager.state = {"status": "idle", "pending": {}}
+    assert all(entry["mirror"]["status"] == "complete" for entry in recovered.report())
+    recovered.close(timeout_seconds=0)
+    with pytest.raises(ValueError, match="identity differs"):
+        training.EpochArchives(run, None, {"schema": "changed"})
+    with (first_path / "latest.pt").open("ab") as stream:
+        stream.write(b"tampered")
+    with pytest.raises(ValueError, match="SHA256 differs"):
+        training.EpochArchives(run, None, {"schema": "v2"})
 
 
 def test_recovery_memory_cap_fails_before_resident_loading(setup, tmp_path):
@@ -349,6 +430,7 @@ def test_real_recovery_cache_model_and_trainer_integrate_without_encoder_calls(t
     from test_temporal_model import FakeParent
     from drone_nav.action_temporal_model import ActionTemporalWaypointPlanner, encoder_sha256, load_action_temporal_state
     from drone_nav.recovery_features import sha256
+    from drone_nav.retention_features import build_retention_view
 
     torch.set_num_threads(1)
     parent_model = FakeParent()
@@ -367,11 +449,31 @@ def test_real_recovery_cache_model_and_trainer_integrate_without_encoder_calls(t
     for path in (raw_train, raw_val):
         manifest = json.loads(path.read_text())
         manifest["teacher_quality_report_sha256"] = sha256(quality)
+        if path == raw_train:
+            manifest["parent_checkpoint_sha256"] = sha256(parent)
+            manifest["collection"].update(parent_checkpoint=str(parent), parent_checkpoint_sha256=sha256(parent),
+                control_noise_mps_std=0., actor_settings={"model_contract": training.PARENT_MODEL_CONTRACT,
+                                                       "device": "mps", "mps_fallback": False})
+            for episode in manifest["episodes"]:
+                episode.update(family="grove", outcome={"success": True, "collision": False,
+                    "out_of_bounds": False, "altitude_violation": False})
+                valid = np.ones(episode["n"], np.bool_); valid[1] = False
+                for key, array in {"behavior_actor": np.zeros(episode["n"], np.uint8), "expert_valid": valid,
+                                   "endpoint_masks": valid}.items():
+                    target = path.parent / (key + ".npy"); np.save(target, array)
+                    episode[key], episode["hashes"][key] = target.name, sha256(target)
         path.write_text(json.dumps(manifest))
+    # The raw fixture is intentionally tiny; real collector schema tests own
+    # rendering/timing validation. Here every reference/array/view is real.
+    monkeypatch.setattr("drone_nav.dagger_data.validate_dagger_manifest",
+                        lambda path, **kwargs: json.loads(Path(path).read_text()))
     dagger_train = fixtures.build(raw_train, parent, quality, tmp_path / "dagger-train-cache")
     dagger_val = fixtures.build(raw_val, parent, quality, tmp_path / "dagger-val-cache")
     anchor_train = fixtures.anchor(tmp_path / "anchor-train", parent, split="train", seed=100)
     anchor_val = fixtures.anchor(tmp_path / "anchor-val", parent, split="validation", seed=200)
+    view = build_retention_view(dagger_train, tmp_path / "retention-view.json", expected_cache_sha256=sha256(dagger_train),
+        expected_raw_manifest_sha256=sha256(raw_train), expected_behavior_checkpoint_sha256=sha256(parent),
+        expected_selected_episodes=1, expected_rows=5, required_families=["grove"])
     ledger = tmp_path / "ledger.json"
     ledger.write_text(json.dumps({"test_selection_scene_seeds": list(range(700000, 700120)),
                                  "reserved_test_scene_seeds": list(range(700120, 700200))}))
@@ -388,6 +490,7 @@ def test_real_recovery_cache_model_and_trainer_integrate_without_encoder_calls(t
     run = tmp_path / "integrated"
     assert training.main(["--parent-checkpoint", str(parent), "--train-cache", str(anchor_train),
         "--train-cache", str(dagger_train), "--val-cache", str(anchor_val), "--val-cache", str(dagger_val),
+        "--retention-view", str(view),
         "--teacher-quality-report", str(quality), "--evaluation-ledger", str(ledger), "--run-dir", str(run),
         "--epochs", "1", "--stop-after-epochs", "1", "--batch-size", "2", "--threads", "1", "--allow-local-smoke"]) == 0
     saved = read(run)
@@ -396,6 +499,9 @@ def test_real_recovery_cache_model_and_trainer_integrate_without_encoder_calls(t
     assert not encoder_calls
     assert saved["update_evidence"]["frozen_unchanged"] and saved["update_evidence"]["temporal_updated"]
     assert saved["model_metadata"] == restored.parameter_metadata()
+    assert saved["identity"]["epoch_samples"] == 8  # Four anchors+four teacher-valid DAgger, not13inclview.
+    assert saved["identity"]["retention_overlap"]["retention_rows"] == 5
+    assert saved["identity"]["retention_overlap"]["rows_dagger_invalid"] == 1
     assert saved["reserved_test_scene_seeds"] == list(range(700120, 700200))
     assert not set(saved["reserved_test_scene_seeds"]) & set(saved["test_selection_scene_seeds"])
     for name, value in parent_model.state_dict().items():
