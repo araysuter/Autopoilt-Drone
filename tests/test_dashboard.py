@@ -101,6 +101,113 @@ class DashboardTests(unittest.TestCase):
         self.write('evaluation.json', dict(report, model_contract=PLANNER_CONTRACT))
         self.assertIsNone(snapshot(self.root)['runs'][0]['flight_scores'])
 
+    def test_recovery_contracts_separate_objective_teacher_error_and_anchor_drift(self):
+        from drone_nav.dashboard import ACTION_TEMPORAL_CONTRACTS, RECOVERY_EVALUATION_KIND
+        for contract in ACTION_TEMPORAL_CONTRACTS:
+            self.write('experiment.json', {'model_contract': contract, 'status': 'epoch_budget'})
+            metric = {'epoch': 5, 'train_mse': 9, 'eval_mse': 9, 'validation_objective': .00075,
+                      'training_sources': {
+                          'anchor': {'samples': 3, 'objective': .0003, 'supervision_mse': .000075,
+                                     'parent_deviation_mse': .000075, 'path': '/secret/anchor'},
+                          'dagger': {'samples': 1, 'objective': .0012, 'supervision_mse': .0003,
+                                     'parent_deviation_mse': .8}, 'untrusted/secret': {'objective': 9}},
+                      'validation_sources': {
+                          'anchor': {'samples': 2, 'objective': .0003, 'parent_deviation_mse': .0003},
+                          'dagger': {'samples': 2, 'objective': .0012, 'supervision_mse': .0012}},
+                      'checkpoint': '/secret/model.pt'}
+            (self.root / 'metrics.jsonl').write_text(json.dumps(metric) + '\n')
+            report = {'model_contract': contract, 'status': 'complete', 'evaluation_role': 'development',
+                      'evaluation_kind': RECOVERY_EVALUATION_KIND, 'verification_status': 'verified',
+                      'checkpoint_unchanged': True, 'source_unchanged': True, 'frozen_parent_unchanged': True,
+                      'summary': {'normal': {'success': .75, 'collision': .1, 'completed_episodes': 20},
+                                  'short_context16': {'success': .6}, 'action_zero': {'success': .5}}}
+            self.write('evaluation.json', report)
+            run = snapshot(self.root)['runs'][0]
+            self.assertTrue(run['is_waypoint_planner'])
+            self.assertTrue(run['is_recovery_planner'])
+            values = run['metrics'][0]
+            self.assertAlmostEqual(values['train_objective'], .000525)
+            self.assertAlmostEqual(values['eval_objective'], .00075)
+            self.assertAlmostEqual(values['train_dagger_waypoint_rmse_cm'], 3)
+            self.assertAlmostEqual(values['eval_dagger_waypoint_rmse_cm'], 6)
+            self.assertAlmostEqual(values['train_anchor_drift_cm'], 1.5)
+            self.assertAlmostEqual(values['eval_anchor_drift_cm'], 3)
+            self.assertNotIn('train_waypoint_rmse_cm', values)
+            self.assertNotIn('train_mse', values)
+            self.assertEqual(run['flight_scores'], report['summary']['normal'])
+            self.assertEqual(set(run['evaluations']['evaluation']), {'normal', 'short_context16', 'action_zero'})
+            self.assertNotIn('/secret', json.dumps(run))
+
+    def test_recovery_explicit_objective_and_invalid_nested_fields_are_safe(self):
+        from drone_nav.dashboard import ACTION_TEMPORAL_CONTRACTS
+        self.write('experiment.json', {'model_contract': next(iter(ACTION_TEMPORAL_CONTRACTS))})
+        metric = {'epoch': 1, 'training_objective': .02, 'validation_objective': .03,
+                  'training_sources': {'anchor': {'samples': 2, 'objective': .1, 'parent_deviation_mse': -1},
+                                       'dagger': {'samples': 2, 'objective': .2, 'supervision_mse': float('nan')}},
+                  'validation_sources': ['malformed/secret']}
+        (self.root / 'metrics.jsonl').write_text(json.dumps(metric) + '\n')
+        values = snapshot(self.root)['runs'][0]['metrics'][0]
+        self.assertEqual(values, {'epoch': 1, 'train_objective': .02, 'eval_objective': .03})
+        for bad in (True, float('nan'), float('inf'), -1, 10 ** 400, '/secret'):
+            (self.root / 'metrics.jsonl').write_text(json.dumps({'epoch': 2, 'training_objective': bad,
+                        'validation_objective': bad, 'training_sources': None,
+                        'validation_sources': {'dagger': {'supervision_mse': bad}}}) + '\n')
+            self.assertEqual(snapshot(self.root)['runs'][0]['metrics'][0], {'epoch': 2})
+
+    def test_recovery_flight_cards_require_verified_complete_normal_evaluation(self):
+        from drone_nav.dashboard import ACTION_TEMPORAL_CONTRACTS, RECOVERY_EVALUATION_KIND
+        contract = next(iter(ACTION_TEMPORAL_CONTRACTS))
+        self.write('experiment.json', {'model_contract': contract})
+        report = {'model_contract': contract, 'status': 'complete', 'evaluation_kind': RECOVERY_EVALUATION_KIND,
+                  'verification_status': 'verified', 'checkpoint_unchanged': True, 'source_unchanged': True,
+                  'frozen_parent_unchanged': True,
+                  'summary': {'normal': {'success': 1, 'collision': 0, 'completed_episodes': 20},
+                              'action_zero': {'success': 0, 'collision': 1, 'completed_episodes': 20}}}
+        for changes in ({'status': 'partial'}, {'verification_status': 'pending'},
+                        {'checkpoint_unchanged': False}, {'source_unchanged': False},
+                        {'frozen_parent_unchanged': False}, {'evaluation_kind': 'simulator_learned_policy_replay'},
+                        {'model_contract': PLANNER_CONTRACT}, {'model_contract': []}):
+            self.write('evaluation.json', dict(report, **changes))
+            self.assertIsNone(snapshot(self.root)['runs'][0]['flight_scores'])
+        self.write('evaluation.json', report)
+        self.assertEqual(snapshot(self.root)['runs'][0]['flight_scores'], report['summary']['normal'])
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is optional for executing dashboard JavaScript')
+    def test_recovery_render_uses_objective_and_two_distinct_distance_charts(self):
+        script = HTML.split('<script>', 1)[1].split('</script>', 1)[0].split('refresh();setInterval', 1)[0]
+        harness = r'''
+const root={children:[],replaceChildren(){this.children=[]},append(child){this.children.push(child)}};
+const document={getElementById:()=>root,createTextNode:text=>({textContent:text,children:[]}),createElement:tag=>({tag,style:{},children:[],append(child){this.children.push(child)},setAttribute(){}})};
+'''
+        harness += script + r'''
+let calls=[];plot=(parent,rows,keys,unit)=>{calls.push({keys,unit})};
+function texts(node){return [node.textContent,...node.children.flatMap(texts)].filter(value=>value!==undefined)}
+const run={name:'current',status:'epoch_budget',updated_seconds_ago:1,progress:{completed_epochs:5,requested_epochs:50},
+ is_waypoint_planner:true,is_recovery_planner:true,flight_scores:null,candidate_comparisons:[],metrics:[{epoch:5,
+ train_objective:.02,eval_objective:.03,train_dagger_waypoint_rmse_cm:3,eval_dagger_waypoint_rmse_cm:6,
+ train_anchor_drift_cm:1.5,eval_anchor_drift_cm:3}]};
+render({runs:[run],process_status:'unverified'});
+const recovery={texts:texts(root),calls};calls=[];
+render({runs:[{...run,is_recovery_planner:false,metrics:[{epoch:5,train_mse:.0003,eval_mse:.0012,train_waypoint_rmse_cm:3,eval_waypoint_rmse_cm:6}]}],process_status:'unverified'});
+console.log(JSON.stringify({recovery,legacy:{texts:texts(root),calls}}));
+'''
+        result = subprocess.run([shutil.which('node'), '-e', harness], text=True, capture_output=True, check=True)
+        rendered = json.loads(result.stdout)
+        recovery = rendered['recovery']
+        self.assertIn('Training objective', recovery['texts'])
+        self.assertIn('Validation objective', recovery['texts'])
+        self.assertIn('DAgger teacher waypoint error', recovery['texts'])
+        self.assertIn('Frozen-parent anchor drift', recovery['texts'])
+        self.assertEqual([call['keys'] for call in recovery['calls']], [
+            ['train_objective', 'eval_objective'],
+            ['train_dagger_waypoint_rmse_cm', 'eval_dagger_waypoint_rmse_cm'],
+            ['train_anchor_drift_cm', 'eval_anchor_drift_cm']])
+        self.assertNotIn('Training waypoint error', recovery['texts'])
+        self.assertNotIn('accuracy', ' '.join(recovery['texts']).lower())
+        self.assertIn('Training waypoint error', rendered['legacy']['texts'])
+        self.assertEqual([call['keys'] for call in rendered['legacy']['calls']],
+                         [['train_mse', 'eval_mse'], ['train_waypoint_rmse_cm', 'eval_waypoint_rmse_cm']])
+
     def test_candidate_comparisons_keep_only_valid_rates_and_do_not_replace_flight_cards(self):
         self.write('experiment.json', {'model_contract': PLANNER_CONTRACT})
         normal = {'success': .5, 'collision': .25, 'completed_episodes': 4}

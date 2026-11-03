@@ -16,12 +16,48 @@ METRIC_KEYS = ('epoch', 'train_mse', 'eval_mse', 'best_eval_mse', 'epoch_seconds
 TERMINAL = {'complete', 'failed', 'interrupted', 'timed_out', 'time_budget', 'memory_guard', 'epoch_budget', 'update_budget'}
 PLANNER_CONTRACT = 'mobilenetv3large224-state13-world-waypoints3-v1'
 TEMPORAL_CONTRACT = 'mobilenetv3large224-state13-context16-gru256-waypoints3-v1'
-PLANNER_CONTRACTS = {PLANNER_CONTRACT, TEMPORAL_CONTRACT}
+ACTION_TEMPORAL_CONTRACTS = {f'mobilenetv3large224-state13-action9-context{length}-gru256-waypoints3-v1'
+                             for length in (64, 128)}
+PLANNER_CONTRACTS = {PLANNER_CONTRACT, TEMPORAL_CONTRACT} | ACTION_TEMPORAL_CONTRACTS
+RECOVERY_EVALUATION_KIND = 'simulator_learned_action_temporal_policy_replay'
 CANDIDATE_NAMES = ('parent', 'memory', 'edited', 'followon', 'memory_reset')
 EVALUATION_ROLES = ('development', 'held_out')
 
 
-def planner_metrics(record, is_planner):
+def recovery_metrics(record):
+    """Keep teacher agreement, parent retention, and the mixed objective distinct."""
+    result = numbers(record, ('epoch', 'epoch_seconds', 'samples_per_second', 'cumulative_wall_seconds'))
+    sources = {}
+    for prefix, field in (('train', 'training_sources'), ('eval', 'validation_sources')):
+        container = record.get(field)
+        if not isinstance(container, dict):
+            continue
+        sources[prefix] = {name: numbers(values, ('samples', 'objective', 'supervision_mse', 'parent_deviation_mse'))
+                           for name, values in container.items() if name in ('anchor', 'dagger') and isinstance(values, dict)}
+        for name, source_field, output_field in (
+                ('dagger', 'supervision_mse', 'dagger_waypoint_rmse_cm'),
+                ('anchor', 'parent_deviation_mse', 'anchor_drift_cm')):
+            mse = sources[prefix].get(name, {}).get(source_field)
+            if mse is not None and 0 <= mse <= 1e300:
+                result[prefix + '_' + output_field] = 100 * math.sqrt(3 * mse)
+    for prefix, field in (('train', 'training_objective'), ('eval', 'validation_objective')):
+        objective = numbers(record, (field,)).get(field)
+        if objective is not None and 0 <= objective <= 1e300:
+            result[prefix + '_objective'] = objective
+    # Earlier recovery records have no top-level training objective. Derive the
+    # actual average from observed per-source objectives and sample counts.
+    if 'train_objective' not in result and set(sources.get('train', {})) == {'anchor', 'dagger'}:
+        values = sources['train'].values()
+        if all(0 <= value.get('objective', -1) <= 1e300 and 1 <= value.get('samples', 0) <= 1e300
+               and int(value['samples']) == value['samples'] for value in values):
+            total = sum(value['samples'] for value in values)
+            result['train_objective'] = sum(value['objective'] * (value['samples'] / total) for value in values)
+    return result
+
+
+def planner_metrics(record, is_planner, is_recovery=False):
+    if is_recovery:
+        return recovery_metrics(record)
     result = numbers(record, METRIC_KEYS)
     if is_planner:
         # Training MSE averages all XYZ coordinates across all three waypoints.
@@ -34,10 +70,15 @@ def planner_metrics(record, is_planner):
 
 
 def flight_scores(report, is_planner):
-    if (not is_planner or report.get('model_contract') not in PLANNER_CONTRACTS
-            or report.get('status') != 'complete'
-            or report.get('evaluation_kind') not in {
-                'simulator_learned_policy_replay', 'simulator_learned_temporal_policy_replay'}):
+    contract, kind = report.get('model_contract'), report.get('evaluation_kind')
+    if (not is_planner or not isinstance(contract, str) or contract not in PLANNER_CONTRACTS
+            or not isinstance(kind, str) or report.get('status') != 'complete'):
+        return None
+    if contract in ACTION_TEMPORAL_CONTRACTS:
+        if (kind != RECOVERY_EVALUATION_KIND or report.get('verification_status') != 'verified'
+                or any(report.get(key) is not True for key in ('checkpoint_unchanged', 'source_unchanged', 'frozen_parent_unchanged'))):
+            return None
+    elif kind not in {'simulator_learned_policy_replay', 'simulator_learned_temporal_policy_replay'}:
         return None
     summary = report.get('summary', {})
     normal = summary.get('normal', {}) if isinstance(summary, dict) else {}
@@ -164,7 +205,9 @@ def snapshot(root: Path, now=None):
             return read_record(root, str(relative / name), lines)
         heartbeat, experiment = read('heartbeat.json') or {}, read('experiment.json') or {}
         metrics = read('metrics.jsonl', True) or []
-        is_planner = experiment.get('model_contract') in PLANNER_CONTRACTS
+        contract = experiment.get('model_contract')
+        is_planner = isinstance(contract, str) and contract in PLANNER_CONTRACTS
+        is_recovery = is_planner and contract in ACTION_TEMPORAL_CONTRACTS
         flight_report = read('evaluation.json') or {}
         flights = flight_scores(flight_report, is_planner and
                                 flight_report.get('model_contract') == experiment.get('model_contract'))
@@ -176,7 +219,7 @@ def snapshot(root: Path, now=None):
                 evaluations[name.removesuffix('.json')] = {
                     mode: numbers(values, ('success', 'collision', 'out_of_bounds', 'distance',
                                           'altitude_violation_steps', 'simulation_time'))
-                    for mode, values in summary.items() if mode in ('normal', 'blank', 'shuffle', 'teacher')
+                    for mode, values in summary.items() if mode in ('normal', 'blank', 'shuffle', 'teacher', 'short_context16', 'action_zero')
                     and isinstance(values, dict)}
         if not (heartbeat or experiment or metrics or evaluations):
             continue
@@ -192,9 +235,9 @@ def snapshot(root: Path, now=None):
         runs.append({'name': str(relative) if str(relative) != '.' else root.name,
                      'status': status, 'updated_seconds_ago': min(ages) if ages else None,
                      'heartbeat': numbers(heartbeat, ('epoch', 'batch_offset', 'best_eval_mse', 'cumulative_wall_seconds')),
-                     'metrics': [planner_metrics(item, is_planner) for item in metrics],
+                     'metrics': [planner_metrics(item, is_planner, is_recovery) for item in metrics],
                      'progress': numbers(experiment, ('completed_epochs', 'requested_epochs')),
-                     'is_waypoint_planner': is_planner, 'flight_scores': flights,
+                     'is_waypoint_planner': is_planner, 'is_recovery_planner': is_recovery, 'flight_scores': flights,
                      'flight_evaluation_role': flight_report.get('evaluation_role')
                          if flight_report.get('evaluation_role') in ('development', 'held_out') else 'unspecified',
                      'candidate_comparisons': candidate_comparisons(read('candidate-comparison.json') or {}),
@@ -238,12 +281,19 @@ function comparisonTables(parent,groups){
  const labels={parent:'Parent',memory:'Memory',edited:'Memory (edited)',followon:'After further training',memory_reset:'Memory reset'};
  for(let group of groups||[]){el('h3',group.evaluation_role==='development'?'Development comparison':'Fresh held-out comparison',parent);let table=el('table',undefined,parent);table.style.width='100%';table.style.margin='12px 0 24px';let header=el('tr',undefined,el('thead',undefined,table));for(let label of ['Candidate','Flights','Success','Collision','Out of bounds','Timeout']){let th=el('th',label,header);th.scope='col';th.style.textAlign='left'}let body=el('tbody',undefined,table);for(let row of group.candidates){let tr=el('tr',undefined,body);let label=row.name==='edited'&&Number.isFinite(row.residual_scale)&&row.residual_scale>=0&&row.residual_scale<=1?'Edited memory ('+fmt(row.residual_scale*100)+'% correction)':labels[row.name];el('td',label,tr);el('td',fmt(row.completed_episodes),tr);for(let key of ['success','collision','out_of_bounds','timeout'])el('td',Number.isFinite(row[key])?fmt(row[key]*100)+'%':'—',tr)}}
 }
+function recoveryCharts(parent,rows){
+ let last=rows.at(-1)||{};
+ for(let [title,keys,unit,note] of [
+  ['DAgger teacher waypoint error',['train_dagger_waypoint_rmse_cm','eval_dagger_waypoint_rmse_cm'],'3D waypoint RMSE (cm)','Agreement with the accepted recovery teacher on DAgger examples. Lower is better.'],
+  ['Frozen-parent anchor drift',['train_anchor_drift_cm','eval_anchor_drift_cm'],'3D drift from parent (cm)','Deviation from the frozen parent on anchor examples. Lower means better retention of parent behavior.']
+ ]){el('h3',title,parent);legend(parent);plot(parent,rows,keys,unit);let noteEl=el('p','Training '+fmt(last[keys[0]])+' cm · Validation '+fmt(last[keys[1]])+' cm. '+note,parent);noteEl.className='caption'}
+}
 function render(data){let main=document.getElementById('runs');main.replaceChildren();if(!data.runs.length)el('p','No run records found.',main);
  for(let run of data.runs){let box=el('section',undefined,main);el('h2',run.name,box);let p=el('p',run.status+' · updated '+fmt(run.updated_seconds_ago)+' seconds ago',box);p.className='muted';let last=run.metrics.at(-1)||{};let epoch=last.epoch??run.progress.completed_epochs??0;let total=run.progress.requested_epochs;let cards=el('div',undefined,box);cards.className='cards';card(cards,'Epoch',fmt(epoch)+(total?' / '+fmt(total):''));
- if(run.is_waypoint_planner){card(cards,'Training waypoint error',fmt(last.train_waypoint_rmse_cm)+' cm');card(cards,'Validation waypoint error',fmt(last.eval_waypoint_rmse_cm)+' cm')}else{card(cards,'Training loss',fmt(last.train_mse));card(cards,'Validation loss',fmt(last.eval_mse))}
+ if(run.is_recovery_planner){card(cards,'Training objective',fmt(last.train_objective));card(cards,'Validation objective',fmt(last.eval_objective))}else if(run.is_waypoint_planner){card(cards,'Training waypoint error',fmt(last.train_waypoint_rmse_cm)+' cm');card(cards,'Validation waypoint error',fmt(last.eval_waypoint_rmse_cm)+' cm')}else{card(cards,'Training loss',fmt(last.train_mse));card(cards,'Validation loss',fmt(last.eval_mse))}
  card(cards,'Epoch time',fmt(last.epoch_seconds)+' s');if(total){let progress=el('progress',undefined,box);progress.max=total;progress.value=epoch;progress.setAttribute('aria-label','Epoch progress')}
- let head=el('div',undefined,box);head.className='chart-head';el('h3','Loss',head);let toggle=el('button','Log scale',head);toggle.setAttribute('aria-pressed',String(logarithmic));toggle.onclick=()=>{logarithmic=!logarithmic;render(data)};legend(box);plot(box,run.metrics,['train_mse','eval_mse'],'MSE (m²)',logarithmic);let cap=el('p','Lower is better. Validation uses separate simulated scenes that are not used for gradient updates.',box);cap.className='caption';
- if(run.is_waypoint_planner){el('h3','Waypoint error',box);legend(box);plot(box,run.metrics,['train_waypoint_rmse_cm','eval_waypoint_rmse_cm'],'3D waypoint RMSE (cm)');let note=el('p','Lower is better. This is the same loss expressed as a 3D distance: 100 × √(3 × MSE). It measures agreement with expert waypoints, not distance from an obstacle.',box);note.className='caption'}
+ let head=el('div',undefined,box);head.className='chart-head';el('h3',run.is_recovery_planner?'Objective':'Loss',head);let toggle=el('button','Log scale',head);toggle.setAttribute('aria-pressed',String(logarithmic));toggle.onclick=()=>{logarithmic=!logarithmic;render(data)};legend(box);if(run.is_recovery_planner){plot(box,run.metrics,['train_objective','eval_objective'],'Objective',logarithmic)}else{plot(box,run.metrics,['train_mse','eval_mse'],'MSE (m²)',logarithmic)}let cap=el('p',run.is_recovery_planner?'Lower is better. DAgger examples follow the recovery teacher; anchor examples preserve frozen-parent behavior. The objective also includes any configured residual penalty.':'Lower is better. Validation uses separate simulated scenes that are not used for gradient updates.',box);cap.className='caption';
+ if(run.is_recovery_planner){recoveryCharts(box,run.metrics)}else if(run.is_waypoint_planner){el('h3','Waypoint error',box);legend(box);plot(box,run.metrics,['train_waypoint_rmse_cm','eval_waypoint_rmse_cm'],'3D waypoint RMSE (cm)');let note=el('p','Lower is better. This is the same loss expressed as a 3D distance: 100 × √(3 × MSE). It measures agreement with expert waypoints, not distance from an obstacle.',box);note.className='caption'}
  el('h3','Simulated flight results',box);let flight=run.flight_scores;let fc=el('div',undefined,box);fc.className='cards';for(let [label,key] of [['Success rate','success'],['Collision rate','collision']]){let c=card(fc,label,flight?fmt(flight[key]*100)+'%':'Not evaluated yet');if(flight){let b=el('div',undefined,c);b.className='flight-bar';let f=el('div',undefined,b);f.style.width=flight[key]*100+'%';if(key==='collision')f.style.background='#ff9b4a'}}
  let role=run.flight_evaluation_role==='development'?'development':run.flight_evaluation_role==='held_out'?'held-out':'evaluation';let fn=el('p',flight?'Measured on '+flight.completed_episodes+' completed '+role+' flights with the evaluated checkpoint. Success: higher is better. Collisions: lower is better. Other outcomes, such as timeouts, mean these rates need not sum to 100%.':'These rates require completed test flights with the learned model. They are not inferred from loss and are not available per epoch for this run.',box);fn.className='caption';
  comparisonTables(box,run.candidate_comparisons);
