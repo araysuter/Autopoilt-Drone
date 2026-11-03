@@ -81,6 +81,27 @@ not controls for the new suite. Preparation source and command notes are in
 `.runtime/novel48-evaluation-prep/`.
 See [the protocol](NOVEL_SCENE_PROTOCOL.md) for CLI and final-freeze details.
 
+### Completed novel comparison and appearance diagnosis
+
+The full comparison completed in 1,215 seconds with zero new swapouts. All three
+roles completed 48 courses. Epoch 8: 0 successes, 20 collisions, 16 boundary exits,
+12 timeouts. Epoch 3: 6 successes, 18 collisions, 10 boundary exits, 14 timeouts.
+Original parent: 11 successes, 27 collisions, 10 boundary exits, zero timeouts.
+The original remains selected. Do not launch unchanged epoch 9 training based
+on falling training loss; closed-loop performance regressed.
+
+The predeclared 12-course original-appearance control is now implemented and
+reviewed with no material blockers. Root reran 52 focused tests successfully.
+See APPEARANCE_CONTROL_DIAGNOSTIC.md. It uses identical base/unreflected layouts
+with original seeded colors; completed shifted-parent outcomes are reused.
+Run from a separate pinned checkout after complete benchmark verification,
+strict MPS, maximum 600 seconds with a process watchdog. No final scenes open.
+The diagnostic has not yet run at this source commit.
+The root owns source/deployment; the memory_model agent verifies and publishes
+the completed novel summary separately to the existing dashboard run.
+
+The following launch details are history; the 144-flight job is complete.
+
 ### Active comparison and next wakeup
 
 The first 144-flight comparison launched detached as coordinator PID 13971,
