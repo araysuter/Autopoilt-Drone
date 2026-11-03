@@ -22,6 +22,81 @@ PLANNER_CONTRACTS = {PLANNER_CONTRACT, TEMPORAL_CONTRACT} | ACTION_TEMPORAL_CONT
 RECOVERY_EVALUATION_KIND = 'simulator_learned_action_temporal_policy_replay'
 CANDIDATE_NAMES = ('parent', 'memory', 'edited', 'followon', 'memory_reset')
 EVALUATION_ROLES = ('development', 'held_out')
+NOVEL_SUITE = 'novel48-layout-color-v1'
+NOVEL_FAMILIES = ('orchard_rows', 'staggered_poles', 'crate_yard', 'alternating_gates',
+                  'wide_slalom', 'offset_corridor', 'central_islands', 'paired_boulders',
+                  'cross_streets', 'warehouse_aisles', 'sparse_forest', 'dense_forest',
+                  'diagonal_posts', 'double_chicane', 'mixed_columns', 'crate_maze',
+                  'funnel_gates', 'side_switch', 'stepped_walls', 'mixed_orchard')
+NOVEL_PALETTES = ('cool_bright', 'warm_bright', 'light_ground_dark_obstacles')
+
+
+def novel_development(report):
+    """Small, explicitly named development result; never replace legacy scores."""
+    if (report.get('schema') != 'novel48-development-comparison-v1'
+            or report.get('scene_suite') != NOVEL_SUITE
+            or report.get('evaluation_role') != 'development'
+            or report.get('status') not in ('complete', 'partial')
+            or report.get('verification_status') != 'verified'
+            or type(report.get('requested_episodes')) is not int or report['requested_episodes'] != 48
+            or any(report.get(key) is not True for key in
+                   ('checkpoint_unchanged', 'source_unchanged', 'frozen_parent_unchanged'))):
+        return None
+
+    def scores(value):
+        if not isinstance(value, dict):
+            return None
+        keys = ('completed_episodes', 'success', 'collision', 'out_of_bounds', 'timeout')
+        result = numbers(value, keys)
+        count = result.get('completed_episodes', 0)
+        if (set(result) != set(keys) or not 1 <= count <= 48 or int(count) != count
+                or any(not 0 <= result[key] <= 1 for key in keys[1:])):
+            return None
+        return result
+
+    def policy_identity(value):
+        epoch, checkpoint = value.get('epoch'), value.get('checkpoint_sha256')
+        if (type(epoch) is not int or not 1 <= epoch <= 10000
+                or not isinstance(checkpoint, str) or len(checkpoint) != 64
+                or any(char not in '0123456789abcdef' for char in checkpoint)):
+            return None
+        return {'epoch': epoch, 'sha256_short': checkpoint[:12]}
+
+    candidate, parent = scores(report.get('candidate')), scores(report.get('parent'))
+    if candidate is None or parent is None:
+        return None
+    raw = report['candidate']
+    identity = policy_identity(raw)
+    if identity is None:
+        return None
+    if report['status'] == 'complete' and any(row['completed_episodes'] != 48 for row in (candidate, parent)):
+        return None
+    result = {'scene_suite': NOVEL_SUITE, 'evaluation_role': 'development', 'status': report['status'],
+              'requested_episodes': 48, 'candidate_epoch': identity['epoch'], 'candidate_sha256_short': identity['sha256_short'],
+              'candidate': candidate, 'parent': parent}
+    if 'validation_best' in report:
+        best = scores(report['validation_best'])
+        best_identity = policy_identity(report['validation_best']) if best is not None else None
+        if (best_identity is None or (report['status'] == 'complete' and best['completed_episodes'] != 48)):
+            return None
+        result['validation_best'] = {**best_identity, **best}
+    for field, allowed in (('by_family', NOVEL_FAMILIES), ('by_palette', NOVEL_PALETTES)):
+        groups = report.get(field)
+        if not isinstance(groups, dict):
+            continue
+        rows = []
+        for name in allowed:
+            group = groups.get(name)
+            if not isinstance(group, dict):
+                continue
+            child, control = scores(group.get('candidate')), scores(group.get('parent'))
+            if (child is not None and control is not None
+                    and child['completed_episodes'] <= candidate['completed_episodes']
+                    and control['completed_episodes'] <= parent['completed_episodes']):
+                rows.append({'name': name, 'candidate': child, 'parent': control})
+        if rows:
+            result[field] = rows
+    return result
 
 
 def recovery_metrics(record):
@@ -95,6 +170,16 @@ def flight_scores(report, is_planner):
     if count < 1 or int(count) != count or any(not 0 <= values.get(k, -1) <= 1 for k in ('success', 'collision')):
         return None
     return values
+
+
+def flight_evaluation_identity(report):
+    """Describe the evaluated artifact without reading a checkpoint or metrics."""
+    checkpoint = report.get('checkpoint_sha256')
+    short = (checkpoint[:12] if isinstance(checkpoint, str) and len(checkpoint) == 64
+             and all(char in '0123456789abcdef' for char in checkpoint) else None)
+    suite = report.get('scene_suite')
+    return {'scene_suite': suite if isinstance(suite, str) and suite in ('diverse20-v1', NOVEL_SUITE) else 'unspecified',
+            'checkpoint_sha256_short': short}
 
 
 def candidate_comparisons(report):
@@ -246,7 +331,9 @@ def snapshot(root: Path, now=None):
                      'is_waypoint_planner': is_planner, 'is_recovery_planner': is_recovery, 'flight_scores': flights,
                      'flight_evaluation_role': flight_report.get('evaluation_role')
                          if flight_report.get('evaluation_role') in ('development', 'held_out') else 'unspecified',
+                     'flight_evaluation_identity': flight_evaluation_identity(flight_report) if flights else None,
                      'candidate_comparisons': candidate_comparisons(read('candidate-comparison.json') or {}),
+                     'novel_development': novel_development(read('novel-development.json') or {}) if is_recovery else None,
                      'phases': [{'name': p.get('name') if isinstance(p.get('name'), str) and p.get('name') in
                                  ('initial', 'warm', 'corrections', 'merge', 'final', 'evaluation',
                                   'warm-development', 'final-development') else 'stage',
@@ -284,8 +371,15 @@ function plot(parent,rows,keys,yLabel,log=false){
 function card(parent,label,value){let c=el('div',undefined,parent);c.className='card';el('span',label,c);el('strong',value,c);return c}
 function legend(parent,names=['Training','Validation']){let l=el('div',undefined,parent);l.className='legend';for(let name of names){let x=el('span',undefined,l);let dot=el('i',undefined,x);dot.className='dot '+(name==='Training'?'train':'validation');x.append(document.createTextNode(name))}}
 function comparisonTables(parent,groups){
- const labels={parent:'Parent',memory:'Memory',edited:'Memory (edited)',followon:'After further training',memory_reset:'Memory reset'};
+ const labels={parent:'Parent',memory:'Memory',edited:'Memory (edited)',followon:'After further training',memory_reset:'Memory reset',validation_best:'Memory (validation best)'};
  for(let group of groups||[]){el('h3',group.evaluation_role==='development'?'Development comparison':'Fresh held-out comparison',parent);let table=el('table',undefined,parent);table.style.width='100%';table.style.margin='12px 0 24px';let header=el('tr',undefined,el('thead',undefined,table));for(let label of ['Candidate','Flights','Success','Collision','Out of bounds','Timeout']){let th=el('th',label,header);th.scope='col';th.style.textAlign='left'}let body=el('tbody',undefined,table);for(let row of group.candidates){let tr=el('tr',undefined,body);let label=row.name==='edited'&&Number.isFinite(row.residual_scale)&&row.residual_scale>=0&&row.residual_scale<=1?'Edited memory ('+fmt(row.residual_scale*100)+'% correction)':labels[row.name];el('td',label,tr);el('td',fmt(row.completed_episodes),tr);for(let key of ['success','collision','out_of_bounds','timeout'])el('td',Number.isFinite(row[key])?fmt(row[key]*100)+'%':'—',tr)}}
+}
+function novelDevelopment(parent,result){
+ if(!result)return;
+ let panel=el('section',undefined,parent);el('h3','New scene development',panel);
+ let note=el('p',result.scene_suite+' · development evidence · latest memory epoch '+result.candidate_epoch+' · checkpoint '+result.candidate_sha256_short+' · '+(result.status==='complete'?'Complete':'Partial')+' · memory '+result.candidate.completed_episodes+'/48 flights, parent '+result.parent.completed_episodes+'/48. Repeated use informs model selection.',panel);note.className='caption';
+ let candidates=[{name:'parent',...result.parent},{name:'memory',...result.candidate}];if(result.validation_best){let best=result.validation_best;el('p','Validation best · epoch '+best.epoch+' · checkpoint '+best.sha256_short+' · '+best.completed_episodes+'/48 flights',panel).className='caption';candidates.push({name:'validation_best',...best})}comparisonTables(panel,[{evaluation_role:'development',candidates}]);
+ for(let [field,title] of [['by_palette','Latest memory by appearance'],['by_family','Latest memory by family']]){let rows=result[field];if(!rows?.length)continue;let details=el('details',undefined,panel);el('summary',title,details);let table=el('table',undefined,details);table.style.width='100%';let header=el('tr',undefined,el('thead',undefined,table));for(let label of ['Group','Memory flights','Memory success','Parent flights','Parent success']){let th=el('th',label,header);th.scope='col';th.style.textAlign='left'}let body=el('tbody',undefined,table);for(let row of rows){let tr=el('tr',undefined,body);el('td',row.name.replaceAll('_',' '),tr);el('td',fmt(row.candidate.completed_episodes),tr);el('td',fmt(row.candidate.success*100)+'%',tr);el('td',fmt(row.parent.completed_episodes),tr);el('td',fmt(row.parent.success*100)+'%',tr)}}
 }
 function recoveryCharts(parent,rows){
  let last=rows.at(-1)||{};
@@ -303,9 +397,10 @@ function render(data){let main=document.getElementById('runs');main.replaceChild
  card(cards,'Epoch time',fmt(last.epoch_seconds)+' s');if(total){let progress=el('progress',undefined,box);progress.max=total;progress.value=epoch;progress.setAttribute('aria-label','Epoch progress')}
  let head=el('div',undefined,box);head.className='chart-head';el('h3',run.is_recovery_planner?'Objective':'Loss',head);let toggle=el('button','Log scale',head);toggle.setAttribute('aria-pressed',String(logarithmic));toggle.onclick=()=>{logarithmic=!logarithmic;render(data)};legend(box);if(run.is_recovery_planner){plot(box,run.metrics,['train_objective','eval_objective'],'Objective',logarithmic)}else{plot(box,run.metrics,['train_mse','eval_mse'],'MSE (m²)',logarithmic)}let cap=el('p',run.is_recovery_planner?'Lower is better. DAgger examples follow the recovery teacher; anchor examples preserve frozen-parent behavior. The objective also includes any configured residual penalty.':'Lower is better. Validation uses separate simulated scenes that are not used for gradient updates.',box);cap.className='caption';
  if(run.is_recovery_planner){recoveryCharts(box,run.metrics)}else if(run.is_waypoint_planner){el('h3','Waypoint error',box);legend(box);plot(box,run.metrics,['train_waypoint_rmse_cm','eval_waypoint_rmse_cm'],'3D waypoint RMSE (cm)');let note=el('p','Lower is better. This is the same loss expressed as a 3D distance: 100 × √(3 × MSE). It measures agreement with expert waypoints, not distance from an obstacle.',box);note.className='caption'}
- el('h3','Simulated flight results',box);let flight=run.flight_scores;let fc=el('div',undefined,box);fc.className='cards';for(let [label,key] of [['Success rate','success'],['Collision rate','collision']]){let c=card(fc,label,flight?fmt(flight[key]*100)+'%':'Not evaluated yet');if(flight){let b=el('div',undefined,c);b.className='flight-bar';let f=el('div',undefined,b);f.style.width=flight[key]*100+'%';if(key==='collision')f.style.background='#ff9b4a'}}
- let role=run.flight_evaluation_role==='development'?'development':run.flight_evaluation_role==='held_out'?'held-out':'evaluation';let fn=el('p',flight?'Measured on '+flight.completed_episodes+' completed '+role+' flights with the evaluated checkpoint. Success: higher is better. Collisions: lower is better. Other outcomes, such as timeouts, mean these rates need not sum to 100%.':'These rates require completed test flights with the learned model. They are not inferred from loss and are not available per epoch for this run.',box);fn.className='caption';
+ el('h3','Last completed evaluation',box);let flight=run.flight_scores;let fc=el('div',undefined,box);fc.className='cards';for(let [label,key] of [['Success rate','success'],['Collision rate','collision']]){let c=card(fc,label,flight?fmt(flight[key]*100)+'%':'Not evaluated yet');if(flight){let b=el('div',undefined,c);b.className='flight-bar';let f=el('div',undefined,b);f.style.width=flight[key]*100+'%';if(key==='collision')f.style.background='#ff9b4a'}}
+ let evaluationIdentity=run.flight_evaluation_identity||{};let evaluationLabel='Suite '+(evaluationIdentity.scene_suite||'unspecified')+' · checkpoint '+(evaluationIdentity.checkpoint_sha256_short||'unspecified');let role=run.flight_evaluation_role==='development'?'development':run.flight_evaluation_role==='held_out'?'held-out':'evaluation';let fn=el('p',flight?'Measured on '+flight.completed_episodes+' completed '+role+' flights. '+evaluationLabel+'. Success: higher is better. Collisions: lower is better. Other outcomes, such as timeouts, mean these rates need not sum to 100%.':'These rates require completed test flights with the learned model. They are not inferred from loss and are not available per epoch for this run.',box);fn.className='caption';
  comparisonTables(box,run.candidate_comparisons);
+ novelDevelopment(box,run.novel_development);
  let details=el('details',undefined,box);el('summary','How to read these metrics',details);el('p','Training loss is collected while weights are updating; validation is measured after each epoch. Watch validation error as well as training error. Low waypoint error alone does not prove the drone can finish a flight. Simulator results do not certify real-world flight.',details);el('p',data.process_status,details);
  }}
 async function refresh(){try{let response=await fetch('/api/runs',{cache:'no-store'});if(!response.ok)throw Error();render(await response.json());document.getElementById('error').textContent=''}catch(e){document.getElementById('error').textContent='Refresh failed; displayed data may be stale.'}}
