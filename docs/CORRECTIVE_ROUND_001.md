@@ -60,7 +60,7 @@ optimizer. It samples original/corrective data equally, trains the output head
 and last three MobileNet feature blocks, and freezes earlier blocks and batch
 normalization running statistics. Settings: FP32, batch 768 subject to memory
 checks, compressed RAM cache (20 GiB ceiling with 8 GiB system and 16 GiB model
-headroom), 50 epochs, no head-only warmup, learning rates
+headroom), 100 epochs, no head-only warmup, learning rates
 1e-4 for the head and 3e-5 for the backbone, and an eight-hour cumulative cap.
 
 Run the bounded MPS smoke first. The main trainer checkpoints locally at epoch
