@@ -24,8 +24,9 @@ on fresh layouts and appearances. Do not promise perfect navigation.
   this run directory. Verify it against the immutable epoch snapshot first.
   Resume model, optimizer, counters and all RNG states; no weight-only restart.
 - Initial new block: epochs 4 through 8, same data, architecture, optimizer and
-  sampling, at most 1,800 seconds. Previous timing is about four minutes per epoch.
-  Preserve every completed epoch and review flight results before the next block.
+  sampling, at most 1,800 seconds. It completed at 22:30:19 UTC in 1,198 seconds,
+  adding 2,410 updates without new swap. Every epoch was verified against NAS.
+  Review the new flight comparison before another block.
 - Actual device must be Studio PyTorch MPS with fallback disabled. No Ubuntu or
   CPU training. Stop and diagnose new swap growth, nonfinite values or failed
   provenance checks. Existing swap usage alone is not new growth.
@@ -54,7 +55,87 @@ and coordinator PID 96426. Its Studio handoff is
 These PIDs are historical launch identifiers; check actual live status before
 acting. An earlier archived-path resume attempt was rejected before any updates;
 its log is preserved. Attempt 2 uses the verified ordinary run checkpoint.
-Novel-scene suite references will be recorded once their identities are verified.
+The isolated evaluation checkout is `/Users/generator/ai/drone-novel-eval`, pinned
+to `efd626b939d2c030c03fbbf740ba51ee1dc9c981`. Its training-bound base source files
+were verified byte-identical to source 19. Local combined evaluator/dashboard
+checks passed: 64 tests. The private dashboard now runs from this checkout while
+reading the existing learner's run directory; this did not change learner source.
+
+Canonical protocol directory:
+`/Users/generator/ai/drone-novel-eval/.runtime/novel48-v1`.
+Its registration binds `development-manifest.json`, the unopened
+`held_out-manifest.json`, and historical exclusions (1,743 excluded seeds from
+16 checkpoint/cache/ledger/teacher references). CPU physical expert qualification
+completed with 48/48 successes and no collisions or boundary exits. Its report
+SHA256 is `ae0c56627224fd48abdeda47007b3e2d0055859eb2f3ebf5c85ca1caf1a345f6`.
+This is an expert preview, not a learned-policy result. Final geometry remains
+unopened.
+
+The first new-scene comparison is authorized after learner completion and
+successful qualification: original parent, actual epoch-8 latest, and the best
+validation checkpoint if its model differs. Freeze all identities before any
+student results. Up to four concurrent MPS workers; 144 flights/2,400 seconds
+for three policies or 96/1,800 for two. Cache the parent's 48 controls only with
+exact suite/loader/source/settings identity. The existing 34/40 controls are
+not controls for the new suite. Preparation source and command notes are in
+`.runtime/novel48-evaluation-prep/`.
+See [the protocol](NOVEL_SCENE_PROTOCOL.md) for CLI and final-freeze details.
+
+### Active comparison and next wakeup
+
+The first 144-flight comparison launched detached as coordinator PID 13971,
+tmux `novel48-block004-008`. First complete MPS reports from all three roles
+passed source/checkpoint/NAS verification. This verifies execution, not successful
+navigation: the first course produced two collisions and one timeout.
+
+- Evaluation output:
+  `/Users/generator/ai/drone-novel-eval/.runtime/novel48-comparisons/novel48-block-004-008`.
+- Live progress: `progress.json` in that directory; wall cap 2,400 seconds.
+- Coordinator log:
+  `/Users/generator/ai/drone-novel-eval/.runtime/novel48-orchestration/comparison.log`.
+- Studio launch handoff:
+  `/Users/generator/ai/drone-novel-eval/.runtime/novel48-orchestration/launch-handoff.json`.
+- Local handoff:
+  `.runtime/novel48-evaluation-prep/deployment-efd626b/launch-handoff.json`, SHA256
+  `804896d526a309e4962f8f62c7d4ed7211fb43b788c9476f34d3da9d54ad47fa`.
+- Frozen selection plan SHA256:
+  `9ffa4c15918e4d7cb4ff27805c0c7f906f5624f64394546ab09b2b776aba11ba`.
+
+Epoch 8 latest is `cefe80fb47c38a3f223ac66da6b5d43305f29a6df007e7a45112cf81f88362e5`.
+Validation best remains epoch 3, artifact
+`1deb620afcb1e5f57cbc36cb8a79dc12fe69095a075b109bf9846635393edcf7`.
+The full immutable paths and all epoch-4–8 proofs are in
+`.runtime/retention-round-001/block-004-008-attempt002/handoff.json`.
+At the end of this block the ordinary resumable `latest.pt` SHA was
+`6df23f126de785b7d27bb8046ac9d833e15d030a4ea55fcb4d39f98d53c39519`.
+Ordinary and immutable files can differ in bookkeeping bytes; verify exact
+model/optimizer/RNG/identity/counters before resuming rather than requiring their
+whole-file hashes to match.
+
+On the next heartbeat, check actual processes and live progress first. If still
+healthy, do not duplicate it or start training on the same GPU. On completion,
+verify all 48 unique cases per role, merged reports and NAS copies, then publish
+the separate `novel-development.json` to the current learner run directory while
+preserving legacy `evaluation.json`. The coordinator writes the new summary in
+its output directory; publication to the dashboard run is a distinct step.
+On partial/failure, preserve reports, inspect the cause and list missing cases;
+do not silently extend the cap or retry navigation failures until they succeed.
+Then compare latest/best/parent across families and palettes before choosing
+the next training block or targeted data intervention. No epoch 9 is running.
+
+At a partial 29/144-flight check, all three policies struggled (latest 0/9,
+validation-best 1/9, original 1/11). Counts are unmatched and incomplete; do not
+use them as final scores or infer the cause yet. If this persists, continuing
+unchanged training alone is not the only hypothesis. A separate appearance
+diagnostic is being prepared locally by `eval_audit` and reviewed by
+`failure_code_review`: predeclared development indices 0,4,8,...,44, identical
+geometry/spawn/state/camera/dynamics, original seeded training appearance instead
+of the shifted palette. Reuse the shifted original-parent controls from this
+completed benchmark; after it ends and the diagnostic is reviewed, evaluate
+12 additional original-parent controls. No diagnostic GPU work may overlap the
+current comparison and no active source is modified. Treat this as a conditional
+diagnostic, not a fresh test. Use its evidence to distinguish appearance from
+layout deficits before choosing new training-only examples/augmentation.
 
 ## Scene splits and evidence
 

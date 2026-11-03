@@ -327,8 +327,8 @@ points) on this development set: thirteen previously failed courses were rescued
 and five previous successes were lost. It still trails the parent by eleven
 successes. This rules out calling the extra epochs ineffective; it does not
 establish that a 100-epoch continuation or a replacement CNN will surpass the
-parent. The original remains selected. All runs stopped at epoch 3 and after
-the declared evaluations; no epoch 4 or final held-out evaluation was launched.
+parent. The original remains selected. That review stage stopped at epoch 3 and
+after the declared evaluations, with no final held-out evaluation launched.
 The next experiment should distinguish continued fitting from targeted
 near-goal/recovery supervision, retaining original skills and checking actual
 flight outcomes. The architecture feasibility report remains a research review,
@@ -338,6 +338,18 @@ The dashboard now shows the complete epoch-3 development evaluation (57.5%
 success, 12.5% collision), with the parent's 85% comparison separately recorded.
 The prior epoch-1 evaluation was archived rather than deleted. All candidate and
 reused-parent flight reports were verified against NAS; no new swap occurred.
+
+The user subsequently authorized repeated reviewed five-epoch blocks and fresh
+scene challenges. Epochs 4–8 completed in 1,198 seconds with no new swap and all
+epoch snapshots verified against NAS. Epoch-8 training objective was 0.001096;
+validation objective was 0.009085, above epoch 3's 0.008701. The latest and best
+validation checkpoints therefore remain distinct. A separate 48-case suite adds
+new layouts, reflections and color palettes; all 48 privileged expert flights
+passed. The first learned-policy comparison is running, with the original,
+epoch 8 and validation-best epoch 3 frozen before results. See
+[the active campaign](ACTIVE_TRAINING_CAMPAIGN.md) for live paths and the recurring
+follow-up. Roughly 40/48 is a milestone, not an automatic cutoff; fresh final
+scenes remain reserved to check generalization after development improves.
 
 The trainer has a 50-epoch ceiling and at most five additional completed epochs
 per invocation. Start with a bounded stage, then compare actual learned-policy
