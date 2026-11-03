@@ -17,7 +17,7 @@ TERMINAL = {'complete', 'failed', 'interrupted', 'timed_out', 'time_budget', 'me
 PLANNER_CONTRACT = 'mobilenetv3large224-state13-world-waypoints3-v1'
 TEMPORAL_CONTRACT = 'mobilenetv3large224-state13-context16-gru256-waypoints3-v1'
 PLANNER_CONTRACTS = {PLANNER_CONTRACT, TEMPORAL_CONTRACT}
-CANDIDATE_NAMES = ('parent', 'memory', 'edited', 'memory_reset')
+CANDIDATE_NAMES = ('parent', 'memory', 'edited', 'followon', 'memory_reset')
 EVALUATION_ROLES = ('development', 'held_out')
 
 
@@ -235,7 +235,7 @@ function plot(parent,rows,keys,yLabel,log=false){
 function card(parent,label,value){let c=el('div',undefined,parent);c.className='card';el('span',label,c);el('strong',value,c);return c}
 function legend(parent){let l=el('div',undefined,parent);l.className='legend';for(let name of ['Training','Validation']){let x=el('span',undefined,l);let dot=el('i',undefined,x);dot.className='dot '+(name==='Training'?'train':'validation');x.append(document.createTextNode(name))}}
 function comparisonTables(parent,groups){
- const labels={parent:'Parent',memory:'Memory',edited:'Memory (edited)',memory_reset:'Memory reset'};
+ const labels={parent:'Parent',memory:'Memory',edited:'Memory (edited)',followon:'After further training',memory_reset:'Memory reset'};
  for(let group of groups||[]){el('h3',group.evaluation_role==='development'?'Development comparison':'Fresh held-out comparison',parent);let table=el('table',undefined,parent);table.style.width='100%';table.style.margin='12px 0 24px';let header=el('tr',undefined,el('thead',undefined,table));for(let label of ['Candidate','Flights','Success','Collision','Out of bounds','Timeout']){let th=el('th',label,header);th.scope='col';th.style.textAlign='left'}let body=el('tbody',undefined,table);for(let row of group.candidates){let tr=el('tr',undefined,body);let label=row.name==='edited'&&Number.isFinite(row.residual_scale)&&row.residual_scale>=0&&row.residual_scale<=1?'Edited memory ('+fmt(row.residual_scale*100)+'% correction)':labels[row.name];el('td',label,tr);el('td',fmt(row.completed_episodes),tr);for(let key of ['success','collision','out_of_bounds','timeout'])el('td',Number.isFinite(row[key])?fmt(row[key]*100)+'%':'—',tr)}}
 }
 function render(data){let main=document.getElementById('runs');main.replaceChildren();if(!data.runs.length)el('p','No run records found.',main);
