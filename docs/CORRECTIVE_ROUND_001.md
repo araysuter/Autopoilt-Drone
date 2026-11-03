@@ -74,3 +74,17 @@ The first full-cache attempt (`studio-corrective-001`, batch 768) stopped after
 two updates when the compressor-growth guard fired. No new swap was observed,
 and its recovery checkpoint was verified on the NAS. Preserve that attempt;
 `studio-corrective-002` restarts from the selected epoch-98 parent at batch 512.
+
+Batch 512 also tripped the original 1 GiB compressor-growth guard after seven
+updates, without new swap. Preserve both stopped attempts. A fresh
+`studio-corrective-003` calibrates an explicit 12 GiB compressor-growth allowance
+with batch 512, a one-epoch stop, and a 900-second training-time bound. This is
+an experimental ceiling: swap-growth rejection, the 8 GiB physical reserve,
+and memory-pressure checks remain unchanged. Record initial updates and a full
+training/validation pass, and require a stable plateau before continuing.
+
+For the approved continuation, retain `--epochs 100` and
+`--max-compressor-growth-gib 12`, omit `--stop-after-epochs`, and resume the same
+checkpoint with `--max-seconds 28800`. Training time remains cumulative, and
+the original preloading memory baseline is restored before rebuilding the cache.
+Do not reset that baseline or raise the compression ceiling automatically.

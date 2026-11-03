@@ -89,6 +89,7 @@ def main(argv=None) -> int:
     parser.add_argument("--init-checkpoint", type=Path, help="Weights only into a fresh run")
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--stop-after-epochs", type=int, help="Operational completed-epoch stop; resume keeps the original requested epochs")
     parser.add_argument("--warmup-epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--fine-tune-blocks", type=int, default=3)
@@ -113,6 +114,8 @@ def main(argv=None) -> int:
     parser.add_argument("--model-memory-reserve-gib", type=float, default=8,
                         help="Additional model/batch headroom retained during dataset loading")
     parser.add_argument("--memory-check-seconds", type=float, default=5)
+    parser.add_argument("--max-compressor-growth-gib", type=float, default=1,
+                        help="Explicit compressor-growth ceiling from original memory baseline; never relaxes swap/reserve guards")
     parser.add_argument("--no-pretrained", action="store_true", help="Explicit scratch initialization; never download weights")
     parser.add_argument("--allow-local-smoke", action="store_true")
     parser.add_argument("--allow-cpu-smoke", action="store_true", help="Explicit tiny CPU test only; real training requires MPS")
@@ -123,6 +126,10 @@ def main(argv=None) -> int:
     if (not all(math.isfinite(value) and value > 0 for value in positive) or args.warmup_epochs < 0 or args.weight_decay < 0
             or not math.isfinite(args.checkpoint_seconds) or args.checkpoint_seconds < 0):
         parser.error("Epochs, batch, rates, clipping and time limits must be positive; warmup and weight decay nonnegative")
+    if args.stop_after_epochs is not None and not 1 <= args.stop_after_epochs <= args.epochs:
+        parser.error("--stop-after-epochs must be positive and no larger than --epochs")
+    if not math.isfinite(args.max_compressor_growth_gib) or not 0 < args.max_compressor_growth_gib <= 16:
+        parser.error("--max-compressor-growth-gib must be finite and in (0,16]")
     if bool(args.dataset_plan) == bool(args.train_data or args.val_data) or (not args.dataset_plan and not (args.train_data and args.val_data)):
         parser.error("Choose --dataset-plan or both --train-data and --val-data")
     if args.resume and args.init_checkpoint:
@@ -154,9 +161,45 @@ def main(argv=None) -> int:
         parser.error("Resume checkpoint must belong to the existing --run-dir")
     if nas and not args.resume and (nas / run.name).exists():
         parser.error(f"Refusing to overwrite existing NAS run {nas / run.name}")
+    # Load once before resident-data allocation so resume checks the original
+    # memory baseline throughout cache loading as well as optimizer updates.
+    checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
+    run.mkdir(parents=True, exist_ok=True)
+    diagnostic_path = run / "memory-diagnostics.jsonl"
+    diagnostic_updates = 0
+    session_updates = 0
+    diagnostic_epoch = checkpoint["epoch"] if checkpoint else 0
+    diagnostic_batch_offset = checkpoint["batch_offset"] if checkpoint else 0
+    last_diagnostic = time.monotonic()
+    def memory_diagnostic(stage):
+        nonlocal last_diagnostic
+        guard_error = None
+        try:
+            snapshot = guard.check(force=True, mps=torch.mps if device.type == "mps" else None) if guard else None
+        except MemoryGuardError as error:
+            snapshot, guard_error = guard.latest, error
+        recommended = None
+        if device.type == "mps" and hasattr(torch.mps, "recommended_max_memory"):
+            recommended = int(torch.mps.recommended_max_memory())
+        row = {"timestamp_utc": datetime.now(timezone.utc).isoformat(), "stage": stage,
+               "optimizer_updates": diagnostic_updates, "session_optimizer_updates": session_updates,
+               "completed_epochs": diagnostic_epoch, "batch_offset": diagnostic_batch_offset, "device": device.type,
+               "snapshot": snapshot, "mps_recommended_max_bytes": recommended,
+               "memory_baseline": guard.baseline if guard else None,
+               "max_compressor_growth_bytes": guard.max_compressor_growth_bytes if guard else None,
+               "guard_error": str(guard_error) if guard_error else None}
+        with diagnostic_path.open("a") as stream:
+            stream.write(json.dumps(row, allow_nan=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        last_diagnostic = time.monotonic()
+        if guard_error is not None:
+            raise guard_error
     from . import planner_data
     from .planner_model import MobileNetWaypointPlanner, load_planner_state
-    guard = MemoryGuard(reserve_bytes=int(args.memory_reserve_gib * GIB), interval_seconds=args.memory_check_seconds) if (
+    guard = MemoryGuard(reserve_bytes=int(args.memory_reserve_gib * GIB), interval_seconds=args.memory_check_seconds,
+                        max_compressor_growth_bytes=int(args.max_compressor_growth_gib * GIB),
+                        baseline=checkpoint.get("memory", {}).get("baseline") if checkpoint else None) if (
         args.memory_guard or args.data_residency != "mmap") else None
     from .mixed_data import (MixedPlannerDataset, ValidExpertDataset, initialization_lineage,
                              load_plan, validate_sources)
@@ -230,6 +273,10 @@ def main(argv=None) -> int:
     residency.update(train_samples=len(train_data), validation_samples=len(val_data))
     if not len(train_data) or not len(val_data):
         raise ValueError("Training and validation datasets must be nonempty")
+    if checkpoint:
+        diagnostic_updates = checkpoint.get("optimizer_updates", checkpoint["epoch"] * math.ceil(len(train_data) / args.batch_size) +
+                                            math.ceil(checkpoint["batch_offset"] / args.batch_size))
+    memory_diagnostic("after_cache_load")
     source = source_identity()
     identity = {"schema": TRAINER_SCHEMA, "model_contract": MODEL_CONTRACT,
                 "model_config": {"fine_tune_blocks": args.fine_tune_blocks, "pretrained": not args.no_pretrained},
@@ -241,6 +288,8 @@ def main(argv=None) -> int:
                 "backbone_learning_rate": args.backbone_learning_rate, "weight_decay": args.weight_decay,
                 "grad_clip": args.grad_clip, "deterministic_algorithms": True,
                 "batch_norm_running_stats": "frozen"}
+    if args.max_compressor_growth_gib != 1:
+        identity["max_compressor_growth_gib"] = args.max_compressor_growth_gib
     if args.data_residency != "mmap":
         identity["data_residency"] = args.data_residency
     if args.exclude_failed_experts:
@@ -264,15 +313,13 @@ def main(argv=None) -> int:
         identity["initialization"] = initialization
     elif args.resume:
         # The immutable child identity includes provenance; resume need not retain the parent file.
-        stored = torch.load(args.resume, map_location="cpu", weights_only=False)
+        stored = checkpoint
         if "initialization" in stored.get("identity", {}):
             initialization = stored["identity"]["initialization"]
             identity["initialization"] = initialization
     if initialization is not None:
         identity["model_config"]["pretrained"] = False
-    checkpoint = None
     if args.resume:
-        checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False)
         if checkpoint.get("identity") != identity:
             raise ValueError("Resume identity differs: dataset, source, model, seed or training configuration changed")
         if checkpoint.get("model_contract") != MODEL_CONTRACT:
@@ -315,6 +362,7 @@ def main(argv=None) -> int:
         torch.set_rng_state(checkpoint["rng_torch"])
         if device.type == "mps":
             torch.mps.set_rng_state(checkpoint["rng_mps"])
+    diagnostic_updates = epoch * math.ceil(len(train_data) / args.batch_size) + math.ceil(batch_offset / args.batch_size)
     model.configure_phase(epoch, args.warmup_epochs)
     run.mkdir(parents=True, exist_ok=True)
     config = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
@@ -371,7 +419,8 @@ def main(argv=None) -> int:
     handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
 
     def expired():
-        return stopped or elapsed() >= args.max_seconds
+        return (stopped or elapsed() >= args.max_seconds or
+                (args.stop_after_epochs is not None and epoch >= args.stop_after_epochs))
 
     def save(name="latest.pt"):
         nonlocal last_saved
@@ -381,7 +430,7 @@ def main(argv=None) -> int:
                  "parameter_metadata": model.parameter_metadata(),
                  "trainable_parameters": [name for name, p in model.named_parameters() if p.requires_grad],
                  "epoch": epoch, "completed_epochs": epoch, "batch_offset": batch_offset,
-                 "best_eval_mse": best, "train_sum": train_sum, "train_count": train_count,
+                 "best_eval_mse": best, "train_sum": train_sum, "train_count": train_count, "optimizer_updates": diagnostic_updates,
                  "epoch_elapsed": epoch_elapsed + time.monotonic() - epoch_started,
                  "cumulative_wall_seconds": elapsed(), "rng_python": random.getstate(),
                  "rng_numpy": np.random.get_state(), "rng_torch": torch.get_rng_state(),
@@ -414,7 +463,7 @@ def main(argv=None) -> int:
         write_status()
         if mirror:
             mirror.enqueue(target, metadata=tuple(run / item for item in
-                ("config.json", "manifest.json", "metrics.jsonl", "heartbeat.json", "experiment.json")))
+                ("config.json", "manifest.json", "metrics.jsonl", "heartbeat.json", "experiment.json", "memory-diagnostics.jsonl")))
         last_saved = time.monotonic()
 
     def tensors(dataset, ids):
@@ -442,6 +491,7 @@ def main(argv=None) -> int:
             if current_hashes != manifest_hashes or (args.dataset_plan and
                     hashlib.sha256(args.dataset_plan.read_bytes()).hexdigest() != identity["dataset_plan"]["sha256"]):
                 raise ValueError("Dataset identity changed during training")
+            memory_diagnostic("epoch_start")
             model.train()
             phase = model.configure_phase(epoch, args.warmup_epochs)
             trainable = model.parameter_metadata()["trainable_parameters"]
@@ -458,15 +508,26 @@ def main(argv=None) -> int:
                 with precision_context(args.precision, device.type):
                     loss = nn.functional.mse_loss(model(images, states).float(), targets.float())
                 value = loss.item()
+                if session_updates == 0:
+                    memory_diagnostic("first_forward")
                 if not math.isfinite(value):
                     raise ValueError("Nonfinite training loss before optimizer update")
                 loss.backward()
+                if session_updates == 0:
+                    memory_diagnostic("first_backward")
                 # error_if_nonfinite checks the un-clipped total gradient norm before step.
                 nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip, error_if_nonfinite=True)
                 optimizer.step()
                 train_sum += value * targets.numel()
                 train_count += targets.numel()
                 batch_offset += len(ids)
+                diagnostic_updates += 1
+                session_updates += 1
+                diagnostic_batch_offset = batch_offset
+                if session_updates <= 20:
+                    memory_diagnostic("after_update")
+                elif time.monotonic() - last_diagnostic >= 30:
+                    memory_diagnostic("training_interval")
                 if guard:
                     guard.check(mps=torch.mps if device.type == "mps" else None)
                 with status_lock:
@@ -475,6 +536,7 @@ def main(argv=None) -> int:
                     save()
             if batch_offset < len(order) or expired():
                 break
+            memory_diagnostic("validation_start")
             model.eval()
             total, count = 0.0, 0
             source_evaluations = {}
@@ -495,12 +557,15 @@ def main(argv=None) -> int:
                             raise ValueError("Nonfinite validation loss")
                         source_total += value
                         source_count += targets.numel()
+                        if time.monotonic() - last_diagnostic >= 30:
+                            memory_diagnostic("validation_interval")
                     total += source_total
                     count += source_count
                     if source_count:
                         source_evaluations[source_name] = {"mse": source_total / source_count, "samples": source_count // 9}
             if count != len(val_data) * 9:
                 break
+            memory_diagnostic("validation_end")
             evaluation = total / count
             duration = epoch_elapsed + time.monotonic() - epoch_started
             metric = {"epoch": epoch + 1, "train_mse": train_sum / train_count, "eval_mse": evaluation,
@@ -517,18 +582,21 @@ def main(argv=None) -> int:
                 stream.flush()
                 os.fsync(stream.fileno())
             epoch += 1
+            diagnostic_epoch, diagnostic_batch_offset = epoch, 0
             batch_offset, train_sum, train_count, epoch_elapsed = 0, 0.0, 0, 0.0
             epoch_started = time.monotonic()
             with status_lock:
                 status.update(completed_epochs=epoch, batch_offset=0, best_eval_mse=min(best, evaluation))
             improved = evaluation < best
             best = min(best, evaluation)
+            memory_diagnostic("epoch_end")
             if improved:
                 save("best.pt")
             save()
             print(json.dumps(metric), flush=True)
         with status_lock:
-            status["status"] = "complete" if epoch == args.epochs else ("interrupted" if stopped else "time_budget")
+            status["status"] = ("complete" if epoch == args.epochs else ("interrupted" if stopped else
+                                ("epoch_budget" if args.stop_after_epochs is not None and epoch >= args.stop_after_epochs else "time_budget")))
         save()
         return 0 if epoch == args.epochs else 2
     except BaseException as error:

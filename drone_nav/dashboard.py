@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 MAX_BYTES = 2_000_000
 METRIC_KEYS = ('epoch', 'train_mse', 'eval_mse', 'best_eval_mse', 'epoch_seconds',
                'samples_per_second', 'cumulative_wall_seconds')
-TERMINAL = {'complete', 'failed', 'interrupted', 'timed_out', 'time_budget'}
+TERMINAL = {'complete', 'failed', 'interrupted', 'timed_out', 'time_budget', 'memory_guard', 'epoch_budget'}
 PLANNER_CONTRACT = 'mobilenetv3large224-state13-world-waypoints3-v1'
 
 

@@ -67,3 +67,43 @@ def test_reduced_baseline_swap_and_sampling_maxima_are_allowed():
 def test_incomplete_observations_fail_closed(parser, text):
     with pytest.raises(MemoryGuardError):
         parser(text)
+
+
+def test_explicit_larger_compressor_allowance_preserves_original_baseline():
+    sample = healthy()
+    original = dict(sample)
+    guard = MemoryGuard(snapshot_fn=lambda: dict(sample), max_compressor_growth_bytes=12 * GIB)
+    sample['compressor_bytes'] = 9 * GIB  # 8 GiB growth is explicitly allowed.
+    guard.check(force=True)
+    resumed = MemoryGuard(snapshot_fn=lambda: dict(sample), max_compressor_growth_bytes=12 * GIB,
+                          baseline=guard.report()['baseline'])
+    assert resumed.baseline == original and resumed.report()['baseline_restored'] is True
+    sample['compressor_bytes'] = 14 * GIB
+    with pytest.raises(MemoryGuardError, match='compressor growth'):
+        resumed.check(force=True)
+
+
+@pytest.mark.parametrize('change,reason', [
+    ({'swapouts': 5740473}, 'swapouts increased'),
+    ({'swap_used_bytes': 1138 * 1024 ** 2}, 'swap usage increased'),
+    ({'pressure_free_percent': 10}, 'health below threshold'),
+    ({'nonreclaimable_bytes': 53 * GIB}, 'OS reserve'),
+])
+def test_larger_compressor_allowance_never_relaxes_other_guards(change, reason):
+    sample = healthy()
+    guard = MemoryGuard(snapshot_fn=lambda: dict(sample), max_compressor_growth_bytes=12 * GIB)
+    sample.update(compressor_bytes=9 * GIB, **change)
+    with pytest.raises(MemoryGuardError, match=reason):
+        guard.check(force=True)
+
+
+@pytest.mark.parametrize('change,reason', [
+    ({'swapouts': 0}, 'counter reset'),
+    ({'physical_bytes': 128 * GIB}, 'physical memory differs'),
+    ({'observed_monotonic': 99}, 'monotonic clock reset'),
+])
+def test_original_baseline_restore_rejects_host_or_counter_reset(change, reason):
+    baseline = healthy(observed_monotonic=100)
+    current = {**baseline, **change}
+    with pytest.raises(MemoryGuardError, match=reason):
+        MemoryGuard(snapshot_fn=lambda: dict(current), baseline=baseline)

@@ -51,6 +51,13 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(set(result['evaluations']['evaluation']), {'normal', 'blank', 'shuffle'})
         self.assertNotIn('/secret', json.dumps(result))
 
+    def test_guarded_and_bounded_stops_are_not_reported_as_activity(self):
+        for status in ('memory_guard', 'epoch_budget'):
+            self.write('experiment.json', {'status': status, 'error': '/secret/local/path'})
+            result = snapshot(self.root)['runs'][0]
+            self.assertEqual(result['status'], status)
+            self.assertNotIn('/secret', json.dumps(result))
+
     def test_planner_distance_is_3d_rmse_not_accuracy(self):
         self.write('experiment.json', {'status': 'running', 'model_contract': PLANNER_CONTRACT,
                                       'completed_epochs': 2, 'requested_epochs': 100})

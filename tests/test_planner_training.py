@@ -323,3 +323,106 @@ def test_explicit_expert_exclusion_audits_actual_counts_and_guards_resume(setup,
     unfiltered = [item for item in argv if item != "--exclude-failed-experts"]
     with pytest.raises(ValueError, match="Resume identity differs"):
         training.main(unfiltered + ["--resume", str(run / "latest.pt")])
+
+
+def test_operational_epoch_stop_and_extended_time_resume_keep_identity_and_trajectory(setup, tmp_path):
+    full, bounded = tmp_path / 'full', tmp_path / 'bounded'
+    assert training.main(arguments(setup, full)) == 0
+    assert training.main(arguments(setup, bounded) + ['--stop-after-epochs', '1', '--max-seconds', '30']) == 2
+    stopped = read(bounded)
+    assert stopped['epoch'] == 1 and stopped['batch_offset'] == 0
+    assert stopped['identity']['epochs'] == 2
+    assert 'stop_after_epochs' not in stopped['identity'] and 'max_seconds' not in stopped['identity']
+    assert 'max_compressor_growth_gib' not in stopped['identity']
+    status = json.loads((bounded / 'experiment.json').read_text())
+    assert status['status'] == 'epoch_budget' and status['requested_epochs'] == 2
+    assert training.main(arguments(setup, bounded) + ['--resume', str(bounded / 'latest.pt')]) == 0
+    final = read(bounded)
+    assert final['identity'] == stopped['identity']
+    assert final['cumulative_wall_seconds'] >= stopped['cumulative_wall_seconds']
+    assert final['optimizer_updates'] == 4
+    for key, value in read(full)['model'].items():
+        assert torch.equal(value, final['model'][key])
+    diagnostics = [json.loads(line) for line in (bounded / 'memory-diagnostics.jsonl').read_text().splitlines()]
+    stages = {row['stage'] for row in diagnostics}
+    assert {'after_cache_load', 'first_forward', 'first_backward', 'after_update',
+            'epoch_start', 'validation_start', 'validation_end', 'epoch_end'} <= stages
+    assert [row['optimizer_updates'] for row in diagnostics if row['stage'] == 'after_update'] == [1, 2, 3, 4]
+
+
+def test_compressor_policy_and_original_baseline_restore_before_cache(setup, tmp_path, monkeypatch):
+    from drone_nav.memory_guard import GIB, MemoryGuard, MemoryGuardError
+    from drone_nav import planner_data
+    sample = healthy_memory()
+    baseline = dict(sample)
+    created = []
+    def guard(**kwargs):
+        value = MemoryGuard(snapshot_fn=lambda: dict(sample), **kwargs)
+        created.append(value)
+        return value
+    monkeypatch.setattr(training, 'MemoryGuard', guard)
+    original_step = torch.optim.AdamW.step
+    def compress(optimizer, *args, **kwargs):
+        result = original_step(optimizer, *args, **kwargs)
+        sample['compressor_bytes'] = 9 * GIB
+        return result
+    run = tmp_path / 'calibrated'
+    argv = arguments(setup, run) + ['--data-residency', 'ram', '--max-compressor-growth-gib', '12']
+    with patch.object(torch.optim.AdamW, 'step', compress):
+        assert training.main(argv + ['--stop-after-epochs', '1']) == 2
+    checkpoint = read(run)
+    assert checkpoint['identity']['max_compressor_growth_gib'] == 12
+    assert checkpoint['memory']['baseline'] == baseline
+    assert training.main(argv + ['--resume', str(run / 'latest.pt')]) == 0
+    assert created[-1].baseline == baseline and created[-1].baseline_restored
+    assert read(run)['memory']['baseline'] == baseline
+    with pytest.raises(ValueError, match='Resume identity differs'):
+        training.main(argv + ['--resume', str(run / 'latest.pt'), '--max-compressor-growth-gib', '13'])
+    sample['compressor_bytes'] = 14 * GIB
+    def forbidden_cache(*args, **kwargs):
+        pytest.fail('Cache loading started before restored baseline check')
+    monkeypatch.setattr(planner_data, 'ResidentPlannerDataset', forbidden_cache)
+    with pytest.raises(MemoryGuardError, match='compressor growth'):
+        training.main(argv + ['--resume', str(run / 'latest.pt')])
+
+
+@pytest.mark.parametrize('extra', [
+    ['--max-compressor-growth-gib', '0'], ['--max-compressor-growth-gib', '17'],
+    ['--max-compressor-growth-gib', 'nan'], ['--max-compressor-growth-gib', 'inf'],
+    ['--stop-after-epochs', '0'], ['--stop-after-epochs', '3'],
+])
+def test_calibration_cli_rejects_invalid_limits(setup, tmp_path, extra):
+    with pytest.raises(SystemExit):
+        training.main(arguments(setup, tmp_path / 'invalid') + extra)
+
+
+def test_periodic_memory_diagnostics_trace_plateau_without_per_batch_records(setup, tmp_path, monkeypatch):
+    train_manifest = json.loads(setup[0].read_text())
+    source = train_manifest['episodes'][0]
+    train_manifest['episodes'] = [{**source, 'seed': seed, 'scene_id': f'grove:{seed}'} for seed in range(8)]
+    train_manifest['n'] = 32
+    setup[0].write_text(json.dumps(train_manifest))
+    clock = {'now': 0., 'updates': 0}
+    monkeypatch.setattr(training.time, 'monotonic', lambda: clock['now'])
+    original_step = torch.optim.AdamW.step
+    def step(optimizer, *args, **kwargs):
+        result = original_step(optimizer, *args, **kwargs)
+        clock['updates'] += 1
+        if clock['updates'] > 20:
+            clock['now'] += 3
+        return result
+    monkeypatch.setattr(torch.optim.AdamW, 'step', step)
+    original_forward = TinyPlanner.forward
+    def forward(model, *args, **kwargs):
+        result = original_forward(model, *args, **kwargs)
+        if not model.training:
+            clock['now'] += 7.5
+        return result
+    monkeypatch.setattr(TinyPlanner, 'forward', forward)
+    run = tmp_path / 'periodic-diagnostics'
+    assert training.main(arguments(setup, run) + ['--epochs', '1', '--batch-size', '1']) == 0
+    rows = [json.loads(line) for line in (run / 'memory-diagnostics.jsonl').read_text().splitlines()]
+    assert len([row for row in rows if row['stage'] == 'after_update']) == 20
+    intervals = [row for row in rows if row['stage'] == 'training_interval']
+    assert [row['optimizer_updates'] for row in intervals] == [30]
+    assert len([row for row in rows if row['stage'] == 'validation_interval']) == 1

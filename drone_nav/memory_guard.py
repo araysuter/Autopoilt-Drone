@@ -7,6 +7,7 @@ physical memory. Existing swap is recorded; any new swap activity stops a run.
 from __future__ import annotations
 
 import os
+import copy
 import platform
 import re
 import resource
@@ -75,14 +76,16 @@ def macos_memory_snapshot() -> dict:
 class MemoryGuard:
     """Sample VM/swap regularly and retain observed maxima, with no fallback."""
     def __init__(self, *, reserve_bytes=12 * GIB, min_pressure_percent=15,
-                 max_compressor_growth_bytes=GIB, interval_seconds=5, snapshot_fn=None):
+                 max_compressor_growth_bytes=GIB, interval_seconds=5, snapshot_fn=None, baseline=None):
         self.snapshot_fn = snapshot_fn or macos_memory_snapshot
         self.reserve_bytes = int(reserve_bytes)
         self.min_pressure_percent = min_pressure_percent
         self.max_compressor_growth_bytes = int(max_compressor_growth_bytes)
         self.interval_seconds = interval_seconds
-        self.baseline = self.snapshot_fn()
-        self.latest = self.baseline
+        current = self.snapshot_fn()
+        self.baseline = copy.deepcopy(current if baseline is None else baseline)
+        self.baseline_restored = baseline is not None
+        self.latest = current
         self.last_check = time.monotonic()
         self.maxima = {}
         self.samples = 0
@@ -90,6 +93,13 @@ class MemoryGuard:
 
     def _validate(self, sample):
         reasons = []
+        if sample["physical_bytes"] != self.baseline["physical_bytes"]:
+            reasons.append("physical memory differs from the original memory baseline")
+        if sample["swapouts"] < self.baseline["swapouts"]:
+            reasons.append("swapouts counter reset since the original memory baseline")
+        if (sample.get("observed_monotonic") is not None and self.baseline.get("observed_monotonic") is not None
+                and sample["observed_monotonic"] < self.baseline["observed_monotonic"]):
+            reasons.append("monotonic clock reset since the original memory baseline")
         if sample["swapouts"] > self.baseline["swapouts"]:
             reasons.append("vm_stat swapouts increased")
         if sample["swap_used_bytes"] > self.baseline["swap_used_bytes"]:
@@ -130,7 +140,7 @@ class MemoryGuard:
 
     def report(self):
         return {"baseline": self.baseline, "latest": self.latest, "observed_maxima": self.maxima,
-                "samples": self.samples, "reserve_bytes": self.reserve_bytes,
+                "samples": self.samples, "reserve_bytes": self.reserve_bytes, "baseline_restored": self.baseline_restored,
                 "min_pressure_percent": self.min_pressure_percent,
                 "max_compressor_growth_bytes": self.max_compressor_growth_bytes,
                 "note": "Sampled maxima are not guaranteed instantaneous peaks. Existing swap is allowed; any growth stops the run."}
