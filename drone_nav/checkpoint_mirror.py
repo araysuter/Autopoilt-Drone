@@ -88,8 +88,77 @@ def _exclusive_publish(temporary: Path, destination: Path) -> str:
     rename.argtypes, rename.restype = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint], ctypes.c_int
     if rename(os.fsencode(temporary), os.fsencode(destination), 0x00000004) != 0:
         error = ctypes.get_errno()
+        import errno
+        if error in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+            return _owned_exclusive_publish(temporary, destination)
         raise OSError(error, os.strerror(error), str(destination))
     return "darwin_rename_exclusive"
+
+
+def _receipt_path(destination: Path, expected: str) -> Path:
+    return destination.with_name(f".immutable-publishing-{destination.name}-{expected}.json")
+
+
+def _owned_receipt(destination: Path, expected: str) -> dict | None:
+    receipt = _receipt_path(destination, expected)
+    if receipt.is_symlink() or not receipt.is_file() or destination.is_symlink() or not destination.is_file():
+        return None
+    value = json.loads(receipt.read_text())
+    stat = destination.stat()
+    if (value.get("schema") != "immutable-owned-publish-v1" or value.get("sha256") != expected
+            or value.get("device") != stat.st_dev or value.get("inode") != stat.st_ino
+            or type(value.get("bytes")) is not int or not 0 <= stat.st_size <= value["bytes"]):
+        return None
+    return value
+
+
+def _owned_exclusive_publish(temporary: Path, destination: Path) -> str:
+    """SMB fallback: exclusive creation and receipt-bound unfinished ownership.
+
+    Version readers must verify both expected checkpoint hashes. The mirror
+    only acknowledges after full readback, so incomplete owned files never
+    constitute a committed version. Unowned files are never replaced/edited.
+    """
+    import errno
+    expected, size = _digest(temporary), temporary.stat().st_size
+    receipt = _receipt_path(destination, expected)
+    existing = destination.exists() or destination.is_symlink()
+    if existing:
+        ownership = _owned_receipt(destination, expected)
+        if ownership is None or ownership["bytes"] != size:
+            raise FileExistsError(errno.EEXIST, "Existing immutable destination is not this owned unfinished file", str(destination))
+        descriptor = os.open(destination, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+        stat = os.fstat(descriptor)
+        if stat.st_dev != ownership["device"] or stat.st_ino != ownership["inode"]:
+            os.close(descriptor)
+            raise ValueError("Owned immutable destination identity changed; refusing overwrite")
+    else:
+        # O_EXCL is the atomic no-clobber mechanism supported by SMB. A crash
+        # between creation and the durable receipt leaves an unowned empty file
+        # which fails closed on retry; it is never guessed to be ours.
+        descriptor = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        stat = os.fstat(descriptor)
+        ownership = {"schema": "immutable-owned-publish-v1", "sha256": expected, "bytes": size,
+                     "device": stat.st_dev, "inode": stat.st_ino}
+        try:
+            with receipt.open("x") as stream:
+                json.dump(ownership, stream, allow_nan=False)
+                stream.flush(); os.fsync(stream.fileno())
+        except BaseException:
+            os.close(descriptor)
+            raise
+    with temporary.open("rb") as inp, os.fdopen(descriptor, "r+b") as out:
+        while block := out.read(1024 * 1024):
+            if inp.read(len(block)) != block:
+                raise ValueError("Owned immutable destination prefix differs; refusing overwrite")
+        for block in iter(lambda: inp.read(1024 * 1024), b""):
+            out.write(block)
+        out.flush(); os.fsync(out.fileno())
+    if _digest(destination) != expected:
+        raise ValueError("Owned immutable destination full readback SHA256 differs")
+    receipt.unlink()
+    temporary.unlink()
+    return "exclusive_create_owned_resume" if existing else "exclusive_create_owned_receipt"
 
 
 def _immutable_copy(root: Path, destination: Path, source: Path | bytes, expected: str) -> dict:
@@ -97,10 +166,15 @@ def _immutable_copy(root: Path, destination: Path, source: Path | bytes, expecte
     _mounted(root)
     if destination.is_symlink():
         raise ValueError("Immutable NAS destination must not be a symlink")
+    owned_unfinished = False
     if destination.exists():
-        if not destination.is_file() or _digest(destination) != expected:
+        if not destination.is_file():
             raise ValueError("Immutable NAS destination has conflicting bytes; refusing overwrite")
-        return {"status": "identical_existing", "resumed_bytes": 0, "sha256": expected}
+        if _digest(destination) == expected:
+            return {"status": "identical_existing", "resumed_bytes": 0, "sha256": expected}
+        owned_unfinished = _owned_receipt(destination, expected) is not None
+        if not owned_unfinished:
+            raise ValueError("Immutable NAS destination has conflicting bytes; refusing overwrite")
     partial = destination.with_name(f".immutable-{destination.name}-{expected}.partial")
     if partial.is_symlink():
         raise ValueError("Immutable NAS partial must not be a symlink")
@@ -123,7 +197,7 @@ def _immutable_copy(root: Path, destination: Path, source: Path | bytes, expecte
         raise ValueError("Immutable NAS completed partial SHA256 differs")
     _mounted(root)
     try:
-        method = _exclusive_publish(partial, destination)
+        method = _owned_exclusive_publish(partial, destination) if owned_unfinished else _exclusive_publish(partial, destination)
     except FileExistsError:
         if destination.is_symlink() or _digest(destination) != expected:
             raise ValueError("Immutable NAS destination appeared with conflicting bytes; refusing overwrite")

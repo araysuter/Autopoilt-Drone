@@ -89,6 +89,71 @@ def test_immutable_manager_persists_mode_and_failed_conflicts_cannot_resume_muta
         CheckpointMirror(run, nas)
 
 
+def owned_receipt(destination, content):
+    expected = hashlib.sha256(content).hexdigest()
+    stat = destination.stat()
+    receipt = mirror_module._receipt_path(destination, expected)
+    with receipt.open("x") as stream:
+        json.dump({"schema": "immutable-owned-publish-v1", "sha256": expected, "bytes": len(content),
+                   "device": stat.st_dev, "inode": stat.st_ino}, stream)
+        stream.flush(); os.fsync(stream.fileno())
+    return expected, receipt
+
+
+def test_SMB_exclusive_create_fallback_and_owned_interrupted_copy_resume(paths, workers, monkeypatch):
+    run, nas = paths
+    content = b"SMB-archive-state" * 100000
+    source = run / "source.pt"; source.write_bytes(content)
+    expected = hashlib.sha256(content).hexdigest()
+    monkeypatch.setattr(mirror_module, "_exclusive_publish", mirror_module._owned_exclusive_publish)
+    first = nas / "first.pt"
+    result = mirror_module._immutable_copy(nas, first, source, expected)
+    assert result["publication"] == "exclusive_create_owned_receipt"
+    assert first.read_bytes() == content
+    assert not mirror_module._receipt_path(first, expected).exists()
+    interrupted = nas / "interrupted.pt"
+    interrupted.touch()
+    _, receipt = owned_receipt(interrupted, content)
+    with interrupted.open("r+b") as stream:
+        stream.write(content[:500000]); stream.flush(); os.fsync(stream.fileno())
+    resumed = mirror_module._immutable_copy(nas, interrupted, source, expected)
+    assert resumed["publication"] == "exclusive_create_owned_resume"
+    assert interrupted.read_bytes() == content and not receipt.exists()
+
+
+def test_SMB_unowned_crash_gap_conflicts_and_wrong_owned_prefix_fail_closed(paths, workers, monkeypatch):
+    run, nas = paths
+    content = b"checkpoint-new-state"
+    expected = hashlib.sha256(content).hexdigest()
+    source = run / "source.pt"; source.write_bytes(content)
+    monkeypatch.setattr(mirror_module, "_exclusive_publish", mirror_module._owned_exclusive_publish)
+    # Simulates interruption after O_EXCL creation but before the ownership
+    # receipt became durable. An empty file is never guessed to be ours.
+    unowned = nas / "unowned.pt"; unowned.touch()
+    with pytest.raises(ValueError, match="conflicting bytes"):
+        mirror_module._immutable_copy(nas, unowned, source, expected)
+    assert unowned.read_bytes() == b""
+    wrong = nas / "wrong-prefix.pt"; wrong.touch(); _, receipt = owned_receipt(wrong, content)
+    wrong.write_bytes(b"foreign-prefix")
+    with pytest.raises(ValueError, match="Owned immutable destination prefix differs"):
+        mirror_module._immutable_copy(nas, wrong, source, expected)
+    assert wrong.read_bytes() == b"foreign-prefix" and receipt.exists()
+    replaced = nas / "replaced-inode.pt"; replaced.touch(); owned_receipt(replaced, content)
+    replacement = nas / "other-file"; replacement.write_bytes(b"archived-history")
+    os.replace(replacement, replaced)
+    with pytest.raises(ValueError, match="conflicting bytes"):
+        mirror_module._immutable_copy(nas, replaced, source, expected)
+    assert replaced.read_bytes() == b"archived-history"
+
+
+def test_SMB_exclusive_creator_refuses_racing_unowned_destination(tmp_path):
+    temporary, target = tmp_path / "complete.partial", tmp_path / "epoch.pt"
+    temporary.write_bytes(b"new-state"); target.write_bytes(b"immutable-history")
+    with pytest.raises(FileExistsError):
+        mirror_module._owned_exclusive_publish(temporary, target)
+    assert target.read_bytes() == b"immutable-history" and temporary.read_bytes() == b"new-state"
+
+
 @pytest.mark.skipif(os.sys.platform != "darwin", reason="Mac-specific atomic exclusive rename fallback")
 def test_mac_exclusive_rename_fallback_does_not_assume_NAS_hard_links(tmp_path, monkeypatch):
     import errno
@@ -103,6 +168,29 @@ def test_mac_exclusive_rename_fallback_does_not_assume_NAS_hard_links(tmp_path, 
     with pytest.raises(FileExistsError):
         mirror_module._exclusive_publish(source, target)
     assert target.read_bytes() == b"verified-complete" and source.read_bytes() == b"different"
+
+
+@pytest.mark.skipif(os.sys.platform != "darwin", reason="Mac SMB reports both publication primitives unsupported")
+def test_mac_SMB_unsupported_link_and_exclusive_rename_select_owned_creation(tmp_path, monkeypatch):
+    import ctypes
+    import errno
+    from types import SimpleNamespace
+    class UnsupportedRename:
+        def __call__(self, *args):
+            return -1
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(renamex_np=UnsupportedRename()))
+    monkeypatch.setattr(ctypes, "get_errno", lambda: errno.EOPNOTSUPP)
+    def no_hard_links(*args):
+        raise OSError(errno.EOPNOTSUPP, "SMB hard links unsupported")
+    monkeypatch.setattr(mirror_module.os, "link", no_hard_links)
+    source, target = tmp_path / "verified.partial", tmp_path / "epoch.pt"
+    source.write_bytes(b"complete-owned-SMB-checkpoint")
+    assert mirror_module._exclusive_publish(source, target) == "exclusive_create_owned_receipt"
+    assert target.read_bytes() == b"complete-owned-SMB-checkpoint" and not source.exists()
+    source.write_bytes(b"conflict")
+    with pytest.raises(FileExistsError):
+        mirror_module._exclusive_publish(source, target)
+    assert target.read_bytes() == b"complete-owned-SMB-checkpoint"
 
 
 def eventually(predicate, seconds=3):
