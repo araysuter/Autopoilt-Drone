@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from urllib.request import urlopen, Request
 from http.server import ThreadingHTTPServer
 
-from drone_nav.dashboard import handler_for, read_record, safe_file, snapshot, main, validate_host, PLANNER_CONTRACT
+from drone_nav.dashboard import HTML, handler_for, read_record, safe_file, snapshot, main, validate_host, PLANNER_CONTRACT
 
 
 class DashboardTests(unittest.TestCase):
@@ -98,6 +98,60 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(run['flight_evaluation_role'], 'development')
         self.write('evaluation.json', dict(report, model_contract=PLANNER_CONTRACT))
         self.assertIsNone(snapshot(self.root)['runs'][0]['flight_scores'])
+
+    def test_candidate_comparisons_keep_only_valid_rates_and_do_not_replace_flight_cards(self):
+        self.write('experiment.json', {'model_contract': PLANNER_CONTRACT})
+        normal = {'success': .5, 'collision': .25, 'completed_episodes': 4}
+        self.write('evaluation.json', {'model_contract': PLANNER_CONTRACT, 'status': 'complete',
+                   'evaluation_kind': 'simulator_learned_policy_replay', 'summary': {'normal': normal}})
+        row = {'name': 'parent', 'completed_episodes': 20, 'success': .75,
+               'collision': .15, 'out_of_bounds': .1, 'timeout': 0,
+               'checkpoint': '/private/checkpoints/secret.pt', 'source': '<script>secret</script>'}
+        self.write('candidate-comparison.json', {'evaluations': [
+            {'evaluation_role': 'held_out', 'path': '/secret/heldout', 'candidates': [dict(row, name='edited')]},
+            {'evaluation_role': 'development', 'candidates': [dict(row, name='memory_reset'), row,
+                dict(row, name='memory'), dict(row, name='unknown/secret'),
+                dict(row, name=['parent']), dict(row, name='edited', completed_episodes=0)]}]})
+        run = snapshot(self.root)['runs'][0]
+        self.assertEqual(run['flight_scores'], normal)
+        groups = run['candidate_comparisons']
+        self.assertEqual([group['evaluation_role'] for group in groups], ['development', 'held_out'])
+        self.assertEqual([candidate['name'] for candidate in groups[0]['candidates']], ['parent', 'memory', 'memory_reset'])
+        self.assertEqual(groups[1]['candidates'][0]['name'], 'edited')
+        self.assertEqual(set(groups[0]['candidates'][0]), {'name', 'completed_episodes', 'success', 'collision', 'out_of_bounds', 'timeout'})
+        self.assertNotIn('secret', json.dumps(run))
+        self.assertNotIn('<script>', json.dumps(run))
+
+    def test_candidate_comparison_malformed_rows_are_ignored(self):
+        self.write('experiment.json', {'model_contract': PLANNER_CONTRACT})
+        row = {'name': 'memory', 'completed_episodes': 20, 'success': .75, 'collision': .15, 'out_of_bounds': .1}
+        invalid = [None, [], 'bad', dict(row, completed_episodes=True), dict(row, completed_episodes=.5),
+                   dict(row, completed_episodes=10 ** 400), dict(row, success=float('nan')),
+                   dict(row, success=float('inf')), dict(row, success=-.01), dict(row, collision=1.01),
+                   dict(row, out_of_bounds='0'), dict(row, timeout=float('nan')), dict(row, timeout=2)]
+        self.write('candidate-comparison.json', {'evaluations': [None, {},
+                   {'evaluation_role': ['development'], 'candidates': [row]},
+                   {'evaluation_role': '/secret', 'candidates': [row]},
+                   {'evaluation_role': 'development', 'candidates': invalid}]})
+        self.assertEqual(snapshot(self.root)['runs'][0]['candidate_comparisons'], [])
+        self.write('candidate-comparison.json', {'evaluations': {'development': [row]}})
+        self.assertEqual(snapshot(self.root)['runs'][0]['candidate_comparisons'], [])
+        # Timeout is optional; absent values remain absent in the public row.
+        self.write('candidate-comparison.json', {'evaluations': [{'evaluation_role': 'development', 'candidates': [row]}]})
+        self.assertEqual(snapshot(self.root)['runs'][0]['candidate_comparisons'][0]['candidates'], [row])
+
+    def test_candidate_comparison_rejects_external_file_and_has_static_table_columns(self):
+        self.write('experiment.json', {'model_contract': PLANNER_CONTRACT})
+        outside = Path(self.tmp.name) / 'private-comparison.json'
+        outside.write_text(json.dumps({'evaluations': [{'evaluation_role': 'held_out', 'candidates': [
+            {'name': 'parent', 'completed_episodes': 20, 'success': 1, 'collision': 0, 'out_of_bounds': 0}]}]}))
+        (self.root / 'candidate-comparison.json').symlink_to(outside)
+        self.assertEqual(snapshot(self.root)['runs'][0]['candidate_comparisons'], [])
+        self.assertIn('Development comparison', HTML)
+        self.assertIn('Fresh held-out comparison', HTML)
+        self.assertIn("['Candidate','Flights','Success','Collision','Out of bounds','Timeout']", HTML)
+        self.assertIn('comparisonTables(box,run.candidate_comparisons)', HTML)
+        self.assertNotIn('innerHTML', HTML)
 
     def test_traversal_and_external_symlinks_are_rejected(self):
         outside = Path(self.tmp.name) / 'secret.json'

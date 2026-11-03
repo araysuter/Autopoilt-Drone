@@ -17,6 +17,8 @@ TERMINAL = {'complete', 'failed', 'interrupted', 'timed_out', 'time_budget', 'me
 PLANNER_CONTRACT = 'mobilenetv3large224-state13-world-waypoints3-v1'
 TEMPORAL_CONTRACT = 'mobilenetv3large224-state13-context16-gru256-waypoints3-v1'
 PLANNER_CONTRACTS = {PLANNER_CONTRACT, TEMPORAL_CONTRACT}
+CANDIDATE_NAMES = ('parent', 'memory', 'edited', 'memory_reset')
+EVALUATION_ROLES = ('development', 'held_out')
 
 
 def planner_metrics(record, is_planner):
@@ -46,6 +48,42 @@ def flight_scores(report, is_planner):
     if count < 1 or int(count) != count or any(not 0 <= values.get(k, -1) <= 1 for k in ('success', 'collision')):
         return None
     return values
+
+
+def candidate_comparisons(report):
+    """Expose only named candidates and valid rates, never artifact locations."""
+    evaluations = report.get('evaluations', [])
+    if not isinstance(evaluations, list):
+        return []
+    groups = {role: {} for role in EVALUATION_ROLES}
+    required = ('completed_episodes', 'success', 'collision', 'out_of_bounds')
+    for evaluation in evaluations:
+        if not isinstance(evaluation, dict):
+            continue
+        role = evaluation.get('evaluation_role')
+        candidates = evaluation.get('candidates')
+        if not isinstance(role, str) or role not in groups or not isinstance(candidates, list):
+            continue
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            name = candidate.get('name')
+            if not isinstance(name, str) or name not in CANDIDATE_NAMES or name in groups[role]:
+                continue
+            values = numbers(candidate, required + ('timeout',))
+            if any(key not in values for key in required):
+                continue
+            count = values['completed_episodes']
+            if count < 1 or int(count) != count:
+                continue
+            if any(not 0 <= values[key] <= 1 for key in required[1:]):
+                continue
+            if 'timeout' in candidate and ('timeout' not in values or not 0 <= values['timeout'] <= 1):
+                continue
+            groups[role][name] = {'name': name, **values}
+    return [{'evaluation_role': role,
+             'candidates': [groups[role][name] for name in CANDIDATE_NAMES if name in groups[role]]}
+            for role in EVALUATION_ROLES if groups[role]]
 
 
 def safe_file(root: Path, relative: str) -> Path:
@@ -155,6 +193,7 @@ def snapshot(root: Path, now=None):
                      'is_waypoint_planner': is_planner, 'flight_scores': flights,
                      'flight_evaluation_role': flight_report.get('evaluation_role')
                          if flight_report.get('evaluation_role') in ('development', 'held_out') else 'unspecified',
+                     'candidate_comparisons': candidate_comparisons(read('candidate-comparison.json') or {}),
                      'phases': [{'name': p.get('name') if isinstance(p.get('name'), str) and p.get('name') in
                                  ('initial', 'warm', 'corrections', 'merge', 'final', 'evaluation',
                                   'warm-development', 'final-development') else 'stage',
@@ -191,6 +230,10 @@ function plot(parent,rows,keys,yLabel,log=false){
 }
 function card(parent,label,value){let c=el('div',undefined,parent);c.className='card';el('span',label,c);el('strong',value,c);return c}
 function legend(parent){let l=el('div',undefined,parent);l.className='legend';for(let name of ['Training','Validation']){let x=el('span',undefined,l);let dot=el('i',undefined,x);dot.className='dot '+(name==='Training'?'train':'validation');x.append(document.createTextNode(name))}}
+function comparisonTables(parent,groups){
+ const labels={parent:'Parent',memory:'Memory',edited:'Memory (edited)',memory_reset:'Memory reset'};
+ for(let group of groups||[]){el('h3',group.evaluation_role==='development'?'Development comparison':'Fresh held-out comparison',parent);let table=el('table',undefined,parent);table.style.width='100%';table.style.margin='12px 0 24px';let header=el('tr',undefined,el('thead',undefined,table));for(let label of ['Candidate','Flights','Success','Collision','Out of bounds','Timeout']){let th=el('th',label,header);th.scope='col';th.style.textAlign='left'}let body=el('tbody',undefined,table);for(let row of group.candidates){let tr=el('tr',undefined,body);el('td',labels[row.name],tr);el('td',fmt(row.completed_episodes),tr);for(let key of ['success','collision','out_of_bounds','timeout'])el('td',Number.isFinite(row[key])?fmt(row[key]*100)+'%':'—',tr)}}
+}
 function render(data){let main=document.getElementById('runs');main.replaceChildren();if(!data.runs.length)el('p','No run records found.',main);
  for(let run of data.runs){let box=el('section',undefined,main);el('h2',run.name,box);let p=el('p',run.status+' · updated '+fmt(run.updated_seconds_ago)+' seconds ago',box);p.className='muted';let last=run.metrics.at(-1)||{};let epoch=last.epoch??run.progress.completed_epochs??0;let total=run.progress.requested_epochs;let cards=el('div',undefined,box);cards.className='cards';card(cards,'Epoch',fmt(epoch)+(total?' / '+fmt(total):''));
  if(run.is_waypoint_planner){card(cards,'Training waypoint error',fmt(last.train_waypoint_rmse_cm)+' cm');card(cards,'Validation waypoint error',fmt(last.eval_waypoint_rmse_cm)+' cm')}else{card(cards,'Training loss',fmt(last.train_mse));card(cards,'Validation loss',fmt(last.eval_mse))}
@@ -199,6 +242,7 @@ function render(data){let main=document.getElementById('runs');main.replaceChild
  if(run.is_waypoint_planner){el('h3','Waypoint error',box);legend(box);plot(box,run.metrics,['train_waypoint_rmse_cm','eval_waypoint_rmse_cm'],'3D waypoint RMSE (cm)');let note=el('p','Lower is better. This is the same loss expressed as a 3D distance: 100 × √(3 × MSE). It measures agreement with expert waypoints, not distance from an obstacle.',box);note.className='caption'}
  el('h3','Simulated flight results',box);let flight=run.flight_scores;let fc=el('div',undefined,box);fc.className='cards';for(let [label,key] of [['Success rate','success'],['Collision rate','collision']]){let c=card(fc,label,flight?fmt(flight[key]*100)+'%':'Not evaluated yet');if(flight){let b=el('div',undefined,c);b.className='flight-bar';let f=el('div',undefined,b);f.style.width=flight[key]*100+'%';if(key==='collision')f.style.background='#ff9b4a'}}
  let role=run.flight_evaluation_role==='development'?'development':run.flight_evaluation_role==='held_out'?'held-out':'evaluation';let fn=el('p',flight?'Measured on '+flight.completed_episodes+' completed '+role+' flights with the evaluated checkpoint. Success: higher is better. Collisions: lower is better. Other outcomes, such as timeouts, mean these rates need not sum to 100%.':'These rates require completed test flights with the learned model. They are not inferred from loss and are not available per epoch for this run.',box);fn.className='caption';
+ comparisonTables(box,run.candidate_comparisons);
  let details=el('details',undefined,box);el('summary','How to read these metrics',details);el('p','Training loss is collected while weights are updating; validation is measured after each epoch. Watch validation error as well as training error. Low waypoint error alone does not prove the drone can finish a flight. Simulator results do not certify real-world flight.',details);el('p',data.process_status,details);
  }}
 async function refresh(){try{let response=await fetch('/api/runs',{cache:'no-store'});if(!response.ok)throw Error();render(await response.json());document.getElementById('error').textContent=''}catch(e){document.getElementById('error').textContent='Refresh failed; displayed data may be stale.'}}
