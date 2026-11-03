@@ -161,7 +161,7 @@ for the candidate, and four failed for both. This candidate regressed and is
 not promoted. The private current-run dashboard publishes these actual
 development results; no reserved final-test courses were consumed.
 
-## Retention correction under preparation
+## Action-matched retention correction
 
 The first objective had a concrete coverage gap: all legacy anchor observations
 used zero action history with availability zero, while actual flights have
@@ -171,7 +171,7 @@ its changes on real flight histories. Actual validation DAgger parent drift was
 14.63 cm, much larger than the legacy-anchor 3.92 cm. This gap is a plausible
 mechanism, not proven to be the sole cause of the regression.
 
-The next bounded experiment will add action-matched retention from 29 existing
+The next bounded experiment adds action-matched retention from 29 existing
 successful original-policy flights: 10,313 observations across all 20 families.
 Their actual action history and contiguous observations will be preserved.
 All 10,313 finite observations can receive parent-prediction retention targets.
@@ -192,6 +192,67 @@ suggests; realized per-episode sampling counts must be recorded.
 The original planner remains selected. Do not continue the failed objective
 unchanged for 50 epochs or describe a longer memory as a demonstrated fix.
 
+The retention implementation and integrated checks passed, including 175 focused
+tests before the final SMB compatibility fix and 42 mirror/trainer checks after
+that fix. Actual Studio verification confirmed all 29 retained payloads alias
+existing arrays, all masks and splits remain unchanged, and epoch quotas are
+61,581 legacy anchors, 61,581 action-matched retention samples and 123,163 DAgger
+samples. No new image encoding or raw collection was needed.
+
+View SHA256:
+`8bbd8931ed661319b265dad8c70a907d9ed7a048dc3f2cfcdd186a8ccb6a338b`.
+Its canonical NAS/private-HF metadata release is
+`e1d9b69581d5f7ba226a34fda644e44e4fbb148c4520d82d05b935fc3a4210dd`
+under `datasets/views/action-matched-retention-001`: three files totaling 73,648
+bytes, all restored and verified. The original raw release is referenced rather
+than duplicated. This view was produced at `cbdb1d82`; the consumer's storage-only
+compatibility fix leaves its source-bound data files unchanged.
+
+The revised Studio MPS preflight again matched three updates plus NAS-restored
+two updates exactly against five uninterrupted updates. Initial trainable
+weights matched the first pilot's fingerprint, so the retention experiment starts
+from the same model initialization. The actual NAS probe verified an SMB-compatible
+exclusive-create protocol, conflicting-file preservation and owned-partial resume.
+The earlier unsupported exclusive-rename probe is preserved and made no GPU updates.
+
+The new pilot uses pinned source
+`19abd25746bddac31eb168e27abe58dbf5d56df9` in a separate checkout. It starts fresh
+from the original parent, with the same architecture, context, learning rate,
+batch size and 482 updates, and stops after one epoch for a matched flight test.
+Its outcome must be recorded before recommending further training.
+
+The revised pilot `studio-retention-001` completed one epoch in 248.63 seconds,
+with 482 updates and no new swap, then stopped. Ordinary NAS checkpoints and the
+immutable epoch version were verified. Candidate SHA256:
+`c7e8e95839d217d15bd765b3912cb4485dacf33d3a0680216c0dce8aa0018c12`.
+Validation teacher waypoint RMSE was 23.43 cm; parent drift on legacy anchors was
+4.44 cm and on actual-action DAgger windows was 13.80 cm. Retention-training drift
+was 4.42 cm. These distributions must not be conflated.
+
+| Policy, same 40 development courses | Successes | Collisions | Boundary exits | Timeouts |
+| --- | ---: | ---: | ---: | ---: |
+| Original planner, rechecked | 34/40 | 5 | 1 | 0 |
+| Action-matched retention pilot | 15/40 | 8 | 15 | 2 |
+
+All 80 flights completed in 505.37 seconds, with unchanged source/checkpoints and
+verified reports. The retention change did not improve navigation over the first
+pilot or the original. Neither memory candidate is promoted, and these results
+do not justify a 50- or 100-epoch run with the current objective.
+
+A separate diagnostic freezes eight parent-success/candidate-failure courses
+before evaluating shorter context and zeroed action history. It reuses normal
+flight records as controls. Because courses are selected for failure, its results
+are dependency diagnostics, not a new general success estimate or a promotion
+test. Final-test seeds remain unused.
+
+All 16 diagnostic flights completed in 108.03 seconds with unchanged source and
+checkpoint and no new swap. Shortening context to 16 observations rescued only
+650050 (sparse forest, timeout); zeroing command history rescued only 650054
+(mixed columns, collision). Each mode scored 1/8 on this failure-selected set;
+the normal candidate controls were 0/8 and parent controls 8/8 by construction.
+Neither is a broad remedy. The private dashboard retains the normal 40-course
+result; diagnostic rates do not replace it.
+
 The trainer has a 50-epoch ceiling and at most five additional completed epochs
 per invocation. Start with a bounded stage, then compare actual learned-policy
 flights against the unchanged parent on fixed development scenes. Select using
@@ -209,6 +270,7 @@ from the Studio to the mounted NAS and the existing private Hugging Face bucket,
 with hashes and completion markers. Collection and training use separate pinned
 source checkouts: collection/cache source
 `c9d2ab67f26a42e1ccee50f7ac76e2b9e3b48008`, training/evaluation source
-`788fa50ac864cb8b644ae2f74f2212d79cf5209c`. Later documentation commits do not
+`788fa50ac864cb8b644ae2f74f2212d79cf5209c` for the first pilot and
+`19abd25746bddac31eb168e27abe58dbf5d56df9` for retention. Later documentation commits do not
 change those running checkouts or exact-resume identities. The dashboard remains
 private and read-only.
