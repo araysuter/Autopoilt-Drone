@@ -220,7 +220,7 @@ def _checkpoint_reserved_seeds(saved):
         if not isinstance(value, dict):
             return
         for key, item in value.items():
-            if 'seed' in key and isinstance(item, (list, tuple)) and all(type(seed) is int for seed in item):
+            if isinstance(key, str) and 'seed' in key and isinstance(item, (list, tuple)) and all(type(seed) is int for seed in item):
                 values.update(item)
             elif isinstance(item, dict):
                 visit(item)

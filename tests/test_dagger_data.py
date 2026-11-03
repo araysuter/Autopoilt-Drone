@@ -311,3 +311,12 @@ def test_successful_teacher_recovery_uses_valid_suffix_endpoints(tmp_path):
     assert values['endpoint_masks'][start:episode['n']].all()
     assert episode['excluded_teacher_failure_rows'] == 0
     assert episode['endpoint_exclusion_reason'] is None
+
+
+def test_checkpoint_reservations_skip_integer_optimizer_state_keys():
+    checkpoint = {'train_scene_seeds': [100001, 100002],
+                  'optimizer': {'state': {0: {'step': 4, 'exp_avg': [1., 2.]},
+                                          7: {'step': 3}}, 'param_groups': [{'params': [0, 7]}]},
+                  'initialization': {'reserved_test_scene_seeds': [700000, 700119]},
+                  'identity': {'dataset_plan': {'validation_scene_seeds': [500010]}}}
+    assert data._checkpoint_reserved_seeds(checkpoint) == {100001, 100002, 700000, 700119, 500010}
