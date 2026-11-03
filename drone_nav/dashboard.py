@@ -13,8 +13,10 @@ from urllib.parse import urlsplit
 MAX_BYTES = 2_000_000
 METRIC_KEYS = ('epoch', 'train_mse', 'eval_mse', 'best_eval_mse', 'epoch_seconds',
                'samples_per_second', 'cumulative_wall_seconds')
-TERMINAL = {'complete', 'failed', 'interrupted', 'timed_out', 'time_budget', 'memory_guard', 'epoch_budget'}
+TERMINAL = {'complete', 'failed', 'interrupted', 'timed_out', 'time_budget', 'memory_guard', 'epoch_budget', 'update_budget'}
 PLANNER_CONTRACT = 'mobilenetv3large224-state13-world-waypoints3-v1'
+TEMPORAL_CONTRACT = 'mobilenetv3large224-state13-context16-gru256-waypoints3-v1'
+PLANNER_CONTRACTS = {PLANNER_CONTRACT, TEMPORAL_CONTRACT}
 
 
 def planner_metrics(record, is_planner):
@@ -30,7 +32,7 @@ def planner_metrics(record, is_planner):
 
 
 def flight_scores(report, is_planner):
-    if (not is_planner or report.get('model_contract') != PLANNER_CONTRACT
+    if (not is_planner or report.get('model_contract') not in PLANNER_CONTRACTS
             or report.get('status') != 'complete'
             or report.get('evaluation_kind') != 'simulator_learned_policy_replay'):
         return None
@@ -119,8 +121,10 @@ def snapshot(root: Path, now=None):
             return read_record(root, str(relative / name), lines)
         heartbeat, experiment = read('heartbeat.json') or {}, read('experiment.json') or {}
         metrics = read('metrics.jsonl', True) or []
-        is_planner = experiment.get('model_contract') == PLANNER_CONTRACT
-        flights = flight_scores(read('evaluation.json') or {}, is_planner)
+        is_planner = experiment.get('model_contract') in PLANNER_CONTRACTS
+        flight_report = read('evaluation.json') or {}
+        flights = flight_scores(flight_report, is_planner and
+                                flight_report.get('model_contract') == experiment.get('model_contract'))
         evaluations = {}
         for name in ('evaluation.json', 'warm-development.json', 'final-development.json'):
             result = read(name) or {}

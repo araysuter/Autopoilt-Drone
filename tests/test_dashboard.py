@@ -52,7 +52,7 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn('/secret', json.dumps(result))
 
     def test_guarded_and_bounded_stops_are_not_reported_as_activity(self):
-        for status in ('memory_guard', 'epoch_budget'):
+        for status in ('memory_guard', 'epoch_budget', 'update_budget'):
             self.write('experiment.json', {'status': status, 'error': '/secret/local/path'})
             result = snapshot(self.root)['runs'][0]
             self.assertEqual(result['status'], status)
@@ -83,6 +83,20 @@ class DashboardTests(unittest.TestCase):
                         {'model_contract': 'legacy'}, {'summary': {'normal': {'success': 1, 'collision': 0, 'completed_episodes': 0}}}):
             self.write('evaluation.json', dict(report, **changes))
             self.assertIsNone(snapshot(self.root)['runs'][0]['flight_scores'])
+
+    def test_temporal_scores_use_same_units_and_matching_contract(self):
+        from drone_nav.dashboard import TEMPORAL_CONTRACT
+        self.write('experiment.json', {'model_contract': TEMPORAL_CONTRACT})
+        (self.root / 'metrics.jsonl').write_text('{"epoch": 1, "eval_mse": 0.0012}\n')
+        report = {'model_contract': TEMPORAL_CONTRACT, 'status': 'complete',
+                  'evaluation_kind': 'simulator_learned_policy_replay',
+                  'summary': {'normal': {'success': .5, 'collision': .25, 'completed_episodes': 4}}}
+        self.write('evaluation.json', report)
+        run = snapshot(self.root)['runs'][0]
+        self.assertAlmostEqual(run['metrics'][0]['eval_waypoint_rmse_cm'], 6)
+        self.assertEqual(run['flight_scores'], report['summary']['normal'])
+        self.write('evaluation.json', dict(report, model_contract=PLANNER_CONTRACT))
+        self.assertIsNone(snapshot(self.root)['runs'][0]['flight_scores'])
 
     def test_traversal_and_external_symlinks_are_rejected(self):
         outside = Path(self.tmp.name) / 'secret.json'
