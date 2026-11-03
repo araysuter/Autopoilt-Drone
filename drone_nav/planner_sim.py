@@ -9,12 +9,14 @@ from __future__ import annotations
 
 from io import BytesIO
 from copy import deepcopy
+from dataclasses import replace
 import numpy as np
 
 from .outdoor_env import OutdoorDroneEnv
 from .scenes import segment_clear
 from .scene_suite import (DIVERSE_SUITE, LEGACY_SUITE, DIVERSE_FAMILIES,
-                          generate_suite_scene, scene_appearance, scene_families)
+                          generate_suite_scene, scene_appearance, scene_families,
+                          scene_perturbation_settings)
 
 CONTRACT = 'mobilenetv3large224-state13-world-waypoints3-v1'
 IMAGE_SIZE = 224
@@ -60,12 +62,16 @@ class PlannerEnv(OutdoorDroneEnv):
     """
     def __init__(self, family='grove', max_steps=4800, jpeg_quality=85,
                  initial_position_jitter=.12, initial_yaw_jitter=.2,
-                 suite=LEGACY_SUITE):
+                 suite=LEGACY_SUITE, scene_perturbation=None):
         families = scene_families(suite)
         if suite == DIVERSE_SUITE and family == 'grove':
             family = families[0]
         if family not in families:
             raise ValueError(f'Unknown family {family!r} for {suite!r}')
+        scene_perturbation_settings(scene_perturbation)
+        if scene_perturbation is not None and suite != DIVERSE_SUITE:
+            raise ValueError('Scene perturbation requires diverse20-v1')
+        self.scene_perturbation = scene_perturbation
         self.suite = suite
         self.scene_version = suite
         super().__init__(family=family, max_steps=max_steps, jpeg_quality=jpeg_quality,
@@ -98,6 +104,8 @@ class PlannerEnv(OutdoorDroneEnv):
     def reset(self, seed=None, family=None):
         self.camera_renders = 0
         self._frame = None
+        self._expert_recovery_route = None
+        self._expert_recovery_scene = None
         # The parent builds only scene geometry and renders once through our
         # camera override. Its legacy four-frame observation is never returned.
         if self.suite == LEGACY_SUITE:
@@ -110,7 +118,7 @@ class PlannerEnv(OutdoorDroneEnv):
 
     def _reset_suite(self, seed, family):
         from .scenes import plan_route
-        self.scene = generate_suite_scene(seed, family, self.suite)
+        self.scene = generate_suite_scene(seed, family, self.suite, self.scene_perturbation)
         self.family = self.scene.family
         self.route = np.asarray(plan_route(self.scene, clearance=.4), dtype=float)
         self.goal = np.array([*self.scene.goal, 1.])
@@ -204,28 +212,64 @@ class PlannerEnv(OutdoorDroneEnv):
         return self._observation(), reward, terminated, truncated, info
 
 
-def expert_waypoints(env: PlannerEnv, clearance=.35) -> np.ndarray:
-    """Privileged, segment-checked short path; corners are explicit targets.
+def expert_waypoints_with_status(env: PlannerEnv, clearance=.35):
+    """Privileged labels plus validity; replan when drift hides the original route.
 
     Connect the current position to the furthest visible route vertex. March
     along that verified polyline at the requested cumulative distances, inserting
-    each intervening corner rather than cutting across it. If no safe connection
-    exists, emit zero horizontal offsets (braking) and altitude hold.
+    each intervening corner rather than cutting across it. A safe off-route pose
+    can require a new route before any original route vertex becomes visible.
+    Unverifiable poses emit a braking fallback with ``valid=False`` so collectors
+    can retain failure evidence without treating the fallback as an expert label.
+    Geometry and this status remain teacher-only; student observations are unchanged.
     """
     env._check_ready()
+    if not np.isfinite(clearance) or clearance < 0:
+        raise ValueError('clearance must be nonnegative and finite')
     origin = env.raw[:3]
-    fallback = np.tile([0., 0., np.clip(1.-origin[2], -.5, .5)], (3, 1))
-    visible = [i for i, point in enumerate(env.route)
+    altitude_hold = np.clip(1.-origin[2], -.5, .5) if np.isfinite(origin[2]) else 0.
+    fallback = np.tile([0., 0., altitude_hold], (3, 1))
+    status = {'valid': False, 'reason': 'unsafe_origin',
+              'clearance_m': float(clearance), 'replanned': False}
+    if not np.isfinite(origin).all() or not segment_clear(origin[:2], origin[:2], env.scene, clearance):
+        return fallback.astype(np.float32), status
+    route = env.route
+    visible = [i for i, point in enumerate(route)
                if segment_clear(origin[:2], point, env.scene, clearance)]
     if not visible:
-        return fallback.astype(np.float32)
-    suffix = [origin[:2].copy(), *[point.copy() for point in env.route[max(visible):]]]
+        status['replanned'] = True
+        cached = getattr(env, '_expert_recovery_route', None)
+        if getattr(env, '_expert_recovery_scene', None) is env.scene and cached is not None:
+            route = cached
+            visible = [i for i, point in enumerate(route)
+                       if segment_clear(origin[:2], point, env.scene, clearance)]
+        if not visible:
+            from .scenes import plan_route
+            recovery_scene = replace(env.scene, start=tuple(float(x) for x in origin[:2]))
+            for resolution in (.25, .1):
+                try:
+                    route = np.asarray(plan_route(recovery_scene, clearance=clearance,
+                                                  resolution=resolution), dtype=float)
+                    break
+                except ValueError:
+                    route = None
+            if route is None:
+                status['reason'] = 'no_safe_route'
+                return fallback.astype(np.float32), status
+            env._expert_recovery_route, env._expert_recovery_scene = route, env.scene
+            visible = [i for i, point in enumerate(route)
+                       if segment_clear(origin[:2], point, env.scene, clearance)]
+    if not visible:
+        status['reason'] = 'no_safe_connection'
+        return fallback.astype(np.float32), status
+    suffix = [origin[:2].copy(), *[point.copy() for point in route[max(visible):]]]
     path = [suffix[0]]
     for point in suffix[1:]:
         if np.linalg.norm(point - path[-1]) > 1e-7:
             path.append(point)
     if len(path) == 1:
-        return fallback.astype(np.float32)
+        status.update(valid=True, reason='at_goal')
+        return fallback.astype(np.float32), status
     # Each target advances along the polyline, stopping at an unrepresented
     # corner even when its nominal lookahead would lie beyond that corner.
     result, segment, distance_done = [], 1, 0.
@@ -246,9 +290,16 @@ def expert_waypoints(env: PlannerEnv, clearance=.35) -> np.ndarray:
     for offset in labels:
         point = origin[:2]+offset[:2]
         if not segment_clear(previous, point, env.scene, clearance):
-            return fallback.astype(np.float32)
+            status['reason'] = 'unsafe_label_segment'
+            return fallback.astype(np.float32), status
         previous = point
-    return labels
+    status.update(valid=True, reason='replanned_route' if status['replanned'] else 'original_route')
+    return labels, status
+
+
+def expert_waypoints(env: PlannerEnv, clearance=.35) -> np.ndarray:
+    """Compatibility labels-only API; collectors should also inspect validity."""
+    return expert_waypoints_with_status(env, clearance)[0]
 
 
 class WaypointTracker:

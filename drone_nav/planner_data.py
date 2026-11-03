@@ -1,8 +1,10 @@
 """Bounded-RAM, episode-sharded 10 Hz visual planner demonstrations.
 
 Each RGB frame is written exactly once to a .npy memory map. Episodes reserve
-their maximum rows and declare ``n`` valid rows; unused rows never enter training.
-Dataset items are raw numpy arrays so callers own tensor conversion and batching.
+their maximum rows and declare ``n`` observed preterminal rows. Explicit v3
+collections retain observations with invalid expert labels and mark them in
+``expert_valid``; training must mask those rows. Reserved rows never enter a
+dataset. Items are numpy arrays so callers own tensor conversion and batching.
 """
 from __future__ import annotations
 
@@ -24,6 +26,8 @@ import zlib
 import numpy as np
 
 from .environments import OUTDOOR_FAMILIES, environment_family
+from .collection_plan import (COLLECTION_VERSION, normalize_plan, scene_identity,
+                              validate_expert_status)
 from .planner_sim import (CONTRACT, IMAGE_SIZE, PLANNER_SETTINGS, PLAN_INTERVAL,
                           TRACKER_HZ, PlannerEnv, WaypointTracker, expert_waypoints)
 
@@ -99,22 +103,37 @@ def validate_manifest(manifest_path, check_hashes=True):
                 collection.get('suite') != suite or collection.get('split') != manifest['split'] or
                 collection.get('environment_metadata') != settings):
             raise ValueError('incomplete or inconsistent collection plan')
-        seeds = list(range(collection['start_seed'], collection['start_seed'] + len(episodes)))
-        if [episode['seed'] for episode in episodes] != seeds:
-            raise ValueError('episodes differ from deterministic collection plan')
+        if collection.get('version') == COLLECTION_VERSION:
+            plan = normalize_plan(collection['flight_plan'], manifest['split'], _suite_families(suite))
+            if len(plan['episodes']) != len(episodes):
+                raise ValueError('episodes differ from explicit collection plan')
+            for episode, item in zip(episodes, plan['episodes']):
+                if (episode['seed'] != item['seed'] or episode['family'] != item['family'] or
+                        episode['scene_id'] != scene_identity(item) or episode['collection_mode'] != item['mode'] or
+                        episode.get('flight_plan_item') != item or
+                        episode.get('collection_config_hash') != collection['config_hash']):
+                    raise ValueError('episodes differ from explicit collection plan')
+        else:
+            seeds = list(range(collection['start_seed'], collection['start_seed'] + len(episodes)))
+            if [episode['seed'] for episode in episodes] != seeds:
+                raise ValueError('episodes differ from deterministic collection plan')
     seen = set()
     total = 0
     for episode in episodes:
-        identity = f"{episode['family']}:{episode['seed']}"
+        identity = scene_identity(episode.get('flight_plan_item', episode))
         if episode['family'] not in _suite_families(suite) or episode.get('scene_id') != identity or identity in seen:
             raise ValueError('invalid or duplicate dataset scene identity')
         seen.add(identity)
         n = episode.get('n')
         if not isinstance(n, int) or n < 1:
-            raise ValueError('episode must contain positive valid row count')
+            raise ValueError('episode must contain positive observed row count')
         expected = {'frames': (np.uint8, (IMAGE_SIZE, IMAGE_SIZE, 3)),
                     'states': (np.float32, (13,)), 'targets': (np.float32, (3, 3)),
                     'timestamps': (np.float64, ())}
+        if 'expert_valid' in episode or 'expert_status' in episode:
+            expected.update(expert_valid=(np.bool_, ()), expert_status=(np.uint8, ()))
+        elif manifest.get('collection', {}).get('version') == COLLECTION_VERSION:
+            raise ValueError('explicit collection lacks expert validity arrays')
         allocated = None
         for key, (dtype, tail) in expected.items():
             array_path = _safe_array_path(path.parent, episode[key])
@@ -133,9 +152,31 @@ def validate_manifest(manifest_path, check_hashes=True):
                                            err_msg='planner samples must be timestamp-aligned at 10 Hz')
             if key == 'targets' and (np.abs(values[:n]) > np.array([2., 2., .5])+1e-6).any():
                 raise ValueError('waypoint labels exceed contract limits')
+        if 'expert_valid' in episode:
+            valid = np.load(_safe_array_path(path.parent, episode['expert_valid']), mmap_mode='r')[:n]
+            status = np.load(_safe_array_path(path.parent, episode['expert_status']), mmap_mode='r')[:n]
+            legend = episode.get('expert_status_legend', {})
+            validity = episode.get('expert_status_validity', {})
+            if (episode.get('valid_expert_samples') != int(valid.sum()) or
+                    episode.get('invalid_expert_samples') != n-int(valid.sum()) or
+                    any(str(int(code)) not in legend or type(validity.get(str(int(code)))) is not bool
+                        for code in np.unique(status))):
+                raise ValueError('invalid expert status provenance')
+            expected_valid = np.array([validity[str(int(code))] for code in status], dtype=np.bool_)
+            if not np.array_equal(valid, expected_valid):
+                raise ValueError('expert validity mask differs from status')
+            counts = {legend[str(int(code))]: int((status == code).sum()) for code in np.unique(status)}
+            if counts != episode.get('expert_status_counts'):
+                raise ValueError('expert status counts differ')
         total += n
     if manifest.get('n') != total:
         raise ValueError('manifest row count mismatch')
+    if manifest.get('collection', {}).get('version') == COLLECTION_VERSION:
+        for key in ('valid_expert_samples', 'invalid_expert_samples'):
+            if manifest.get(key) != sum(episode[key] for episode in episodes):
+                raise ValueError('manifest expert validity totals differ')
+        if manifest.get('corrective_parent_checkpoint_sha256') != manifest['collection'].get('correction_checkpoint_sha256'):
+            raise ValueError('corrective checkpoint lineage differs')
     return manifest
 
 
@@ -387,7 +428,7 @@ def _atomic_json(path, value):
 
 
 def _collection_sources():
-    names = ('planner_sim.py', 'planner_data.py', 'scene_suite.py', 'scenes.py',
+    names = ('planner_sim.py', 'planner_data.py', 'collection_plan.py', 'scene_suite.py', 'scenes.py',
              'outdoor_env.py', 'sim.py', 'planner_model.py')
     return {name: file_hash(Path(__file__).parent/name) for name in names
             if (Path(__file__).parent/name).exists()}
@@ -402,7 +443,8 @@ def _correction_predict(checkpoint, frame, state, expected_hash=None):
     global _CORRECTION_MODEL, _CORRECTION_PATH
     import torch
     from .planner_model import MobileNetWaypointPlanner, load_planner_state
-    if _CORRECTION_PATH != checkpoint:
+    cache_key = (checkpoint, expected_hash)
+    if _CORRECTION_PATH != cache_key:
         if expected_hash is not None and file_hash(checkpoint) != expected_hash:
             raise ValueError('correction checkpoint changed during collection')
         torch.set_num_threads(1)
@@ -410,7 +452,7 @@ def _correction_predict(checkpoint, frame, state, expected_hash=None):
         model = MobileNetWaypointPlanner(pretrained=False)
         load_planner_state(model, saved)
         model.eval()
-        _CORRECTION_MODEL, _CORRECTION_PATH = model, checkpoint
+        _CORRECTION_MODEL, _CORRECTION_PATH = model, cache_key
     with torch.inference_mode():
         result = _CORRECTION_MODEL(torch.from_numpy(frame.copy())[None],
                                    torch.from_numpy(state.copy())[None])[0].numpy()
@@ -452,13 +494,39 @@ def _collect_episode_unlocked(job):
                       'timestamps': (np.float64, ())}
     maps = {key: np.lib.format.open_memmap(partial/f'{key}.npy', mode='w+', dtype=dtype,
             shape=(allocated, *shape)) for key, (dtype, shape) in specifications.items()}
+    tracked_validity = config['version'] == COLLECTION_VERSION
+    if tracked_validity:
+        for key, dtype in (('expert_valid', np.bool_), ('expert_status', np.uint8)):
+            specifications[key] = (dtype, ())
+            maps[key] = np.lib.format.open_memmap(partial/f'{key}.npy', mode='w+', dtype=dtype, shape=(allocated,))
+    status_codes, status_counts, status_validity, valid_samples = {}, {}, {}, 0
     n, brake_samples, student_samples = 0, 0, 0
     tracker, rng = WaypointTracker(), np.random.default_rng(seed+73091)
-    with PlannerEnv(family=family, max_steps=limit, suite=config['suite']) as env:
+    env_options = {'family': family, 'max_steps': limit, 'suite': config['suite']}
+    if item.get('scene_perturbation'):
+        env_options['scene_perturbation'] = item['scene_perturbation']
+    with PlannerEnv(**env_options) as env:
         obs = env.reset(seed)
         while True:
             if obs['planner_due']:
-                labels = expert_waypoints(env)
+                if tracked_validity:
+                    from .planner_sim import expert_waypoints_with_status
+                    labels, status = expert_waypoints_with_status(env)
+                    labels = validate_expert_status(labels, status)
+                    reason = status['reason']
+                    if reason not in status_codes:
+                        if len(status_codes) >= 256:
+                            raise ValueError('too many expert status reasons')
+                        status_codes[reason] = len(status_codes)
+                        status_validity[str(status_codes[reason])] = status['valid']
+                    elif status_validity[str(status_codes[reason])] != status['valid']:
+                        raise ValueError('expert reason has inconsistent validity')
+                    maps['expert_valid'][n] = status['valid']
+                    maps['expert_status'][n] = status_codes[reason]
+                    status_counts[reason] = status_counts.get(reason, 0) + 1
+                    valid_samples += int(status['valid'])
+                else:
+                    labels = expert_waypoints(env)
                 brake_samples += int(np.max(np.abs(labels[:, :2])) < 1e-8)
                 maps['frames'][n], maps['states'][n] = obs['frame'], obs['state']
                 maps['targets'][n], maps['timestamps'][n] = labels, obs['timestamp']
@@ -466,7 +534,7 @@ def _collect_episode_unlocked(job):
                 plan = labels
                 # Draw behavior only after recording the current observation and
                 # its teacher label. No post-action state enters that sample.
-                if item['mode'] == 'corrective' and rng.random() >= config['teacher_probability']:
+                if item['mode'] == 'corrective' and rng.random() >= item.get('teacher_probability', config['teacher_probability']):
                     plan = _correction_predict(config['correction_checkpoint'], obs['frame'], obs['state'],
                                                config['correction_checkpoint_sha256'])
                     student_samples += 1
@@ -484,7 +552,7 @@ def _collect_episode_unlocked(job):
     for key in specifications:
         with (partial/f'{key}.npy').open('rb') as stream:
             os.fsync(stream.fileno())
-    episode = {'seed': seed, 'family': family, 'scene_id': f'{family}:{seed}', 'n': n,
+    episode = {'seed': seed, 'family': family, 'scene_id': scene_identity(item), 'n': n,
                'collection_mode': item['mode'], 'teacher_brake_samples': brake_samples,
                'student_plan_samples': student_samples, 'teacher_plan_samples': n-student_samples,
                'label_source': 'privileged_teacher_at_current_observation',
@@ -492,6 +560,12 @@ def _collect_episode_unlocked(job):
                **{key: f'{final.name}/{key}.npy' for key in specifications},
                'hashes': {key: file_hash(partial/f'{key}.npy') for key in specifications},
                'collection_config_hash': config['config_hash']}
+    if tracked_validity:
+        episode.update(flight_plan_item=item, valid_expert_samples=valid_samples,
+                       invalid_expert_samples=n-valid_samples,
+                       expert_status_legend={str(code): reason for reason, code in status_codes.items()},
+                       expert_status_validity=status_validity,
+                       expert_status_counts=status_counts)
     _atomic_json(partial/'episode.json', episode)
     partial.rename(final)
     return episode
@@ -509,7 +583,12 @@ def _resume_episode(output, config, item):
         raise ValueError('resume episode provenance differs')
     if not isinstance(record.get('n'), int) or record['n'] < 1:
         raise ValueError('resume episode has invalid row count')
-    for key in ('frames', 'states', 'targets', 'timestamps'):
+    keys = ['frames', 'states', 'targets', 'timestamps']
+    if config.get('version') == COLLECTION_VERSION:
+        if record.get('flight_plan_item') != item or record.get('scene_id') != scene_identity(item):
+            raise ValueError('resume flight plan differs')
+        keys += ['expert_valid', 'expert_status']
+    for key in keys:
         if record[key] != f'{directory.name}/{key}.npy':
             raise ValueError('resume episode path differs')
         if file_hash(directory/f'{key}.npy') != record['hashes'][key]:
@@ -520,7 +599,8 @@ def _resume_episode(output, config, item):
 def collect_dataset(output, split='train', start_seed=0, episodes=18,
                     max_steps=4800, max_seconds=60., environment='mixed',
                     control_noise=.025, suite='outdoor-v1', workers=1, resume=False,
-                    corrective_episodes=0, correction_checkpoint=None, teacher_probability=.75):
+                    corrective_episodes=0, correction_checkpoint=None, teacher_probability=.75,
+                    flight_plan=None, disjoint_from=()):
     """Collect an immutable plan with per-episode commits and deterministic order.
 
     New-suite collection may resume completed episodes only when configuration,
@@ -528,7 +608,7 @@ def collect_dataset(output, split='train', start_seed=0, episodes=18,
     original seed. Failures remain labeled outcomes, never silently discarded.
     """
     if suite == 'outdoor-v1':
-        if workers != 1 or resume or corrective_episodes or correction_checkpoint:
+        if workers != 1 or resume or corrective_episodes or correction_checkpoint or flight_plan:
             raise ValueError('parallel/resumable/corrective collection requires a new suite')
         return _collect_legacy(output, split, start_seed, episodes, max_steps,
                                max_seconds, environment, control_noise)
@@ -542,14 +622,18 @@ def collect_dataset(output, split='train', start_seed=0, episodes=18,
         raise ValueError('invalid duration or control noise')
     if not 0 <= corrective_episodes <= episodes or not 0 <= teacher_probability <= 1:
         raise ValueError('invalid corrective count or teacher probability')
+    explicit = normalize_plan(flight_plan, split, families) if flight_plan is not None else None
+    if explicit is not None:
+        episodes = len(explicit['episodes'])
+        corrective_episodes = sum(item['mode'] == 'corrective' for item in explicit['episodes'])
     if corrective_episodes and (split != 'train' or not correction_checkpoint):
         raise ValueError('corrective rollouts require a training split and checkpoint')
     if correction_checkpoint and not corrective_episodes:
         raise ValueError('checkpoint supplied without corrective rollouts')
     lower = {'train': 100000, 'validation': 200000, 'test': 300000}[split]
-    if start_seed < lower or start_seed+episodes > lower+100000:
+    if explicit is None and (start_seed < lower or start_seed+episodes > lower+100000):
         raise ValueError(f'{split} seeds must stay in [{lower}, {lower+100000})')
-    if environment == 'mixed' and (episodes % len(families) or corrective_episodes % len(families)):
+    if explicit is None and environment == 'mixed' and (episodes % len(families) or corrective_episodes % len(families)):
         raise ValueError('mixed suite requires balanced whole rounds of families')
     limit = min(max_steps, max(1, int(max_seconds*TRACKER_HZ)))
     checkpoint = str(Path(correction_checkpoint).resolve()) if correction_checkpoint else None
@@ -561,10 +645,28 @@ def collect_dataset(output, split='train', start_seed=0, episodes=18,
               'correction_checkpoint_sha256': file_hash(checkpoint) if checkpoint else None,
               'source_hashes': _collection_sources(), 'source_git': _source_git(),
               'environment_metadata': settings}
-    config['config_hash'] = _settings_hash(config)
+    if explicit is not None:
+        from .scene_suite import scene_perturbation_settings
+        config.update(version=COLLECTION_VERSION, flight_plan=explicit, start_seed=None,
+                      environment='explicit_plan',
+                      scene_perturbation_settings={name: scene_perturbation_settings(name)
+                          for name in sorted({row['scene_perturbation'] for row in explicit['episodes']
+                                              if row['scene_perturbation']})})
     plan = [{'seed': seed, 'family': scene_family(suite, environment, seed),
              'mode': 'expert' if index < episodes-corrective_episodes else 'corrective'}
             for index, seed in enumerate(range(start_seed, start_seed+episodes))]
+    if explicit is not None:
+        plan = explicit['episodes']
+    reserved = []
+    for source in disjoint_from:
+        manifest_path = _manifest_path(source)
+        reserved_manifest = validate_manifest(manifest_path, check_hashes=False)
+        if {item['seed'] for item in plan} & {row['seed'] for row in reserved_manifest['episodes']}:
+            raise ValueError('collection plan overlaps reserved dataset seeds')
+        reserved.append({'manifest': str(manifest_path.resolve()), 'sha256': file_hash(manifest_path)})
+    if reserved:
+        config['disjoint_from'] = reserved
+    config['config_hash'] = _settings_hash(config)
     output = Path(output)
     if output.exists() and not resume:
         raise FileExistsError(f'Choose a new dataset directory or explicit resume: {output}')
@@ -580,8 +682,16 @@ def collect_dataset(output, split='train', start_seed=0, episodes=18,
         if resume:
             if json.loads(config_path.read_text()) != config:
                 raise ValueError('resume collection configuration/source/checkpoint mismatch')
+            if explicit is not None:
+                plan_path = output/'flight-plan.json'
+                if plan_path.exists() and json.loads(plan_path.read_text()) != explicit:
+                    raise ValueError('resume flight plan file differs from collection configuration')
+                if not plan_path.exists():
+                    _atomic_json(plan_path, explicit)
         else:
             _atomic_json(config_path, config)
+            if explicit is not None:
+                _atomic_json(output/'flight-plan.json', explicit)
         completed = {}
         jobs = []
         for item in plan:
@@ -597,9 +707,14 @@ def collect_dataset(output, split='train', start_seed=0, episodes=18,
                 'contract_hash': _settings_hash(settings), 'environment_metadata': settings,
                 'source_git': config['source_git'], 'source_hashes': config['source_hashes'],
                 'collection_config_hash': config['config_hash'], 'collection': config,
-                'environment': environment, 'requested_episodes': episodes, 'episodes': ordered,
+                'environment': config['environment'], 'requested_episodes': episodes, 'episodes': ordered,
                 'n': sum(record['n'] for record in ordered),
                 'failed_episodes': sum(not record['outcome'].get('success', False) for record in ordered)}
+            if explicit is not None:
+                manifest.update(corrective_parent_checkpoint_sha256=config['correction_checkpoint_sha256'],
+                                expert_validity_policy='mask_invalid_expert_rows_v1',
+                                valid_expert_samples=sum(record['valid_expert_samples'] for record in ordered),
+                                invalid_expert_samples=sum(record['invalid_expert_samples'] for record in ordered))
             _atomic_json(output/'manifest.json', manifest)
         save_manifest()
         if workers == 1:
@@ -638,6 +753,8 @@ def main(argv=None):
     parser.add_argument('--corrective-episodes', type=int, default=0)
     parser.add_argument('--correction-checkpoint', type=Path)
     parser.add_argument('--teacher-probability', type=float, default=.75)
+    parser.add_argument('--flight-plan', type=Path)
+    parser.add_argument('--disjoint-from', type=Path, action='append', default=[])
     args = parser.parse_args(argv)
     path = collect_dataset(**vars(args))
     print(json.dumps({'manifest': str(path), 'sha256': file_hash(path)}))

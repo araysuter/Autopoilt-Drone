@@ -14,6 +14,47 @@ from .scenes import Obstacle, Scene, generate_scene, segment_clear
 LEGACY_SUITE = 'outdoor-v1'
 DIVERSE_SUITE = 'diverse20-v1'
 SUITES = (LEGACY_SUITE, DIVERSE_SUITE)
+CORRECTIVE_PERTURBATION = 'corrective-geometry-v1'
+
+
+def scene_perturbation_settings(name):
+    """Training-only geometry recipe; the default suite remains byte-for-byte stable.
+
+    This identifier belongs in collection provenance and scene identity, not in
+    the unchanged image/state/waypoint tensor contract. It is never a student input.
+    """
+    if name is None:
+        return None
+    if name != CORRECTIVE_PERTURBATION:
+        raise ValueError(f'Unknown scene perturbation {name!r}')
+    return {'version': name, 'row_x_jitter_m': .45, 'row_center_jitter_m': .55,
+            'gap_scale_range': [.82, 1.16], 'obstacle_scale_range': [.85, 1.18],
+            'diagonal_slope_range': [-.24, .24], 'endpoint_y_range_m': [-2.5, 2.5],
+            'endpoint_clearance_m': .75, 'endpoint_recovery_grid_m': .05}
+
+
+def _clear_corrective_endpoints(scene, recipe):
+    """Resolve endpoint/long-obstacle overlap without dropping a seeded scene.
+
+    Keep the sampled x and nearest feasible y, with enough XY margin for the
+    supported .3m spawn jitter and the .4m route clearance. Check the planner's
+    rounded .25m grid connector too. This recipe applies only to new perturbations.
+    """
+    low, high = recipe['endpoint_y_range_m']
+    resolution = recipe['endpoint_recovery_grid_m']
+    ys = [low+i*resolution for i in range(round((high-low)/resolution)+1)]
+
+    def resolve(endpoint):
+        for y in sorted([endpoint[1], *ys], key=lambda value: (abs(value-endpoint[1]), value)):
+            point = (endpoint[0], y)
+            grid = (scene.bounds[0]+round((point[0]-scene.bounds[0])/.25)*.25,
+                    scene.bounds[2]+round((point[1]-scene.bounds[2])/.25)*.25)
+            if (segment_clear(point, point, scene, recipe['endpoint_clearance_m'])
+                    and segment_clear(point, grid, scene, .4)):
+                return point
+        raise ValueError('No clearance-safe corrective endpoint in the configured range')
+
+    return resolve(scene.start), resolve(scene.goal)
 
 
 @dataclass(frozen=True)
@@ -70,8 +111,11 @@ def scene_family(suite, environment, seed):
     return environment
 
 
-def generate_suite_scene(seed, family, suite=DIVERSE_SUITE):
+def generate_suite_scene(seed, family, suite=DIVERSE_SUITE, perturbation=None):
+    recipe = scene_perturbation_settings(perturbation)
     if suite == LEGACY_SUITE:
+        if recipe is not None:
+            raise ValueError('Scene perturbation requires diverse20-v1')
         return generate_scene(seed, family)
     family = scene_family(suite, family, seed)
     variant = _BY_NAME[family]
@@ -82,6 +126,10 @@ def generate_suite_scene(seed, family, suite=DIVERSE_SUITE):
     # differ from the old fixed (1,0)->(19,0) task.
     start = (rng.uniform(.9, 1.2), rng.uniform(-1.4, 1.4))
     goal = (rng.uniform(18.8, 19.1), rng.uniform(-1.4, 1.4))
+    if recipe is not None:
+        start = (start[0], rng.uniform(*recipe['endpoint_y_range_m']))
+        goal = (goal[0], rng.uniform(*recipe['endpoint_y_range_m']))
+    diagonal_slope = .12 if recipe is None else rng.uniform(*recipe['diagonal_slope_range'])
 
     def add(kind, x, y, half_x, half_y=None, height=None):
         obstacles.append(Obstacle(kind, float(x), float(y), float(half_x),
@@ -93,25 +141,29 @@ def generate_suite_scene(seed, family, suite=DIVERSE_SUITE):
             if high-low > .05:
                 add('box', x, (low+high)/2, half_x, (high-low)/2)
 
-    xs = [3.7 + i*(12.6/max(1, variant.rows-1)) + rng.uniform(-.16, .16)
+    row_jitter = .16 if recipe is None else recipe['row_x_jitter_m']
+    center_jitter = .18 if recipe is None else recipe['row_center_jitter_m']
+    xs = [3.7 + i*(12.6/max(1, variant.rows-1)) + rng.uniform(-row_jitter, row_jitter)
           for i in range(variant.rows)]
     for index, x in enumerate(xs):
-        center = sign*(-1.)**index*variant.swing + rng.uniform(-.18, .18)
-        size = variant.size*rng.uniform(.87, 1.13)
+        center = sign*(-1.)**index*variant.swing + rng.uniform(-center_jitter, center_jitter)
+        size = variant.size*rng.uniform(*([.87, 1.13] if recipe is None else recipe['obstacle_scale_range']))
+        gap_scale = 1. if recipe is None else rng.uniform(*recipe['gap_scale_range'])
+        gap_width = variant.gap*gap_scale
         layout = variant.layout
         if layout in ('trees', 'poles', 'mixed', 'diagonal'):
             ys = (-5.6, -4.2, -2.8, -1.4, 0., 1.4, 2.8, 4.2, 5.6)
             for column, y in enumerate(ys):
                 y += rng.uniform(-.12, .12)
-                if abs(y-center) < variant.gap/2+size:
+                if abs(y-center) < gap_width/2+size:
                     continue
                 kind = 'tree' if layout == 'trees' else 'pole'
                 if layout == 'mixed':
                     kind = rng.choice(('box', 'pole', 'tree'))
-                ox = x + (.12*y if layout == 'diagonal' else rng.uniform(-.13, .13))
+                ox = x + (diagonal_slope*y if layout == 'diagonal' else rng.uniform(-.13, .13))
                 add(kind, ox, y, size, size*(1.3 if kind == 'box' else 1.))
         elif layout in ('gates', 'funnel'):
-            gap = variant.gap + (1.2*(1-index/(variant.rows-1)) if layout == 'funnel' else 0.)
+            gap = gap_width + (1.2*(1-index/(variant.rows-1)) if layout == 'funnel' else 0.)
             wall_gap(x, center, gap, size)
         elif layout == 'islands':
             add('box', x, center, size, 1.25 if variant.rows == 4 else 1.75)
@@ -120,35 +172,40 @@ def generate_suite_scene(seed, family, suite=DIVERSE_SUITE):
                     add('pole', x+.6, side*5., .25)
         elif layout == 'pairs':
             for side in (-1., 1.):
-                add('pole', x+side*.25, center+side*(variant.gap/2+size), size)
+                add('pole', x+side*.25, center+side*(gap_width/2+size), size)
         elif layout == 'corridor':
             for side in (-1., 1.):
-                add('box', x, center+side*(variant.gap/2+.25), size, .25)
+                add('box', x, center+side*(gap_width/2+.25), size, .25)
         elif layout == 'crosses':
             add('box', x, center, .25, 1.5)
             add('box', x+1.1, -sign*(-1.)**index*4.7, 1.2, .3)
         elif layout == 'aisles':
             for side in (-1., 1.):
-                add('box', x, center+side*(variant.gap/2+1.), size, 1.)
+                add('box', x, center+side*(gap_width/2+1.), size, 1.)
         elif layout == 'chicane':
             add('box', x-.45, center+2.35, size, 1.5)
             add('box', x+.45, center-2.35, size, 1.5)
         elif layout == 'maze':
             for side in (-1., 1.):
-                add('box', x+side*.5, center+side*(variant.gap/2+1.), size, 1.)
+                add('box', x+side*.5, center+side*(gap_width/2+1.), size, 1.)
                 add('box', x-side*.45, center+side*4.9, size*.7, .65)
         elif layout == 'steps':
-            wall_gap(x, center, variant.gap, size)
+            wall_gap(x, center, gap_width, size)
             side = sign*(-1.)**index
-            add('pole', x+.65, center+side*(variant.gap/2+.2), .24)
+            add('pole', x+.65, center+side*(gap_width/2+.2), .24)
         else:
             raise AssertionError(layout)
     candidate = Scene(int(seed), (0., 20., -7., 7.), start, goal, tuple(obstacles), family)
+    if recipe is not None:
+        start, goal = _clear_corrective_endpoints(candidate, recipe)
+        candidate = Scene(int(seed), candidate.bounds, start, goal, tuple(obstacles), family)
     if segment_clear(start, goal, candidate, .4):
         # An open central channel can accidentally make a randomized layout a
         # pure go-to-goal task. Add one small entry-column detour in the generous
         # region before the first band, so every flight encounters an obstacle.
         x = (start[0]+xs[0])/2
+        if recipe is not None:
+            x = max(x, start[0]+.32+recipe['endpoint_clearance_m']+.02)
         fraction = (x-start[0])/(goal[0]-start[0])
         add('pole', x, start[1]+fraction*(goal[1]-start[1]), .32)
     # Insertion order varies independently from the route. No object identities

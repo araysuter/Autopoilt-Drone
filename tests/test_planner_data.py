@@ -190,3 +190,91 @@ def test_episode_lock_prevents_live_partial_replacement(tmp_path, monkeypatch):
         release.set()
         assert first.result(timeout=2) == {'written': True}
         assert second.result(timeout=2) == {'reused': True}
+
+
+def explicit_plan(rows, **provenance):
+    return {'version': 'planner-flight-plan-v1', 'provenance': provenance, 'episodes': rows}
+
+
+def test_explicit_failed_flight_retains_invalid_observation_and_current_labels(tmp_path, monkeypatch):
+    from drone_nav import planner_sim
+    fake_sim(monkeypatch)
+    checkpoint = tmp_path / 'fake.pt'
+    checkpoint.write_bytes(b'checkpoint')
+    calls = []
+    def teacher(env):
+        calls.append(('teacher', env.steps))
+        return np.full((3, 3), env.steps / 100, np.float32), {
+            'valid': env.steps == 0, 'reason': 'original_route' if env.steps == 0 else 'no_safe_route'}
+    def student(checkpoint, frame, state, expected_hash):
+        calls.append(('student', int(state[0])))
+        return np.zeros((3, 3), np.float32)
+    class FailedEnv(TinyEnv):
+        def step(self, action):
+            obs, reward, terminated, truncated, info = super().step(action)
+            info.update(success=False, collision=truncated)
+            return obs, reward, terminated, truncated, info
+    monkeypatch.setattr(data, 'PlannerEnv', FailedEnv)
+    monkeypatch.setattr(planner_sim, 'expert_waypoints_with_status', teacher)
+    monkeypatch.setattr(data, '_correction_predict', student)
+    plan = explicit_plan([{'seed': 400002, 'family': DIVERSE_FAMILIES[2], 'mode': 'corrective',
+                           'reason': 'weak_family', 'teacher_probability': 0}])
+    options = dict(suite='diverse20-v1', max_steps=9, flight_plan=plan,
+                   correction_checkpoint=checkpoint, teacher_probability=1)
+    path = data.collect_dataset(tmp_path / 'corrective', **options)
+    manifest = data.validate_manifest(path)
+    row = manifest['episodes'][0]
+    assert calls == [('teacher', 0), ('student', 0), ('teacher', 8), ('student', 8)]
+    assert row['n'] == 2 and row['valid_expert_samples'] == row['invalid_expert_samples'] == 1
+    assert row['student_plan_samples'] == 2 and row['outcome']['collision']
+    np.testing.assert_array_equal(np.load(path.parent / row['expert_valid'])[:2], [True, False])
+    np.testing.assert_array_equal(np.load(path.parent / row['timestamps'])[:2], [0, .1])
+    assert np.load(path.parent / row['frames'])[1, 0, 0, 0] == 8
+    assert manifest['n'] == len(data.PlannerDataset(path)) == 2
+    original = path.read_bytes()
+    data.collect_dataset(path.parent, resume=True, **options)
+    assert path.read_bytes() == original and len(calls) == 4
+    assert json.loads((path.parent / 'flight-plan.json').read_text()) == manifest['collection']['flight_plan']
+    with pytest.raises(ValueError, match='configuration'):
+        changed = json.loads(json.dumps(plan))
+        changed['episodes'][0]['teacher_probability'] = .1
+        data.collect_dataset(path.parent, resume=True, **{**options, 'flight_plan': changed})
+    with (path.parent / row['expert_valid']).open('ab') as stream:
+        stream.write(b'tampered')
+    with pytest.raises(ValueError, match='checksum'):
+        data.collect_dataset(path.parent, resume=True, **options)
+
+
+def test_explicit_retired_test_promotions_and_future_holdout_are_separate():
+    from drone_nav.collection_plan import normalize_plan
+    item = {'seed': 300007, 'family': DIVERSE_FAMILIES[7], 'mode': 'corrective',
+            'reason': 'retired_test_failure', 'retired_test': True, 'teacher_probability': 0}
+    plan = explicit_plan([item], retired_test_seeds=[300007], retired_test_evaluation_sha256='a'*64)
+    normalized = normalize_plan(plan, 'train', DIVERSE_FAMILIES)
+    assert normalized['episodes'][0]['scene_perturbation'] is None
+    with pytest.raises(ValueError, match='expert behavior'):
+        normalize_plan(plan, 'validation', DIVERSE_FAMILIES)
+    with pytest.raises(ValueError, match='SHA256'):
+        normalize_plan(explicit_plan([item], retired_test_seeds=[300007]), 'train', DIVERSE_FAMILIES)
+    fresh = {'seed': 600000, 'family': DIVERSE_FAMILIES[0], 'mode': 'expert', 'reason': 'fresh_holdout'}
+    assert normalize_plan(explicit_plan([fresh]), 'test', DIVERSE_FAMILIES)
+    with pytest.raises(ValueError, match='seeds'):
+        normalize_plan(explicit_plan([fresh]), 'train', DIVERSE_FAMILIES)
+    with pytest.raises(ValueError, match='duplicate'):
+        normalize_plan(explicit_plan([fresh, fresh]), 'test', DIVERSE_FAMILIES)
+
+
+def test_explicit_validation_has_validity_tracking_and_rejects_reserved_seed(tmp_path, monkeypatch):
+    from drone_nav import planner_sim
+    fake_sim(monkeypatch)
+    monkeypatch.setattr(planner_sim, 'expert_waypoints_with_status', lambda env: (
+        np.zeros((3, 3), np.float32), {'valid': True, 'reason': 'original_route'}))
+    plan = explicit_plan([{'seed': 500000, 'family': DIVERSE_FAMILIES[0], 'mode': 'expert',
+                           'reason': 'fresh_validation'}])
+    path = data.collect_dataset(tmp_path / 'validation', suite='diverse20-v1', split='validation',
+                                flight_plan=plan, max_steps=1)
+    assert data.validate_manifest(path)['valid_expert_samples'] == 1
+    with pytest.raises(ValueError, match='reserved'):
+        data.collect_dataset(tmp_path / 'overlap', suite='diverse20-v1', split='validation',
+                             flight_plan=plan, max_steps=1, disjoint_from=[path])
+    assert not (tmp_path / 'overlap').exists()

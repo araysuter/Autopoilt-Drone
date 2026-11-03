@@ -1,13 +1,53 @@
 """Actual PyBullet motor dynamics, camera cadence, and mmap dataset contracts."""
 import inspect
 import json
+from types import SimpleNamespace
 import numpy as np
 import pytest
 
 from drone_nav.planner_sim import (IMAGE_SIZE, PLAN_INTERVAL, PlannerEnv,
-                                   WaypointTracker, expert_waypoints)
+                                   WaypointTracker, expert_waypoints,
+                                   expert_waypoints_with_status)
 from drone_nav.planner_data import PlannerDataset, collect_dataset, validate_manifest
-from drone_nav.scenes import segment_clear
+from drone_nav.scenes import Scene, Obstacle, segment_clear
+
+
+def test_expert_replans_occluded_offroute_and_boundary_recovery_states():
+    # The straight original route runs below this bar. Above it, both original
+    # vertices are occluded; reaching either requires first moving sideways.
+    scene = Scene(41, (0., 10., -5., 5.), (1., 0.), (9., 0.),
+                  (Obstacle('box', 5., 1., 3., .3, 3.),), 'yard')
+    route = np.array([scene.start, scene.goal])
+    env = SimpleNamespace(scene=scene, route=route,
+                          raw=np.array([5., 3., 1.]), _check_ready=lambda: None)
+    for position in ((5., 3., 1.), (5., 4.64, 1.), (5.05, 3.05, 1.1)):
+        env.raw = np.array(position)
+        assert not any(segment_clear(env.raw[:2], point, scene, .35) for point in route)
+        labels, status = expert_waypoints_with_status(env)
+        assert status['valid'] and status['replanned'], status
+        assert status['reason'] == 'replanned_route' and status['clearance_m'] == .35
+        assert labels.dtype == np.float32 and labels.shape == (3, 3)
+        assert np.linalg.norm(labels[0, :2]) > .1
+        previous = env.raw[:2]
+        for offset in labels:
+            point = env.raw[:2]+offset[:2]
+            assert segment_clear(previous, point, scene, .35)
+            previous = point
+        np.testing.assert_array_equal(env.route, route)
+
+
+def test_expert_marks_unverifiable_braking_labels_invalid():
+    scene = Scene(42, (0., 10., -5., 5.), (1., 0.), (9., 0.),
+                  (Obstacle('box', 5., 1., 3., .3, 3.),), 'yard')
+    env = SimpleNamespace(scene=scene, route=np.array([scene.start, scene.goal]),
+                          raw=np.array([5., 1.5, 1.1]), _check_ready=lambda: None)
+    for position in ((5., 1.5, 1.1), (5., 4.8, 1.1)):
+        env.raw = np.array(position)
+        labels, status = expert_waypoints_with_status(env)
+        assert not status['valid'] and status['reason'] == 'unsafe_origin'
+        np.testing.assert_allclose(labels, np.tile([0., 0., -.1], (3, 1)))
+    with pytest.raises(ValueError, match='clearance'):
+        expert_waypoints_with_status(env, float('nan'))
 
 
 def test_native_camera_cadence_and_student_telemetry():
