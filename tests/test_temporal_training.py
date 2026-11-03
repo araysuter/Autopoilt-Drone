@@ -6,6 +6,7 @@ import json
 import hashlib
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -404,3 +405,51 @@ def test_temporal_init_and_resume_are_mutually_exclusive(setup, tmp_path):
     arguments, _, _ = setup
     with pytest.raises(SystemExit):
         training.main(arguments(tmp_path / "run") + ["--resume", "resume.pt", "--init-temporal-checkpoint", "init.pt"])
+
+
+def split_dataset(seeds):
+    return SimpleNamespace(episodes=[{"seed": seed} for seed in seeds],
+                           scene_ids={f"scene-{seed}" for seed in seeds})
+
+
+@pytest.mark.parametrize("container", ["parent", "nested_edit"])
+@pytest.mark.parametrize("alias,seed", [
+    ("train_scene_seeds", 100), ("reserved_train_scene_seeds", 100), ("train_used_scene_seeds", 100),
+    ("validation_scene_seeds", 200), ("reserved_validation_scene_seeds", 200),
+    ("validation_used_scene_seeds", 200), ("eval_scene_seeds", 200),
+])
+def test_lineage_rejects_every_ancestral_opposite_split_alias(container, alias, seed):
+    parent, initializer = {}, None
+    if container == "parent":
+        parent[alias] = [seed]
+    else:
+        initializer = {"source_checkpoint_metadata": {"identity": {"source_identity": {"sources": [
+            {"source_checkpoint_metadata": {"lineage": {alias: [seed]}}}
+        ]}}}}
+    with pytest.raises(ValueError, match="ancestral opposite split"):
+        training.lineage(parent, split_dataset([200]), split_dataset([100]), initialization=initializer)
+
+
+def test_lineage_keeps_same_split_reuse_and_full_ancestral_reservations():
+    initializer = {"source_checkpoint_metadata": {"identity": {"source_identity": {"sources": [
+        {"train_used_scene_seeds": [300], "eval_scene_seeds": [400]}
+    ]}}}}
+    result = training.lineage({"train_scene_seeds": [100], "validation_scene_seeds": [200]},
+                              split_dataset([100, 300]), split_dataset([200, 400]), initialization=initializer)
+    assert result["reserved_train_scene_seeds"] == [100, 300]
+    assert result["reserved_validation_scene_seeds"] == [200, 400]
+    assert result["temporal_initialization"] == initializer
+
+
+@pytest.mark.parametrize("alias,seed", [("reserved_validation_scene_seeds", 100), ("train_used_scene_seeds", 102)])
+def test_weights_only_init_cannot_move_prior_scenes_across_splits(setup, tmp_path, alias, seed):
+    arguments, _, _ = setup
+    initial_path, source = temporal_initialization(setup, tmp_path)
+    source["source_checkpoint_metadata"] = {"identity": {"source_identity": {"sources": [
+        {"lineage": {alias: [seed]}}
+    ]}}}
+    torch.save(source, initial_path)
+    run = tmp_path / "opposite-split-rejected"
+    with pytest.raises(ValueError, match="ancestral opposite split"):
+        training.main(arguments(run) + ["--init-temporal-checkpoint", str(initial_path)])
+    assert not run.exists()

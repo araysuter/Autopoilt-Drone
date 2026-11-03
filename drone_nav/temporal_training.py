@@ -190,6 +190,12 @@ def lineage(parent: dict, train_data, val_data, *, initialization=None, ledger=N
                 elif isinstance(item, (dict, list, tuple)):
                     found.update(seeds(item, key))
         return found
+    previous_train = set().union(*(seeds(ancestry, key) for key in (
+        "train_scene_seeds", "reserved_train_scene_seeds", "train_used_scene_seeds")))
+    previous_val = set().union(*(seeds(ancestry, key) for key in (
+        "validation_scene_seeds", "reserved_validation_scene_seeds", "validation_used_scene_seeds", "eval_scene_seeds")))
+    if previous_val.intersection(actual_train) or previous_train.intersection(actual_val):
+        raise ValueError("Temporal cache training/validation seeds overlap an ancestral opposite split")
     reserved_test = seeds(ancestry, "reserved_test_scene_seeds") | set(range(700000, 700200))
     # Existing comparison tests and development tests never enter the learner.
     excluded = reserved_test | set(range(600000, 600120)) | set(range(600200, 600280)) | set(range(650000, 650040))
@@ -205,6 +211,8 @@ def lineage(parent: dict, train_data, val_data, *, initialization=None, ledger=N
         raise ValueError("Temporal cache contains reserved evaluation/development seeds")
     fields.update(train_used_scene_seeds=actual_train, validation_used_scene_seeds=actual_val,
                   train_used_scene_ids=sorted(train_data.scene_ids), validation_used_scene_ids=sorted(val_data.scene_ids),
+                  reserved_train_scene_seeds=sorted(previous_train | set(actual_train)),
+                  reserved_validation_scene_seeds=sorted(previous_val | set(actual_val)),
                   reserved_test_scene_seeds=sorted(reserved_test), development_scene_seeds=sorted(development),
                   test_selection_scene_seeds=sorted(selection))
     return fields
