@@ -43,6 +43,26 @@ class DashboardTests(unittest.TestCase):
                                               'parent': dict(scores, completed_episodes=2)}},
                 'source_path': '/secret/evaluator'}
 
+    def test_pilot_limit_and_training_freshness_are_separate_from_evaluation(self):
+        import os
+        from drone_nav.dashboard import ACTION_TEMPORAL_CONTRACTS
+        self.write('experiment.json', {'model_contract': next(iter(ACTION_TEMPORAL_CONTRACTS)),
+                                      'status': 'epoch_budget', 'completed_epochs': 1, 'requested_epochs': 50})
+        self.write('config.json', {'stop_after_epochs': 1, 'parent_checkpoint': '/secret/parent'})
+        self.write('novel-development.json', self.novel_report())
+        self.write('evaluation.json', {})
+        os.utime(self.root / 'experiment.json', (100, 100))
+        os.utime(self.root / 'evaluation.json', (199, 199))
+        result = snapshot(self.root, now=200)['runs'][0]
+        self.assertEqual(result['progress'], {'completed_epochs': 1, 'requested_epochs': 1,
+                                              'configured_epoch_ceiling': 50})
+        self.assertEqual(result['updated_seconds_ago'], 100)
+        self.assertEqual(result['novel_development']['status'], 'complete')
+        self.assertNotIn('/secret', json.dumps(result))
+        for invalid in (True, 0, -1, '1'):
+            self.write('config.json', {'stop_after_epochs': invalid})
+            self.assertEqual(snapshot(self.root)['runs'][0]['progress']['requested_epochs'], 50)
+
     def test_novel_results_are_separate_from_legacy_scores_and_allowlisted(self):
         from drone_nav.dashboard import ACTION_TEMPORAL_CONTRACTS, RECOVERY_EVALUATION_KIND
         contract = next(iter(ACTION_TEMPORAL_CONTRACTS))

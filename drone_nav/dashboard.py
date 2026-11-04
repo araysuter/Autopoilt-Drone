@@ -295,6 +295,13 @@ def snapshot(root: Path, now=None):
         def read(name, lines=False):
             return read_record(root, str(relative / name), lines)
         heartbeat, experiment = read('heartbeat.json') or {}, read('experiment.json') or {}
+        config = read('config.json') or {}
+        progress = numbers(experiment, ('completed_epochs', 'requested_epochs'))
+        ceiling, stop = progress.get('requested_epochs'), config.get('stop_after_epochs')
+        if type(stop) is int and stop > 0 and isinstance(ceiling, (int, float)) and stop < ceiling:
+            progress['configured_epoch_ceiling'] = ceiling
+            progress['requested_epochs'] = stop
+        novel = novel_development(read('novel-development.json') or {}) if experiment.get('model_contract') in ACTION_TEMPORAL_CONTRACTS else None
         metrics = read('metrics.jsonl', True) or []
         contract = experiment.get('model_contract')
         is_planner = isinstance(contract, str) and contract in PLANNER_CONTRACTS
@@ -315,7 +322,7 @@ def snapshot(root: Path, now=None):
         if not (heartbeat or experiment or metrics or evaluations):
             continue
         ages = []
-        for name in ('heartbeat.json', 'experiment.json', 'metrics.jsonl', 'evaluation.json'):
+        for name in ('heartbeat.json', 'experiment.json', 'metrics.jsonl'):
             try:
                 ages.append(max(0, now - safe_file(root, str(relative / name)).stat().st_mtime))
             except (OSError, ValueError):
@@ -327,13 +334,13 @@ def snapshot(root: Path, now=None):
                      'status': status, 'updated_seconds_ago': min(ages) if ages else None,
                      'heartbeat': numbers(heartbeat, ('epoch', 'batch_offset', 'best_eval_mse', 'cumulative_wall_seconds')),
                      'metrics': [planner_metrics(item, is_planner, is_recovery) for item in metrics],
-                     'progress': numbers(experiment, ('completed_epochs', 'requested_epochs')),
+                     'progress': progress,
                      'is_waypoint_planner': is_planner, 'is_recovery_planner': is_recovery, 'flight_scores': flights,
                      'flight_evaluation_role': flight_report.get('evaluation_role')
                          if flight_report.get('evaluation_role') in ('development', 'held_out') else 'unspecified',
                      'flight_evaluation_identity': flight_evaluation_identity(flight_report) if flights else None,
                      'candidate_comparisons': candidate_comparisons(read('candidate-comparison.json') or {}),
-                     'novel_development': novel_development(read('novel-development.json') or {}) if is_recovery else None,
+                     'novel_development': novel,
                      'phases': [{'name': p.get('name') if isinstance(p.get('name'), str) and p.get('name') in
                                  ('initial', 'warm', 'corrections', 'merge', 'final', 'evaluation',
                                   'warm-development', 'final-development') else 'stage',
@@ -392,7 +399,7 @@ function recoveryCharts(parent,rows){
  for(let [title,keys,unit,note] of charts){el('h3',title,parent);legend(parent,keys.length===1?['Training']:['Training','Validation']);plot(parent,rows,keys,unit);let reading='Training '+fmt(last[keys[0]])+' cm';if(keys.length>1)reading+=' · Validation '+fmt(last[keys[1]])+' cm';let noteEl=el('p',reading+'. '+note,parent);noteEl.className='caption'}
 }
 function render(data){let main=document.getElementById('runs');main.replaceChildren();if(!data.runs.length)el('p','No run records found.',main);
- for(let run of data.runs){let box=el('section',undefined,main);el('h2',run.name,box);let p=el('p',run.status+' · updated '+fmt(run.updated_seconds_ago)+' seconds ago',box);p.className='muted';let last=run.metrics.at(-1)||{};let epoch=last.epoch??run.progress.completed_epochs??0;let total=run.progress.requested_epochs;let cards=el('div',undefined,box);cards.className='cards';card(cards,'Epoch',fmt(epoch)+(total?' / '+fmt(total):''));
+ for(let run of data.runs){let box=el('section',undefined,main);el('h2',run.name,box);let done=['complete','epoch_budget'].includes(run.status);let label=done?'Training complete':run.status;let p=el('p',label+' · Last training update '+fmt(run.updated_seconds_ago)+' seconds ago',box);p.className='muted';let last=run.metrics.at(-1)||{};let epoch=last.epoch??run.progress.completed_epochs??0;let total=run.progress.requested_epochs;let cards=el('div',undefined,box);cards.className='cards';card(cards,run.progress.configured_epoch_ceiling?'Pilot epochs':'Epoch',fmt(epoch)+(total?' / '+fmt(total):''));if(run.novel_development){let n=run.novel_development;el('p','Flight evaluation '+(n.status==='complete'?'complete':'partial')+' · Model '+n.candidate.completed_episodes+'/48 · Original '+n.parent.completed_episodes+'/48',box).className='muted';}if(run.progress.configured_epoch_ceiling){el('p','Pilot limit: '+total+' epoch(s). Configured training ceiling: '+run.progress.configured_epoch_ceiling+' epochs.',box).className='caption';}
  if(run.is_recovery_planner){card(cards,'Training objective',fmt(last.train_objective));card(cards,'Validation objective',fmt(last.eval_objective))}else if(run.is_waypoint_planner){card(cards,'Training waypoint error',fmt(last.train_waypoint_rmse_cm)+' cm');card(cards,'Validation waypoint error',fmt(last.eval_waypoint_rmse_cm)+' cm')}else{card(cards,'Training loss',fmt(last.train_mse));card(cards,'Validation loss',fmt(last.eval_mse))}
  card(cards,'Epoch time',fmt(last.epoch_seconds)+' s');if(total){let progress=el('progress',undefined,box);progress.max=total;progress.value=epoch;progress.setAttribute('aria-label','Epoch progress')}
  let head=el('div',undefined,box);head.className='chart-head';el('h3',run.is_recovery_planner?'Objective':'Loss',head);let toggle=el('button','Log scale',head);toggle.setAttribute('aria-pressed',String(logarithmic));toggle.onclick=()=>{logarithmic=!logarithmic;render(data)};legend(box);if(run.is_recovery_planner){plot(box,run.metrics,['train_objective','eval_objective'],'Objective',logarithmic)}else{plot(box,run.metrics,['train_mse','eval_mse'],'MSE (m²)',logarithmic)}let cap=el('p',run.is_recovery_planner?'Lower is better. DAgger examples follow the recovery teacher; anchor examples preserve frozen-parent behavior. The objective also includes any configured residual penalty.':'Lower is better. Validation uses separate simulated scenes that are not used for gradient updates.',box);cap.className='caption';
