@@ -1,6 +1,33 @@
 # Full-model fine-tuning pilot
 
-Status: preparation only; no new training has launched.
+Status: the three-update Studio MPS viability probe passed. Full-trainer
+checkpoint/resume acceptance and a learning-quality pilot remain pending.
+
+## Measured viability
+
+On 2026-11-04, isolated source `cdcebe296ae80209cb7780d29933885d86e72cd0`
+ran one genuine 128-frame training window through three FP32 MPS optimizer
+updates. All 6,335,810 parameters were trainable; early/late vision, BatchNorm
+affine weights, waypoint head, projection, GRU and residual groups had finite,
+nonzero gradients and changed weights. Three individual squeeze/excitation
+tensors had zero gradients on this sample; this is not proof that every tensor
+receives a nonzero gradient on every sample. BatchNorm running buffers stayed
+unchanged. Before training, predictions exactly matched the selected epoch2
+checkpoint on this window.
+
+Warm steps took 0.707 and 0.704 seconds per window (128 images); the first
+step took 3.923 seconds. Sampled maximum MPS driver allocation was 8.27 GB,
+and no new swap was observed. Total guarded process time was 10.76 seconds.
+This is a one-window benchmark, not whole-dataset throughput or flight quality.
+At this measured batch1 rate, 246,325 full windows would take roughly 48 hours
+of step time alone, so old cached-feature epoch timings do not carry over.
+
+Proof SHA256:
+`193d4579986d3350d7022d0a32d8f9ed003fb7eeaeda37e68c8e4f8c908d2717`.
+Runtime evidence is kept outside Git in `.runtime/full-finetune-prep/completed/`.
+The probe artifact was hash-verified on mounted NAS; it is explicitly
+evaluation-only, not a resumable trainer checkpoint. No navigation improvement
+or full-trainer NAS resume has been demonstrated by this probe.
 
 The user requested testing an unfrozen current model before moving to EVA-02.
 This supersedes the proposed larger-backbone experiment, not the paused schedule.
