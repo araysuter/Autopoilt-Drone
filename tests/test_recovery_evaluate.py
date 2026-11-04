@@ -225,6 +225,22 @@ def retention_checkpoint():
     return saved
 
 
+def appearance_checkpoint():
+    from drone_nav.appearance_sampling import ORIGIN_WEIGHTS, origin_quotas
+    saved = retention_checkpoint()
+    saved['identity'].update(schema=evaluation.TRAINER_APPEARANCE, appearance={
+        'origin_weights': dict(ORIGIN_WEIGHTS), 'origin_sample_quotas': origin_quotas(25),
+        'epoch_budget': 'old_anchor_plus_old_dagger_only',
+        'validation_selection': 'unchanged_old_anchor_and_old_dagger_balanced',
+        'new_appearance_validation': 'reported_separately_not_used_for_checkpoint_selection',
+        'compatibility_report_sha256': 'f' * 64,
+        'resolved_cache_refs': [{'path': '/new/train.json', 'sha256': 'f' * 64},
+                                {'path': '/new/validation.json', 'sha256': 'f' * 64}]})
+    saved['identity']['source']['source_sha256'].update(
+        {'appearance_features.py': 'e' * 64, 'appearance_sampling.py': 'e' * 64})
+    return saved
+
+
 @pytest.fixture
 def retained_references(tmp_path, monkeypatch):
     # Reuse the cache module's tiny real-array fixtures. Only raw RGB validation
@@ -258,6 +274,111 @@ def retained_references(tmp_path, monkeypatch):
     saved['identity']['teacher'] = teacher
     monkeypatch.setattr(recovery_training, 'verify_teacher_quality', lambda *args: teacher)
     return saved, view, train, val
+
+
+@pytest.fixture
+def appearance_references(tmp_path, monkeypatch, request):
+    import test_recovery_features
+    from test_appearance_features import material_source, build
+    from drone_nav import appearance_features
+    from drone_nav.planner_sim import planner_settings
+    # Tiny real-array old/new caches share the full environment contract. Only
+    # the raw simulator/actor fixture validator is isolated, as in cache tests.
+    monkeypatch.setattr(test_recovery_features, 'ENVIRONMENT', planner_settings('diverse20-v1'))
+    saved, view, train, val = request.getfixturevalue('retained_references')
+    monkeypatch.setattr(appearance_features, '_load_material_manifest',
+                        lambda path, **kwargs: json.loads(Path(path).read_text()))
+    sidecars = []
+    for split, seed, appearance_seed in (('train', 840000, 2100000), ('validation', 940000, 3100000)):
+        raw, parent, quality = material_source(tmp_path / ('material-' + split),
+            split=split, seed=seed, appearance_seed=appearance_seed)
+        sidecars.append(build(raw, parent, quality, tmp_path / ('material-cache-' + split)))
+        saved['train_scene_seeds' if split == 'train' else 'validation_scene_seeds'].append(seed)
+    refs = saved['identity']['references']
+    refs.update(appearance_train_caches=[{'path': str(sidecars[0]), 'sha256': evaluation.checkpoint_sha256(sidecars[0])}],
+                appearance_validation_caches=[{'path': str(sidecars[1]), 'sha256': evaluation.checkpoint_sha256(sidecars[1])}])
+    tr, va, proof = appearance_features.validate_appearance_cache_splits(
+        [item['path'] for item in refs['train_caches'] + refs['appearance_train_caches']],
+        [item['path'] for item in refs['validation_caches'] + refs['appearance_validation_caches']])
+    template = appearance_checkpoint()
+    saved['identity'].update(schema=evaluation.TRAINER_APPEARANCE, appearance=template['identity']['appearance'])
+    saved['identity']['source']['source_sha256'].update(template['identity']['source']['source_sha256'])
+    saved['identity']['appearance'].update(
+        compatibility_report_sha256=__import__('hashlib').sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest(),
+        resolved_cache_refs=[tr[-1]['resolved_cache_ref'], va[-1]['resolved_cache_ref']])
+    return saved, sidecars, view
+
+
+def test_v3_accepts_new_origins_without_changing_inference_or_old_validation():
+    saved = appearance_checkpoint()
+    assert saved['model_contract'] == retention_checkpoint()['model_contract']
+    assert evaluation.validate_checkpoint(saved, saved['environment_metadata'], [650040])['evaluation_role'] == 'development'
+    for change in (
+        {'origin_weights': {'legacy_anchor': .25, 'retention': .25, 'old_dagger': .5, 'new_dagger': 0}},
+        {'epoch_budget': 'all_new_endpoints'}, {'validation_selection': 'new_appearance_loss'},
+        {'new_appearance_validation': 'used_for_best_checkpoint'},
+        {'origin_sample_quotas': {'legacy_anchor': 6, 'retention': 6, 'old_dagger': 7, 'new_dagger': 6}},
+        {'compatibility_report_sha256': 'bad'},
+    ):
+        changed = deepcopy(saved)
+        changed['identity']['appearance'].update(change)
+        with pytest.raises(ValueError, match='Appearance origins'):
+            evaluation.validate_checkpoint(changed, changed['environment_metadata'], [650040])
+
+
+def test_v3_verifies_real_rgb_sidecars_parity_retention_and_old_epoch_budget(appearance_references):
+    saved, sidecars, view = appearance_references
+    before = {path: path.read_bytes() for path in [*sidecars, view]}
+    assert evaluation.verify_references(saved) == saved['identity']['references']
+    assert saved['identity']['epoch_samples'] == 25  # New RGB does not add optimizer updates.
+    assert all(path.read_bytes() == value for path, value in before.items())
+
+
+@pytest.mark.parametrize('mutation', ['compatibility', 'resolved', 'missing_sidecar', 'raw_cache',
+                                    'parity', 'split_seed', 'inflated_epoch', 'v2_new_origins'])
+def test_v3_rejects_relabeling_unbound_rgb_or_changed_training_semantics(appearance_references, mutation):
+    saved, sidecars, _ = appearance_references
+    refs, appearance = saved['identity']['references'], saved['identity']['appearance']
+    if mutation == 'compatibility':
+        appearance['compatibility_report_sha256'] = '0' * 64
+    elif mutation == 'resolved':
+        appearance['resolved_cache_refs'][0]['sha256'] = '0' * 64
+    elif mutation == 'missing_sidecar':
+        refs['appearance_train_caches'] = []
+    elif mutation == 'raw_cache':
+        header = json.loads(sidecars[0].read_text())
+        refs['appearance_train_caches'] = [header['base_cache_ref']]
+    elif mutation == 'parity':
+        header = json.loads(sidecars[0].read_text())
+        parity = Path(header['parity_report_ref']['path'])
+        value = json.loads(parity.read_text()); value['accepted'] = False
+        parity.write_text(json.dumps(value))
+        header['parity_report_ref']['sha256'] = evaluation.checkpoint_sha256(parity)
+        sidecars[0].write_text(json.dumps(header))
+        refs['appearance_train_caches'][0]['sha256'] = evaluation.checkpoint_sha256(sidecars[0])
+    elif mutation == 'split_seed':
+        saved['train_scene_seeds'].remove(840000)
+    elif mutation == 'inflated_epoch':
+        from drone_nav.appearance_sampling import origin_quotas
+        saved['identity']['epoch_samples'] += 5
+        appearance['origin_sample_quotas'] = origin_quotas(saved['identity']['epoch_samples'])
+    else:
+        saved['identity']['schema'] = evaluation.TRAINER_RETENTION
+    with pytest.raises(ValueError):
+        evaluation.verify_references(saved)
+
+
+def test_v3_source_checks_preserve_old_actor_bytes_and_bind_new_cache_sampler():
+    saved = appearance_checkpoint()
+    current = deepcopy(saved['identity']['source'])
+    current['git_revision'] = 'f' * 40
+    current['source_sha256']['recovery_evaluate.py'] = 'f' * 64
+    evaluation.validate_training_source(saved, current)  # New reporter, unchanged actor/cache contract.
+    for field in ('action_temporal_model.py', 'retention_features.py', 'appearance_features.py', 'appearance_sampling.py'):
+        changed = deepcopy(current)
+        changed['source_sha256'][field] = 'f' * 64
+        with pytest.raises(ValueError, match='source differs'):
+            evaluation.validate_training_source(saved, changed)
 
 
 def test_both_training_schemas_validate_without_changing_the_model_contract():

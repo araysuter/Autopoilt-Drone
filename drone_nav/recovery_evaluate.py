@@ -25,6 +25,7 @@ from .planner_evaluate import (checkpoint_sha256, checkpoint_suite, evaluate_rol
 SCHEMA = 'recovery-evaluation-v1'
 TRAINER_V1 = 'action-recovery-training-v1'
 TRAINER_RETENTION = 'action-recovery-training-v2-retention'
+TRAINER_APPEARANCE = 'action-recovery-training-v3-appearance-origins'
 MODES = ('normal', 'short_context16', 'action_zero')
 HISTORICAL_DEVELOPMENT = tuple(range(600000, 600120)) + tuple(range(600200, 600280)) + tuple(range(650000, 650040))
 CONSUMED_TEST_SEEDS = tuple(range(700000, 700120))
@@ -39,7 +40,8 @@ SEED_ALIASES = {
 }
 SOURCE_FILES = ('recovery_evaluate.py', 'action_temporal_model.py', 'dagger_data.py',
                 'planner_evaluate.py', 'planner_model.py', 'planner_sim.py', 'outdoor_env.py',
-                'scene_suite.py', 'scenes.py', 'sim.py', 'recovery_training.py', 'recovery_teacher.py', 'retention_features.py')
+                'scene_suite.py', 'scenes.py', 'sim.py', 'recovery_training.py', 'recovery_teacher.py', 'retention_features.py',
+                'appearance_features.py', 'appearance_sampling.py')
 INFERENCE_SOURCE_FILES = ('action_temporal_model.py', 'dagger_data.py', 'planner_model.py',
                           'planner_sim.py', 'outdoor_env.py', 'scene_suite.py', 'scenes.py', 'sim.py')
 
@@ -70,9 +72,9 @@ def source_identity():
 def validate_supervision_policy(identity):
     """The retention schema changes supervision/sampling, not inference inputs."""
     schema = identity.get('schema')
-    if schema not in (TRAINER_V1, TRAINER_RETENTION):
+    if schema not in (TRAINER_V1, TRAINER_RETENTION, TRAINER_APPEARANCE):
         raise ValueError('Unsupported recovery training schema')
-    if schema == TRAINER_RETENTION:
+    if schema in (TRAINER_RETENTION, TRAINER_APPEARANCE):
         expected = {'train_source_weights': {'anchor': .25, 'retention': .25, 'dagger': .5},
                     'validation_source_weights': {'anchor': .5, 'dagger': .5},
                     'anchor_supervision': 'frozen_parent_prediction',
@@ -80,6 +82,23 @@ def validate_supervision_policy(identity):
                     'dagger_supervision': 'verified_new_teacher_valid_endpoints'}
         if 'source_weights' in identity or any(identity.get(key) != value for key, value in expected.items()):
             raise ValueError('Retention training/validation weights or supervision semantics differ')
+    if schema == TRAINER_APPEARANCE:
+        from .appearance_sampling import ORIGIN_WEIGHTS, origin_quotas
+        count, appearance = identity.get('epoch_samples'), identity.get('appearance')
+        expected = {'origin_weights': ORIGIN_WEIGHTS, 'epoch_budget': 'old_anchor_plus_old_dagger_only',
+                    'validation_selection': 'unchanged_old_anchor_and_old_dagger_balanced',
+                    'new_appearance_validation': 'reported_separately_not_used_for_checkpoint_selection'}
+        required = set(expected) | {'origin_sample_quotas', 'compatibility_report_sha256', 'resolved_cache_refs'}
+        if (type(count) is not int or count < 1 or not isinstance(appearance, dict)
+                or set(appearance) != required
+                or any(appearance.get(key) != value for key, value in expected.items())
+                or not isinstance(appearance.get('origin_sample_quotas'), dict)
+                or any(type(value) is not int for value in appearance['origin_sample_quotas'].values())
+                or appearance.get('origin_sample_quotas') != origin_quotas(count)
+                or not is_sha256(appearance.get('compatibility_report_sha256'))
+                or not isinstance(appearance.get('resolved_cache_refs'), list)
+                or not 2 <= len(appearance['resolved_cache_refs']) <= 32):
+            raise ValueError('Appearance origins, fixed epoch budget or validation selection differ')
     return schema
 
 
@@ -91,7 +110,7 @@ def validate_checkpoint(saved, expected_settings, seeds, *, expected_model_metad
     context = context_length_from_contract(saved.get('model_contract'))
     if (saved.get('checkpoint_type') != 'recovery-training' or saved.get('resumable') is not True
             or not isinstance(saved.get('identity'), dict)
-            or saved['identity'].get('schema') not in (TRAINER_V1, TRAINER_RETENTION)):
+            or saved['identity'].get('schema') not in (TRAINER_V1, TRAINER_RETENTION, TRAINER_APPEARANCE)):
         raise ValueError('Only unedited recovery-training checkpoints may be evaluated')
     validate_supervision_policy(saved['identity'])
     if evaluation_role not in ('development', 'held_out'):
@@ -157,7 +176,10 @@ def validate_training_source(saved, current_source):
     identity = saved['identity'].get('source')
     recorded = identity.get('source_sha256') if isinstance(identity, dict) else None
     current = current_source.get('source_sha256')
-    required = INFERENCE_SOURCE_FILES + (('retention_features.py',) if saved['identity'].get('schema') == TRAINER_RETENTION else ())
+    schema = saved['identity'].get('schema')
+    required = INFERENCE_SOURCE_FILES + (('retention_features.py',) if schema in (TRAINER_RETENTION, TRAINER_APPEARANCE) else ())
+    if schema == TRAINER_APPEARANCE:
+        required += ('appearance_features.py', 'appearance_sampling.py')
     if not isinstance(recorded, dict) or not isinstance(current, dict) or any(
             not is_sha256(recorded.get(name)) or recorded.get(name) != current.get(name)
             for name in required):
@@ -172,7 +194,9 @@ def verify_references(saved):
         raise ValueError('Checkpoint lacks immutable training references')
     required = {'parent', 'teacher_quality', 'evaluation_ledger', 'train_caches', 'validation_caches'}
     schema = validate_supervision_policy(saved['identity'])
-    expected_keys = required | ({'retention_views'} if schema == TRAINER_RETENTION else set())
+    expected_keys = required | ({'retention_views'} if schema in (TRAINER_RETENTION, TRAINER_APPEARANCE) else set())
+    if schema == TRAINER_APPEARANCE:
+        expected_keys |= {'appearance_train_caches', 'appearance_validation_caches'}
     if set(references) != expected_keys:
         raise ValueError('Checkpoint training reference keys differ')
     checked = {}
@@ -211,6 +235,56 @@ def verify_references(saved):
                 manifests.append(manifest)
         else:
             checked[key] = check(references[key])
+    base_manifests = list(manifests)
+    if schema == TRAINER_APPEARANCE:
+        from .appearance_features import validate_appearance_cache_splits
+        for key in ('appearance_train_caches', 'appearance_validation_caches'):
+            values = references[key]
+            if not isinstance(values, list) or not values or len(values) > 16:
+                raise ValueError('Appearance cache references must be a bounded nonempty list')
+            checked[key] = [check(value) for value in values]
+        all_refs = [value for key in ('train_caches', 'validation_caches',
+                    'appearance_train_caches', 'appearance_validation_caches') for value in checked[key]]
+        if len({(value['path'], value['sha256']) for value in all_refs}) != len(all_refs):
+            raise ValueError('Appearance origins cannot duplicate or relabel existing cache references')
+        train, validation, compatibility = validate_appearance_cache_splits(
+            [item['path'] for item in checked['train_caches'] + checked['appearance_train_caches']],
+            [item['path'] for item in checked['validation_caches'] + checked['appearance_validation_caches']],
+            check_hashes=True)
+        new_train = train[len(checked['train_caches']):]
+        new_validation = validation[len(checked['validation_caches']):]
+        new_manifests = new_train + new_validation
+        sidecars = checked['appearance_train_caches'] + checked['appearance_validation_caches']
+        if (len(new_manifests) != len(sidecars) or any(
+                manifest.get('appearance_compatibility', {}).get('sidecar_ref') != reference
+                for manifest, reference in zip(new_manifests, sidecars))):
+            raise ValueError('New appearance origins require their exact verified material sidecars')
+        resolved = [manifest['resolved_cache_ref'] for manifest in new_manifests]
+        if (len({(value['path'], value['sha256']) for value in resolved}) != len(resolved)
+                or any((value['path'], value['sha256']) in
+                       {(old['path'], old['sha256']) for old in checked['train_caches'] + checked['validation_caches']}
+                       for value in resolved)):
+            raise ValueError('Appearance origins must resolve to distinct new RGB caches')
+        appearance = saved['identity']['appearance']
+        report_sha = hashlib.sha256(json.dumps(compatibility, sort_keys=True).encode()).hexdigest()
+        if (appearance['resolved_cache_refs'] != resolved
+                or appearance['compatibility_report_sha256'] != report_sha):
+            raise ValueError('Appearance compatibility report or resolved cache references differ')
+        for split, values in (('train', new_train), ('validation', new_validation)):
+            reserved = seed_list(saved.get('train_scene_seeds' if split == 'train' else 'validation_scene_seeds'), split)
+            for manifest in values:
+                if (manifest.get('source_name') != 'dagger' or manifest.get('split') != split
+                        or manifest.get('status') != 'complete'
+                        or manifest.get('parent_checkpoint_sha256') != saved['model_metadata']['parent_checkpoint_sha256']
+                        or manifest.get('encoder_sha256') != saved['model_metadata']['encoder_sha256']
+                        or manifest.get('source_environment_metadata') != saved['environment_metadata']
+                        or manifest.get('source_contract_hash') != saved['contract_hash']
+                        or not manifest.get('episodes') or any(type(episode.get('seed')) is not int
+                            or episode['seed'] not in reserved for episode in manifest['episodes'])):
+                    raise ValueError('Appearance cache parent/environment/split lineage differs from checkpoint')
+        # The teacher gate sees all actual DAgger sources, as in training; only
+        # the original caches below determine the unchanged optimizer budget.
+        manifests = train + validation
     if checked['parent']['sha256'] != saved['model_metadata']['parent_checkpoint_sha256']:
         raise ValueError('Frozen parent reference differs from model metadata')
     quality = json.loads(Path(checked['teacher_quality']['path']).read_text())
@@ -221,12 +295,12 @@ def verify_references(saved):
     for key, values in ledger.items():
         if not set(values) <= seed_list(saved.get(key), key):
             raise ValueError('Checkpoint does not preserve evaluation ledger reservations')
-    if schema == TRAINER_RETENTION:
+    if schema in (TRAINER_RETENTION, TRAINER_APPEARANCE):
         from .retention_features import validate_retention_view, RETENTION_SCHEMA, SELECTION_POLICY, TARGET_SEMANTICS
-        if any({manifest['source_name'] for manifest in manifests if manifest['split'] == split} != {'anchor', 'dagger'}
+        if any({manifest['source_name'] for manifest in base_manifests if manifest['split'] == split} != {'anchor', 'dagger'}
                for split in ('train', 'validation')):
             raise ValueError('Retention pilot requires separate anchor/DAgger base sources in each split')
-        base_counts = [manifest.get('included_count') for manifest in manifests if manifest['split'] == 'train']
+        base_counts = [manifest.get('included_count') for manifest in base_manifests if manifest['split'] == 'train']
         if (any(type(count) is not int or count < 1 for count in base_counts)
                 or type(saved['identity'].get('epoch_samples')) is not int
                 or saved['identity']['epoch_samples'] != sum(base_counts)):

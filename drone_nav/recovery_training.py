@@ -29,6 +29,7 @@ from .temporal_training import file_sha256, immutable_file, require_mps, tensor_
 from .training import atomic_save, mounted_nas
 
 TRAINER_SCHEMA = "action-recovery-training-v2-retention"
+APPEARANCE_TRAINER_SCHEMA = "action-recovery-training-v3-appearance-origins"
 SEED_ALIASES = {
     "train_scene_seeds": ("train_scene_seeds", "reserved_train_scene_seeds", "train_used_scene_seeds"),
     "validation_scene_seeds": ("validation_scene_seeds", "reserved_validation_scene_seeds", "validation_used_scene_seeds", "eval_scene_seeds"),
@@ -206,11 +207,14 @@ def sampler_audit(dataset, order) -> dict:
         selected = order[dataset.endpoints[order, 0] == index]
         eligible = len(episode["endpoint_indices"])
         source_counts[source] = source_counts.get(source, 0) + len(selected)
-        episodes.append({"source": source, "episode_id": episode["episode_id"], "seed": int(episode["seed"]),
+        episodes.append({"source": source, **({"origin": episode["sampling_origin"]} if "sampling_origin" in episode else {}),
+                         "episode_id": episode["episode_id"], "seed": int(episode["seed"]),
                          "eligible_endpoints": eligible, "sampled_endpoints": int(counts[index]),
                          "unique_sampled_endpoints": len(np.unique(selected)),
                          "mean_repetitions_per_eligible_endpoint": len(selected) / eligible if eligible else 0.})
+    origins = dataset.origin_labels(order) if hasattr(dataset, "origin_labels") else []
     return {"epoch_samples": len(order), "source_counts": source_counts, "episodes": episodes,
+            **({"origin_counts": {name: origins.count(name) for name in sorted(set(origins))}} if origins else {}),
             "retention_overlap": getattr(dataset, "retention_overlap_report", {})}
 
 
@@ -324,6 +328,10 @@ def build_parser():
     parser.add_argument("--parent-checkpoint", required=True, type=Path)
     parser.add_argument("--train-cache", required=True, action="append", type=Path)
     parser.add_argument("--val-cache", required=True, action="append", type=Path)
+    parser.add_argument("--appearance-train-cache", action="append", type=Path, default=[],
+                        help="Verified appearance sidecar; new DAgger origin gets a fixed quarter of the old epoch budget")
+    parser.add_argument("--appearance-val-cache", action="append", type=Path, default=[],
+                        help="Appearance validation sidecar; reported separately from unchanged old validation selection")
     parser.add_argument("--retention-view", required=True, action="append", type=Path,
                         help="Verified successful parent flights with real previous-action history; parent targets only")
     parser.add_argument("--teacher-quality-report", required=True, type=Path)
@@ -357,6 +365,11 @@ def build_parser():
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    appearance_mode = bool(args.appearance_train_cache or args.appearance_val_cache)
+    schema = APPEARANCE_TRAINER_SCHEMA if appearance_mode else TRAINER_SCHEMA
+    if appearance_mode and (not args.appearance_train_cache or not args.appearance_val_cache or
+                            args.anchor_weight != .25 or args.retention_weight != .25):
+        parser.error("Appearance pilot requires train/validation sidecars and fixed .25 anchor/.25 retention weights")
     if (not all(math.isfinite(v) and v > 0 for v in (args.epochs, args.stop_after_epochs, args.batch_size,
             args.max_seconds, args.learning_rate, args.grad_clip, args.max_resident_gib,
             args.model_memory_reserve_gib, args.threads)) or args.epochs > 50 or args.stop_after_epochs > args.epochs
@@ -379,14 +392,17 @@ def main(argv=None) -> int:
         raise ValueError("Resume checkpoint must belong to this run directory")
     checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
     if checkpoint and (checkpoint.get("checkpoint_type") != "recovery-training" or checkpoint.get("resumable") is not True
-                       or checkpoint.get("identity", {}).get("schema") != TRAINER_SCHEMA):
-        raise ValueError("Only unedited retention-schema recovery-training checkpoints can resume; legacy v1 requires a fresh run")
+                       or checkpoint.get("identity", {}).get("schema") != schema):
+        raise ValueError("Only unedited recovery-training checkpoints with this exact supervision schema can resume; legacy v1 requires a fresh run; changed origins also require a fresh run")
     if args.stop_after_epochs > (checkpoint["epoch"] if checkpoint else 0) + 5:
         raise ValueError("Each recovery invocation may complete at most five additional epochs before review")
     refs = {"parent": file_ref(args.parent_checkpoint), "teacher_quality": file_ref(args.teacher_quality_report),
             "evaluation_ledger": file_ref(args.evaluation_ledger),
             "train_caches": [file_ref(p) for p in args.train_cache], "validation_caches": [file_ref(p) for p in args.val_cache],
             "retention_views": [file_ref(p) for p in args.retention_view]}
+    if appearance_mode:
+        refs.update(appearance_train_caches=[file_ref(p) for p in args.appearance_train_cache],
+                    appearance_validation_caches=[file_ref(p) for p in args.appearance_val_cache])
     parent = torch.load(refs["parent"]["path"], map_location="cpu", weights_only=False)
     if parent.get("model_contract") != PARENT_MODEL_CONTRACT or parent.get("resumable") is False:
         raise ValueError("Recovery parent must be the unchanged original single-frame planner")
@@ -398,12 +414,28 @@ def main(argv=None) -> int:
                         baseline=checkpoint.get("memory", {}).get("baseline") if checkpoint else None)
     from .retention_features import RetentionSequenceDataset, estimate_retention_cache_bytes, validate_retention_training_splits
     train_manifests, val_manifests, view_manifests = validate_retention_training_splits(args.train_cache, args.val_cache, args.retention_view)
+    appearance_train, appearance_val, appearance_report = [], [], None
+    if appearance_mode:
+        from .appearance_features import validate_appearance_cache_splits
+        train_views, val_views, appearance_report = validate_appearance_cache_splits(
+            [*args.train_cache, *args.appearance_train_cache], [*args.val_cache, *args.appearance_val_cache])
+        appearance_train, appearance_val = train_views[len(train_manifests):], val_views[len(val_manifests):]
+        if any(not m.get("appearance_compatibility", {}).get("sidecar_ref") for m in [*appearance_train, *appearance_val]):
+            raise ValueError("New appearance origins require verified material sidecars; old caches cannot be relabeled")
+        train_manifests, val_manifests = train_views, val_views
     manifests = [*train_manifests, *val_manifests]
     settings, contract_hash = verified_environment(parent, manifests)
     teacher = verify_teacher_quality(report, manifests, refs["teacher_quality"]["sha256"])
     if any(m.get("parent_checkpoint_sha256") != refs["parent"]["sha256"] for m in manifests):
         raise ValueError("Recovery feature cache frozen parent differs")
     estimated = estimate_retention_cache_bytes(args.train_cache, retention_view_paths=args.retention_view) + estimate_retention_cache_bytes(args.val_cache)
+    if appearance_mode:
+        appearance_train_paths = [Path(m["resolved_cache_ref"]["path"]) for m in appearance_train]
+        appearance_val_paths = [Path(m["resolved_cache_ref"]["path"]) for m in appearance_val]
+        estimated += estimate_retention_cache_bytes(appearance_train_paths) + estimate_retention_cache_bytes(appearance_val_paths)
+        # Composition preserves old/new datasets for array ownership and adds
+        # one global endpoint/index view (32bytes per addressable endpoint).
+        estimated += 32 * (sum(m["included_count"] for m in manifests) + sum(v["included_count"] for v in view_manifests))
     headroom = guard.preflight(estimated + int(args.model_memory_reserve_gib * GIB), stage="recovery resident features")
     budget = min(int(args.max_resident_gib * GIB), max(0, headroom - int(args.model_memory_reserve_gib * GIB)))
     if estimated > budget:
@@ -412,6 +444,18 @@ def main(argv=None) -> int:
         resident=True, max_ram_gib=budget / GIB, check_hashes=False, progress_callback=lambda _: guard.check())
     val_data = RetentionSequenceDataset(args.val_cache, split="validation", context_length=args.context_length,
         resident=True, max_ram_gib=(budget - train_data.resident_bytes) / GIB, check_hashes=False, progress_callback=lambda _: guard.check())
+    if appearance_mode:
+        from .appearance_sampling import AppearanceSequenceDataset, ORIGIN_WEIGHTS, origin_quotas
+        remaining = budget - train_data.resident_bytes - val_data.resident_bytes
+        new_train = RetentionSequenceDataset(appearance_train_paths, split="train", context_length=args.context_length,
+            resident=True, max_ram_gib=remaining / GIB, check_hashes=False, progress_callback=lambda _: guard.check())
+        new_val = RetentionSequenceDataset(appearance_val_paths, split="validation", context_length=args.context_length,
+            resident=True, max_ram_gib=(remaining - new_train.resident_bytes) / GIB, check_hashes=False,
+            progress_callback=lambda _: guard.check())
+        train_data = AppearanceSequenceDataset(train_data, new_train, split="train")
+        val_data = AppearanceSequenceDataset(val_data, new_val, split="validation")
+        if train_data.resident_bytes + val_data.resident_bytes > budget:
+            raise MemoryGuardError("Appearance composition indexes exceed the explicit resident RAM ceiling")
     provenance = split_provenance(parent, train_data, val_data, ledger)
     if set(train_data.source_names) != {"anchor", "retention", "dagger"} or set(val_data.source_names) != {"anchor", "dagger"}:
         raise ValueError("Training requires anchor/retention/DAgger; validation remains anchor/DAgger only")
@@ -421,7 +465,7 @@ def main(argv=None) -> int:
     epoch_samples = int(train_data.base_epoch_samples)
     if epoch_samples < 1:
         raise ValueError("Retention training requires an unchanged positive base epoch sample count")
-    identity = {"schema": TRAINER_SCHEMA, "model_contract": model_contract(args.context_length), "references": refs,
+    identity = {"schema": schema, "model_contract": model_contract(args.context_length), "references": refs,
                 "source": source_identity(), "teacher": teacher, "seed": args.seed, "epochs": args.epochs,
                 "context_length": args.context_length, "batch_size": args.batch_size, "learning_rate": args.learning_rate,
                 "weight_decay": args.weight_decay, "grad_clip": args.grad_clip, "threads": args.threads,
@@ -432,6 +476,13 @@ def main(argv=None) -> int:
                 "retention_overlap": getattr(train_data, "retention_overlap_report", {}),
                 "dagger_supervision": "verified_new_teacher_valid_endpoints", "precision": "fp32",
                 "environment_metadata": settings, "contract_hash": contract_hash, "seed_reservations": provenance}
+    if appearance_mode:
+        identity["appearance"] = {"origin_weights": ORIGIN_WEIGHTS, "epoch_budget": "old_anchor_plus_old_dagger_only",
+            "origin_sample_quotas": origin_quotas(epoch_samples),
+            "validation_selection": "unchanged_old_anchor_and_old_dagger_balanced",
+            "new_appearance_validation": "reported_separately_not_used_for_checkpoint_selection",
+            "compatibility_report_sha256": hashlib.sha256(json.dumps(appearance_report, sort_keys=True).encode()).hexdigest(),
+            "resolved_cache_refs": [m["resolved_cache_ref"] for m in [*appearance_train, *appearance_val]]}
     if checkpoint and checkpoint.get("identity") != identity:
         raise ValueError("Recovery resume identity differs: source/parent/cache/teacher/ledger/objective changed")
     torch.set_num_threads(args.threads)
@@ -452,12 +503,15 @@ def main(argv=None) -> int:
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.learning_rate, weight_decay=args.weight_decay)
     epoch, offset, updates, best, totals, previous_seconds = 0, 0, 0, None, {}, 0.
     learning_signal_batches = 0
+    origin_totals = {}
     temporal_initial = tensor_fingerprint(model, trainable=True)
     if checkpoint:
         epoch, offset, updates = checkpoint["epoch"], checkpoint["batch_offset"], checkpoint["optimizer_updates"]
         if not 0 <= epoch <= args.epochs or not 0 <= offset <= epoch_samples:
             raise ValueError("Invalid recovery checkpoint epoch/batch offset")
         best, totals, previous_seconds = checkpoint["best_validation_objective"], checkpoint["train_source_totals"], checkpoint["cumulative_wall_seconds"]
+        if appearance_mode:
+            origin_totals = checkpoint["train_origin_totals"]
         temporal_initial = checkpoint["update_evidence"]["initial_temporal_sha256"]
         learning_signal_batches = checkpoint["learning_signal_batches"]
         optimizer.load_state_dict(checkpoint["optimizer"])
@@ -523,6 +577,7 @@ def main(argv=None) -> int:
                  "optimizer": optimizer.state_dict(), "epoch": epoch, "completed_epochs": epoch, "batch_offset": offset,
                  "optimizer_updates": updates, "best_validation_objective": best, "train_source_totals": totals,
                  "learning_signal_batches": learning_signal_batches,
+                 **({"train_origin_totals": origin_totals} if appearance_mode else {}),
                  "cumulative_wall_seconds": previous_seconds + time.monotonic() - started,
                  "rng_python": random.getstate(), "rng_numpy": np.random.get_state(), "rng_torch": torch.get_rng_state(),
                  "rng_mps": torch.mps.get_rng_state() if device.type == "mps" else None, "memory": guard.report(),
@@ -565,6 +620,8 @@ def main(argv=None) -> int:
                 optimizer.step()
                 learning_signal_batches += int(bool((rows[:, 0] > 0).any()))
                 accumulate(totals, labels, rows)
+                if appearance_mode:
+                    accumulate(origin_totals, train_data.origin_labels(ids), rows)
                 offset += len(ids)
                 updates += 1
                 session_updates += 1
@@ -572,7 +629,7 @@ def main(argv=None) -> int:
             if offset < len(order) or expired():
                 break
             model.eval()
-            validation, seen = {}, 0
+            validation, appearance_validation, seen = {}, {}, 0
             with torch.no_grad():
                 for begin in range(0, len(val_data), args.batch_size):
                     if expired():
@@ -583,7 +640,13 @@ def main(argv=None) -> int:
                     rows = detail.cpu().numpy()
                     if not np.isfinite(rows).all():
                         raise ValueError("Nonfinite recovery validation objective")
-                    accumulate(validation, val_data.source_labels(ids), rows)
+                    labels = np.asarray(val_data.source_labels(ids))
+                    if appearance_mode:
+                        is_new = np.asarray(val_data.origin_labels(ids)) == "new_dagger"
+                        accumulate(validation, labels[~is_new], rows[~is_new])
+                        accumulate(appearance_validation, labels[is_new], rows[is_new])
+                    else:
+                        accumulate(validation, labels, rows)
                     seen += len(ids)
                     write_status()
             if seen != len(val_data):
@@ -601,12 +664,17 @@ def main(argv=None) -> int:
                       "sampler_audit": epoch_sampling,
                       "optimizer_updates": updates, "residual_penalty": args.residual_penalty,
                       "device": device.type, "precision": "fp32", "simulator_only": True}
+            if appearance_mode:
+                if set(appearance_validation) != {"dagger"}:
+                    raise ValueError("Appearance validation has no usable canonical teacher endpoints")
+                metric.update(training_origins=reports(origin_totals), validation_appearance_sources=reports(appearance_validation),
+                              training_origin_weights=ORIGIN_WEIGHTS)
             with metrics_path.open("a") as stream:
                 stream.write(json.dumps(metric, allow_nan=False) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
             epoch += 1
-            offset, totals = 0, {}
+            offset, totals, origin_totals = 0, {}, {}
             improved = best is None or score < best
             best = score if improved else best
             diagnostic("epoch_end")

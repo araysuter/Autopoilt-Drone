@@ -232,6 +232,101 @@ def test_epoch_stage_stop_is_resumable_without_changing_fifty_epoch_ceiling(setu
     assert read(run)["epoch"] == 2
 
 
+def test_appearance_origin_training_keeps_old_budget_and_validation_and_resumes_exactly(setup, tmp_path, monkeypatch):
+    """Real origin composition/window batching and optimizer; cache validation is a declared double."""
+    from drone_nav.recovery_features import RecoverySequenceDataset
+    arguments, _, _, _, paths = setup
+    for path in paths:
+        m = json.loads(path.read_text()); m["included_count"] = 4; path.write_text(json.dumps(m))
+    view_path = tmp_path / "retention.json"
+    view_manifest = json.loads(view_path.read_text()); view_manifest["included_count"] = 4
+    view_path.write_text(json.dumps(view_manifest))
+    extras = []
+    for split, old in (("train", paths[1]), ("validation", paths[3])):
+        path = tmp_path / f"appearance-{split}.json"
+        m = json.loads(old.read_text()); m.update(appearance=True, split=split)
+        path.write_text(json.dumps(m)); extras.append(path)
+
+    class ArraysDataset(RecoverySequenceDataset):
+        def __init__(self, paths, *, split, context_length, retention_view_paths=(), **kwargs):
+            self.paths = list(paths)
+            self.cache_manifests = [json.loads(p.read_text()) for p in paths]
+            self.context_length = context_length
+            new = self.cache_manifests[0].get("appearance", False)
+            sources = ["dagger"] if new else ["anchor", "dagger"] + (["retention"] if retention_view_paths else [])
+            self.source_names = sorted(set(sources))
+            self.base_epoch_samples = 4 if new else 8
+            self.episodes, self._arrays, endpoints = [], [], []
+            for i, source in enumerate(sources):
+                ids = np.arange(i * 4, i * 4 + 4)
+                seed = (801000 if split == "train" else 901000) if new else (
+                    100 if source == "anchor" else 800000) if split == "train" else (200 if source == "anchor" else 900000)
+                self.episodes.append({"source_name": source, "episode_id": f"{new}-{i}", "seed": seed,
+                    "endpoint_indices": ids, "focus_endpoint_indices": ids[2:], "background_endpoint_indices": ids[:2]})
+                endpoints.extend((i, row) for row in range(4))
+                features = np.zeros((4, 3840), np.float32); features[:, :2] = [.1, .2]
+                targets = np.full((4, 3, 3), .7 if new else .2 if source == "dagger" else np.nan, np.float32)
+                self._arrays.append({"features": features, "states": np.zeros((4, 13), np.float32),
+                    "actions": np.zeros((4, 9), np.float32), "targets": targets})
+            self.endpoints = np.asarray(endpoints, np.int64)
+            self.scene_seeds = {e["seed"] for e in self.episodes}
+            self.scene_ids = {str(s) for s in self.scene_seeds}
+            self.resident_bytes, self.manifest_hash = 100, str(new) + split
+            self.retention_overlap_report = {}
+        def _episode_arrays(self, index):
+            return self._arrays[index]
+
+    module = sys.modules["drone_nav.retention_features"]
+    module.RetentionSequenceDataset = ArraysDataset
+    def validate(train, val):
+        def views(items):
+            return [{**json.loads(p.read_text()), "resolved_cache_ref": {"path": str(p), "sha256": training.file_sha256(p)},
+                     "appearance_compatibility": {"sidecar_ref": {"path": str(p), "sha256": training.file_sha256(p)}}} for p in items]
+        return views(train), views(val), {"appearance_version_only": True}
+    monkeypatch.setitem(sys.modules, "drone_nav.appearance_features", SimpleNamespace(validate_appearance_cache_splits=validate))
+    def args(run):
+        return arguments(run) + ["--appearance-train-cache", str(extras[0]), "--appearance-val-cache", str(extras[1])]
+    full, resumed = tmp_path / "appearance-full", tmp_path / "appearance-resumed"
+    assert training.main(args(full)) == 0
+    baseline = tmp_path / "original-initialization"
+    assert training.main(arguments(baseline)) == 0
+    assert read(full)["update_evidence"]["initial_temporal_sha256"] == read(baseline)["update_evidence"]["initial_temporal_sha256"]
+    assert training.main(args(resumed) + ["--stop-after-updates", "3"]) == 2
+    partial = read(resumed)
+    assert partial["batch_offset"] == 6 and sum(x["samples"] for x in partial["train_origin_totals"].values()) == 6
+    assert training.main(args(resumed) + ["--resume", str(resumed / "latest.pt")]) == 0
+    a, b = read(full), read(resumed)
+    assert a["identity"] == b["identity"]
+    assert a["identity"]["schema"] == training.APPEARANCE_TRAINER_SCHEMA
+    assert a["identity"]["epoch_samples"] == 8  # New data and retention do not inflate updates.
+    assert a["optimizer_updates"] == b["optimizer_updates"] == 8
+    assert a["update_evidence"]["frozen_unchanged"]
+    for key in a["model"]:
+        assert torch.equal(a["model"][key], b["model"][key])
+    for index, state in a["optimizer"]["state"].items():
+        for key, value in state.items():
+            assert torch.equal(value, b["optimizer"]["state"][index][key])
+    assert (full / "metrics.jsonl").read_text() == (resumed / "metrics.jsonl").read_text()
+    first = json.loads((full / "metrics.jsonl").read_text().splitlines()[0])
+    assert first["sampler_audit"]["origin_counts"] == {"legacy_anchor": 2, "retention": 2, "old_dagger": 2, "new_dagger": 2}
+    assert first["validation_sources"]["dagger"]["samples"] == 4
+    assert first["validation_appearance_sources"]["dagger"]["samples"] == 4
+    assert first["validation_appearance_sources"]["dagger"]["supervision_mse"] != first["validation_sources"]["dagger"]["supervision_mse"]
+    assert first["validation_objective"] == .5 * first["validation_sources"]["anchor"]["objective"] + .5 * first["validation_sources"]["dagger"]["objective"]
+    # An old-schema checkpoint cannot become an appearance resume by changing flags.
+    s = read(resumed); s["identity"]["schema"] = training.TRAINER_SCHEMA; torch.save(s, resumed / "latest.pt")
+    with pytest.raises(ValueError, match="schema"):
+        training.main(args(resumed) + ["--resume", str(resumed / "latest.pt")])
+    # The new-origin API cannot relabel a historical cache without a sidecar.
+    def relabeled(train, val):
+        train, val, report = validate(train, val)
+        train[-1]["appearance_compatibility"]["sidecar_ref"] = None
+        return train, val, report
+    monkeypatch.setitem(sys.modules, "drone_nav.appearance_features", SimpleNamespace(validate_appearance_cache_splits=relabeled))
+    with pytest.raises(ValueError, match="old caches cannot be relabeled"):
+        training.main(args(tmp_path / "relabeled"))
+
+
 @pytest.mark.parametrize("change,message", [("rejected", "explicitly accepted"), ("source", "source/contract"),
     ("prefix", "actual-failure-prefix"), ("cache_teacher", "teacher provenance"), ("ledger", "consumed tests")])
 def test_quality_and_consumed_evaluation_gates(setup, tmp_path, change, message):
@@ -425,7 +520,8 @@ def test_compact_ancestral_split_reservations_are_recursive_and_enforced():
         training.split_provenance(parent, train, val, {})
 
 
-def test_real_recovery_cache_model_and_trainer_integrate_without_encoder_calls(tmp_path, monkeypatch):
+@pytest.mark.parametrize("appearance", [False, True])
+def test_real_recovery_cache_model_and_trainer_integrate_without_encoder_calls(tmp_path, monkeypatch, appearance):
     import test_recovery_features as fixtures
     from test_temporal_model import FakeParent
     from drone_nav.action_temporal_model import ActionTemporalWaypointPlanner, encoder_sha256, load_action_temporal_state
@@ -481,6 +577,21 @@ def test_real_recovery_cache_model_and_trainer_integrate_without_encoder_calls(t
     monkeypatch.setattr(training, "MemoryGuard", Guard)
     monkeypatch.setattr(training, "teacher_source_identity", lambda: teacher)
     monkeypatch.setattr(training, "source_identity", lambda: {"git_revision": "test", "source_sha256": {}})
+    appearance_args = []
+    if appearance:
+        import test_appearance_features as material_fixtures
+        from drone_nav import appearance_features
+        monkeypatch.setattr(material_fixtures, "ENCODER", encoder_sha256(parent_model))
+        monkeypatch.setattr(appearance_features, "_load_material_manifest",
+                            lambda path, **kwargs: json.loads(Path(path).read_text()))
+        for split, seed, appearance_seed in (("train", 840000, 2100000), ("validation", 940000, 3100000)):
+            root = tmp_path / ("material-" + split); root.mkdir()
+            source, _, _ = material_fixtures.material_source(root / "raw", split=split,
+                seed=seed, appearance_seed=appearance_seed)
+            raw = json.loads(source.read_text()); raw["teacher_quality_report_sha256"] = sha256(quality)
+            source.write_text(json.dumps(raw))
+            sidecar = material_fixtures.build(source, parent, quality, root / "cache")
+            appearance_args += ["--appearance-train-cache" if split == "train" else "--appearance-val-cache", str(sidecar)]
     encoder_calls = []
     def make_model(*, context_length):
         model = ActionTemporalWaypointPlanner(context_length=context_length, parent=parent_model)
@@ -492,7 +603,7 @@ def test_real_recovery_cache_model_and_trainer_integrate_without_encoder_calls(t
         "--train-cache", str(dagger_train), "--val-cache", str(anchor_val), "--val-cache", str(dagger_val),
         "--retention-view", str(view),
         "--teacher-quality-report", str(quality), "--evaluation-ledger", str(ledger), "--run-dir", str(run),
-        "--epochs", "1", "--stop-after-epochs", "1", "--batch-size", "2", "--threads", "1", "--allow-local-smoke"]) == 0
+        "--epochs", "1", "--stop-after-epochs", "1", "--batch-size", "2", "--threads", "1", "--allow-local-smoke", *appearance_args]) == 0
     saved = read(run)
     restored = ActionTemporalWaypointPlanner(context_length=128, parent=parent_model)
     load_action_temporal_state(restored, saved)
@@ -504,5 +615,12 @@ def test_real_recovery_cache_model_and_trainer_integrate_without_encoder_calls(t
     assert saved["identity"]["retention_overlap"]["rows_dagger_invalid"] == 1
     assert saved["reserved_test_scene_seeds"] == list(range(700120, 700200))
     assert not set(saved["reserved_test_scene_seeds"]) & set(saved["test_selection_scene_seeds"])
+    if appearance:
+        assert saved["identity"]["schema"] == training.APPEARANCE_TRAINER_SCHEMA
+        assert saved["identity"]["appearance"]["origin_sample_quotas"] == {
+            "legacy_anchor": 2, "retention": 2, "old_dagger": 2, "new_dagger": 2}
+        metrics = json.loads((run / "metrics.jsonl").read_text())
+        assert metrics["validation_sources"]["dagger"]["samples"] == 5
+        assert metrics["validation_appearance_sources"]["dagger"]["samples"] == 5
     for name, value in parent_model.state_dict().items():
         assert torch.equal(saved["model"]["parent." + name], value)

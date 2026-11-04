@@ -81,6 +81,23 @@ not controls for the new suite. Preparation source and command notes are in
 `.runtime/novel48-evaluation-prep/`.
 See [the protocol](NOVEL_SCENE_PROTOCOL.md) for CLI and final-freeze details.
 
+### Live implementation handoff after user Continue
+
+Collector-only source committed and published at1cc0f1f6ddc18c8f96893a8eedb1f16fdab8e01c
+(tree6663c2db03e8355dd7d903c3f34a381ba2de83ce). eval_audit owns separate Studio
+checkout drone-material-collect and a two-flight MPS preflight with source,
+reservation, teacher and RGB/15-array checks. Do not duplicate its job. Full60
+collection waits for root review of preflight; planned40train and20validation,
+seeds840000..39/940000..19 require audited exclusion union. One worker,900sec
+collection cap; incomplete manifests remain incomplete, never relabeled.
+
+Root combined47tests passed; reviewer accepted collector and cache/sampler/trainer.
+sequence_data finalizes full producer/cache integration and runtime encoding commands.
+memory_model finalizes strictV3 evaluator reader/tests, noGPU. temporal_training
+prepares runtime-only5update MPS/resume proof and fresh1epoch command, noGPU yet.
+Commit final training source before new learner checkout; no edits to pinned jobs.
+The GitHub transient update_ref error recovered; current branch head above.
+
 ### Current next step: training-only appearance pilot
 
 The paired appearance diagnostic is COMPLETE, 12/12 once, in 81.21 seconds.
@@ -101,7 +118,8 @@ Root authorized a SMALL appearance-data pilot after this evidence. Active agents
   fresh disjoint training and validation geometry,20families, bounded pilot.
 - sequence_data: actual changed RGB encoding and narrow explicit cache metadata
   compatibility; never relabel old features as color augmentation.
-- temporal_training: read-only one-epoch learner initialization/objective proposal.
+- temporal_training: implement minimal explicit old/new DAgger origin quotas
+  in sampler/trainer, coordinated with sequence_data, plus tests; no GPU yet.
 - failure_code_review: review new data/cache boundaries before deployment.
 
 Do not duplicate these tasks. Code remains local until reviewed and committed
@@ -111,8 +129,16 @@ Preserve original-skill retention; new material values must not copy evaluation
 palettes. All views of one geometry stay in one split. Do not train on960/970.
 A new run/data identity is required. No gated architecture change in this first
 appearance-only pilot; residual regression remains a separate hypothesis.
-Choose learner initialization and sampling from reviewed evidence, not blind
-epoch8 continuation. Start with one bounded epoch and actual flight checks.
+Selected pilot: fresh zero-residual head, same original parent/context128,
+seed17; fresh optimizer/RNG/run identity. Sample .25 legacy parent anchors,
+.25 actual-action retention, .25 old DAgger, .25 new appearance DAgger.
+Fixed246325samples/482updates, batch512/LR1e-4, one bounded epoch with flight
+checks before extension. New appearance targets use canonical teacher, never
+distill parent failures on new colors. Architecture/gating unchanged.
+GitHub source head still0015a502. Docs-only commit4112cd7c4f8d28c80ce724d1280e6ee51d96ee9d
+(tree6801e80dc713374adc9476356dcbd2633212d71e) exists, but two update_ref calls
+failed with transient GraphQL errors. Recheck actual head before publishing;
+local handoff is newer than that orphan commit. No CLI push fallback.
 Full novel results are verified onNAS and published separately to dashboard;
 legacy40 remains unchanged. Completed proof:
 .runtime/novel48-evaluation-prep/deployment-efd626b/completed/completion-handoff.json.
