@@ -81,6 +81,109 @@ not controls for the new suite. Preparation source and command notes are in
 `.runtime/novel48-evaluation-prep/`.
 See [the protocol](NOVEL_SCENE_PROTOCOL.md) for CLI and final-freeze details.
 
+### Latest decision: completed V3 epoch1 evaluation, one continuation block
+
+All96 flights completed1787.60sec, no missingcases/no swap, source/checkpoints/
+NASverified; dashboardnewrunupdated. V3epoch1:5success/22collisions/2bounds/
+19timeouts. Parent:11success/27collisions/10bounds/0timeouts, exactsameoutcomes
+as priorbaseline. Originalremainsselected; no claimed navigationimprovement.
+LatestexportSHA04dcb23aff6990402f2396d959a5f767c7d260bb7a365e457bd89d4e0c2b8e7a.
+Completion local .runtime/material-pilot-prep/v3-novel-development/completed/
+comparison-completion-handoff.json; timing-summary.json nexttoit. Medianoutside
+rollout time~51–55sec vs~9sec oldrun, cause notindividuallyprofiled.
+
+Rootauthorized ONEcontinued5epochblock1→6 onexisting2dd4/data/objective,
+max1800sec, exactordinarylatestresume(corestatevsimmutable59bede),482updates
+perepoch/B512/LR1e-4/NASperepoch/no-newswap. temporal_training ownslaunch;
+checkactualprocesses/handoff, neverduplicate. This is firstcontinuationblock
+fornewappearance data. No furtherunchangedblocksifthisdoesnotimproveflight.
+eval_audit doesread-onlytimeoutanalysis vsparent+oldV2results, noGPU/replay.
+memory_model preparespostblockevaluation withsame2dd4registration andverified
+freshparentcache; latest6+valbestifdifferent,96candidateflights/2400sec iftwo,
+48/1800sec ifone. NoGPUevaluationuntiltrainingdoneandverifiedgate. Keepstrict
+source/cacheidentity; no activecheckoutoptimization. Stallanalysis willguide
+nextdecision.19timeouts areobserved, exactmechanism notyetestablished.
+
+### Latest backup and evaluation checkpoint
+
+Canonical material raw HF publication COMPLETE in existingPRIVATEbucket
+araysuter/Autopoilt-Drone, datasets/material-pilot-001/
+018c7260f9be58b29a5ac098ec889aafb3dfa245bace5d29cf5b41059d38390a.
+1001objects/5,444,817,123bytes includingcompletionmarker;1000payloads
+restored/SHAverified onStudio, markerlast, privacyverifiedbefore/after.
+Projectedbucket19,693,346,171bytes below100GB. NASraw996files preserved.
+Proof collectioncheckout .runtime/material-pilot-001/hf-publication-001/publication-verification.json
+SHAccded4b341dbb55cf6d4c209d8129e1a6551b8a43aac05a9ec9f42e7ff7ef9b8.
+The earlierapprovalrejection wasresolved bysame-review exactuserauthorization;
+no blockerremains andno bypasswasused.
+
+At01:06UTC evaluationstillhealthy73/96flights after1397sec, zero newswap.
+Candidate36complete/4success vsparent37complete/8success, unmatchedpartial.
+Do NOTtreattheseasfinal orstartanotherlearner.1800sec capunchanged.
+
+### Current stage: epoch1 complete, paired evaluation running
+
+Pilot completed1epoch/482updates in264.04seconds and STOPPED beforeepoch2.
+Source2dd4 remains pinned. Immutable latest59bede13314d866f2a8ab477cb727a65cbdccbacdcd798eaf9a929832cb88304;
+best8ddf376eaebb46f8b50386549da7d952c148ceaef703e52e98cd8f730a4878ec.
+Exactsame model/optimizer/RNG; source/parent/finite/NAS/no-swap allverified.
+Local candidate proof:
+.runtime/appearance-round-001/learner-preparation-001/candidate-verification.json.
+Trainobjective.00706356; oldvalidation.00988666; newappearanceMSE.0202138.
+These losses are not navigation success evidence.
+
+Independentgate passed and rootstandingconditionalacceptance applied.
+96fresh pairedflights now running:48candidate+48originalparent,4workers,
+1800sec cap, coordinator51014/tmuxv3-appearance-epoch001-comparison.
+Output /Users/generator/ai/drone-material-train/.runtime/novel48-comparisons/v3-appearance-epoch001.
+Read progress.json/log/processes. At496sec26/96 complete(13each), stillpartial.
+Do NOTstarttraining/duplicateevaluation orsilentlyextendwallbudget.
+Frozenplan2bb38a3571fb15cc81eb6d85c2ce2c749c15842edd96c50f605f341acae60396.
+Launchhandoff .runtime/material-pilot-prep/v3-novel-development/comparison-launch-handoff.json.
+Oncompleteverifyfull48perrole/NAS/source andpublishonlynewrun'snovel-development.json.
+OldparentcachewasNOTreused, all960000developmentconsumed, no970finalopened.
+
+HF uploadworker was rejected beforeexecution byautomaticapprovalreview for
+missing evidence ofspecificrawpayloadauthorization. NoHFobjectsuploaded.
+Root supplied actualuserquotes authorizing alltargetedtrainingdatasets in
+theidentifiedprivate araysuter/Autopoilt-Drone bucket, plus100GBcap/singleiteration
+constraint, to SAMEagent/SAMEreviewforreconsideration. Neverbypass viaotherpath.
+Reconsideration SUCCEEDED withactualuserquotes onSAMEworker/action; uploadPID55532
+launched,nice19/16MiBspayloadcap/noGPU. No userreconfirmationneeded.
+NAS all996files rehashedverified; uploadstillinprogress, no completionclaim.
+
+### Pilot now running, collection and feature gates complete
+
+Live training runstudio-appearance-001 onStudioMPS source2dd4, coordinator46561,
+learner46564. Oneepoch only,482updates,900sec cap; noepoch2authorized.
+At00:37UTC261/482updates, no new swap. Read actualheartbeat/processes now,
+do not treat these historicalPIDs/counts as current. Independentreviewer approved
+smoke: exactNAS3+2vs5, initialoriginalparentparity0error, frozenweights/source
+unchanged, finite/no-swap. Runtime learner-001/proof.json andsmoke/proof.json.
+
+Collection complete435.45sec:40train+20val,18,737observations,16,183eligible;
+2,554invalidteacher observations kept/masked. RawNAS5.44GB hashverified.
+Featureencoding+NASverification87.35sec,290.56MB; maxliveparityerror5.01e-6,
+zero new swap. See local material-cache-handoff/studio-encoding-receipt.json.
+
+Dashboard nowPID48619 from2dd4 andnewrun atsame100.110.197.4:8765, read-only
+Tailscale-only. Oldresultsnotcopied. It exposesglobal50epochceiling, notactive
+blocktarget; the actual command stopsafter1. Do notmodifyrunning source tofixlabel.
+
+memory_model freshV3noveldevelopmentregistration+CPUqualification COMPLETE:
+48/48teacher success, identical48 geometry/appearance/initialRGB toconsumed
+olddevelopment. Runtime material-train/.runtime/novel48-v3-development-001.
+Fresh96flight comparison(candidate+originalparent)1800sec,max4workers prepared;
+rootconditionalauthorization NOWgiven to memory_model: independentlyverify
+actualepoch1complete/finite/NAS/source/checkpointhashes/no-new-swap/GPUidle,
+latest/bestmodelidentity plusnewregistration/qualification, thenfreezeandlaunch.
+Do notwaitnextheartbeatifallPASS. Failurestopswithreport. No modelpromotion
+or additionaltrainingepochs implied. Publishcompleteverifiedresult tonewrun.
+No finalgeometryopened. Do notreuseoldparentcacheundersilentlychangedloader.
+audit_dataset nowpublishesONEcanonicalnewrawmaterialiteration directlyStudio
+toexistingprivateHF, quota<=100GB, no duplicatefeatures/checkpoints, no deletion
+ofoldreferenceddata; uploads MUSTNOTgate training/evaluation.
+
 ### Latest runtime pipeline state
 
 Source pipeline committed at2dd4cff6c2fd9c37866cda0a05fb7c2a812b6e0d
