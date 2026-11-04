@@ -26,6 +26,7 @@ SCHEMA = 'recovery-evaluation-v1'
 TRAINER_V1 = 'action-recovery-training-v1'
 TRAINER_RETENTION = 'action-recovery-training-v2-retention'
 TRAINER_APPEARANCE = 'action-recovery-training-v3-appearance-origins'
+CURRENT_POLICY_CACHE_SCHEMA = 'planner-current-policy-material-feature-cache-v1'
 MODES = ('normal', 'short_context16', 'action_zero')
 HISTORICAL_DEVELOPMENT = tuple(range(600000, 600120)) + tuple(range(600200, 600280)) + tuple(range(650000, 650040))
 CONSUMED_TEST_SEEDS = tuple(range(700000, 700120))
@@ -41,7 +42,8 @@ SEED_ALIASES = {
 SOURCE_FILES = ('recovery_evaluate.py', 'action_temporal_model.py', 'dagger_data.py',
                 'planner_evaluate.py', 'planner_model.py', 'planner_sim.py', 'outdoor_env.py',
                 'scene_suite.py', 'scenes.py', 'sim.py', 'recovery_training.py', 'recovery_teacher.py', 'retention_features.py',
-                'appearance_features.py', 'appearance_sampling.py')
+                'appearance_features.py', 'appearance_sampling.py',
+                'current_policy_features.py', 'current_policy_collection.py')
 INFERENCE_SOURCE_FILES = ('action_temporal_model.py', 'dagger_data.py', 'planner_model.py',
                           'planner_sim.py', 'outdoor_env.py', 'scene_suite.py', 'scenes.py', 'sim.py')
 
@@ -172,6 +174,28 @@ def validate_checkpoint(saved, expected_settings, seeds, *, expected_model_metad
             'test_selection_overlap': sorted(requested & reservations['test_selection']), 'overlap': []}
 
 
+def uses_current_policy_sidecars(references):
+    """Dispatch only a hash-bound explicit sidecar schema, never a filename."""
+    found = False
+    for key in ('appearance_train_caches', 'appearance_validation_caches'):
+        values = references.get(key, [])
+        if not isinstance(values, list) or len(values) > 16:
+            raise ValueError('Appearance cache references must be a bounded list')
+        for reference in values:
+            if (not isinstance(reference, dict) or set(reference) != {'path', 'sha256'}
+                    or not isinstance(reference['path'], str) or not Path(reference['path']).is_absolute()
+                    or not is_sha256(reference['sha256'])):
+                raise ValueError('Malformed immutable appearance reference')
+            path = Path(reference['path'])
+            if not path.is_file() or checkpoint_sha256(path) != reference['sha256']:
+                raise ValueError('Appearance sidecar reference file hash differs')
+            header = json.loads(path.read_text())
+            if not isinstance(header, dict):
+                raise ValueError('Appearance sidecar header must be an object')
+            found |= header.get('schema_version') == CURRENT_POLICY_CACHE_SCHEMA
+    return found
+
+
 def validate_training_source(saved, current_source):
     identity = saved['identity'].get('source')
     recorded = identity.get('source_sha256') if isinstance(identity, dict) else None
@@ -180,6 +204,8 @@ def validate_training_source(saved, current_source):
     required = INFERENCE_SOURCE_FILES + (('retention_features.py',) if schema in (TRAINER_RETENTION, TRAINER_APPEARANCE) else ())
     if schema == TRAINER_APPEARANCE:
         required += ('appearance_features.py', 'appearance_sampling.py')
+        if uses_current_policy_sidecars(saved['identity'].get('references', {})):
+            required += ('current_policy_features.py', 'current_policy_collection.py')
     if not isinstance(recorded, dict) or not isinstance(current, dict) or any(
             not is_sha256(recorded.get(name)) or recorded.get(name) != current.get(name)
             for name in required):
@@ -237,7 +263,6 @@ def verify_references(saved):
             checked[key] = check(references[key])
     base_manifests = list(manifests)
     if schema == TRAINER_APPEARANCE:
-        from .appearance_features import validate_appearance_cache_splits
         for key in ('appearance_train_caches', 'appearance_validation_caches'):
             values = references[key]
             if not isinstance(values, list) or not values or len(values) > 16:
@@ -247,6 +272,13 @@ def verify_references(saved):
                     'appearance_train_caches', 'appearance_validation_caches') for value in checked[key]]
         if len({(value['path'], value['sha256']) for value in all_refs}) != len(all_refs):
             raise ValueError('Appearance origins cannot duplicate or relabel existing cache references')
+        if uses_current_policy_sidecars(checked):
+            from .current_policy_features import validate_appearance_cache_splits
+            # The adapter and raw producer are part of this checkpoint's source
+            # contract, in addition to the immutable original inference files.
+            validate_training_source(saved, source_identity())
+        else:
+            from .appearance_features import validate_appearance_cache_splits
         train, validation, compatibility = validate_appearance_cache_splits(
             [item['path'] for item in checked['train_caches'] + checked['appearance_train_caches']],
             [item['path'] for item in checked['validation_caches'] + checked['appearance_validation_caches']],

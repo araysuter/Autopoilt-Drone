@@ -232,7 +232,25 @@ def test_epoch_stage_stop_is_resumable_without_changing_fifty_epoch_ceiling(setu
     assert read(run)["epoch"] == 2
 
 
-def test_appearance_origin_training_keeps_old_budget_and_validation_and_resumes_exactly(setup, tmp_path, monkeypatch):
+def test_explicit_current_policy_sidecar_dispatch_preserves_legacy_validator(tmp_path, monkeypatch):
+    old, current, unknown = (tmp_path / name for name in ("old.json", "current.json", "unknown.json"))
+    old.write_text(json.dumps({"schema_version": "planner-material-feature-cache-v1"}))
+    current.write_text(json.dumps({"schema_version": training.CURRENT_APPEARANCE_CACHE_SCHEMA}))
+    unknown.write_text(json.dumps({"schema_version": "not-a-supported-cache"}))
+    legacy = lambda *args: "legacy"
+    new = lambda *args: "current"
+    monkeypatch.setitem(sys.modules, "drone_nav.appearance_features", SimpleNamespace(validate_appearance_cache_splits=legacy))
+    monkeypatch.setitem(sys.modules, "drone_nav.current_policy_features", SimpleNamespace(validate_appearance_cache_splits=new))
+    assert training.appearance_cache_validator([old]) is legacy
+    assert training.appearance_cache_validator([old, current]) is new
+    assert training.appearance_cache_validator([current, old]) is new
+    # Unknown versions are passed to the unchanged strict validator, never
+    # admitted by guessing a producer or relabeling them as current-policy data.
+    assert training.appearance_cache_validator([unknown]) is legacy
+
+
+@pytest.mark.parametrize("current_adapter", [False, True])
+def test_appearance_origin_training_keeps_old_budget_and_validation_and_resumes_exactly(setup, tmp_path, monkeypatch, current_adapter):
     """Real origin composition/window batching and optimizer; cache validation is a declared double."""
     from drone_nav.recovery_features import RecoverySequenceDataset
     arguments, _, _, _, paths = setup
@@ -245,6 +263,8 @@ def test_appearance_origin_training_keeps_old_budget_and_validation_and_resumes_
     for split, old in (("train", paths[1]), ("validation", paths[3])):
         path = tmp_path / f"appearance-{split}.json"
         m = json.loads(old.read_text()); m.update(appearance=True, split=split)
+        if current_adapter:
+            m["schema_version"] = training.CURRENT_APPEARANCE_CACHE_SCHEMA
         path.write_text(json.dumps(m)); extras.append(path)
 
     class ArraysDataset(RecoverySequenceDataset):
@@ -284,6 +304,7 @@ def test_appearance_origin_training_keeps_old_budget_and_validation_and_resumes_
                      "appearance_compatibility": {"sidecar_ref": {"path": str(p), "sha256": training.file_sha256(p)}}} for p in items]
         return views(train), views(val), {"appearance_version_only": True}
     monkeypatch.setitem(sys.modules, "drone_nav.appearance_features", SimpleNamespace(validate_appearance_cache_splits=validate))
+    monkeypatch.setitem(sys.modules, "drone_nav.current_policy_features", SimpleNamespace(validate_appearance_cache_splits=validate))
     def args(run):
         return arguments(run) + ["--appearance-train-cache", str(extras[0]), "--appearance-val-cache", str(extras[1])]
     full, resumed = tmp_path / "appearance-full", tmp_path / "appearance-resumed"
@@ -323,6 +344,7 @@ def test_appearance_origin_training_keeps_old_budget_and_validation_and_resumes_
         train[-1]["appearance_compatibility"]["sidecar_ref"] = None
         return train, val, report
     monkeypatch.setitem(sys.modules, "drone_nav.appearance_features", SimpleNamespace(validate_appearance_cache_splits=relabeled))
+    monkeypatch.setitem(sys.modules, "drone_nav.current_policy_features", SimpleNamespace(validate_appearance_cache_splits=relabeled))
     with pytest.raises(ValueError, match="old caches cannot be relabeled"):
         training.main(args(tmp_path / "relabeled"))
 

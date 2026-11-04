@@ -30,6 +30,7 @@ from .training import atomic_save, mounted_nas
 
 TRAINER_SCHEMA = "action-recovery-training-v2-retention"
 APPEARANCE_TRAINER_SCHEMA = "action-recovery-training-v3-appearance-origins"
+CURRENT_APPEARANCE_CACHE_SCHEMA = "planner-current-policy-material-feature-cache-v1"
 SEED_ALIASES = {
     "train_scene_seeds": ("train_scene_seeds", "reserved_train_scene_seeds", "train_used_scene_seeds"),
     "validation_scene_seeds": ("validation_scene_seeds", "reserved_validation_scene_seeds", "validation_used_scene_seeds", "eval_scene_seeds"),
@@ -52,6 +53,16 @@ def load_evaluation_ledger(path: Path) -> dict:
     if consumed & set(ledger.get("reserved_test_scene_seeds", [])):
         raise ValueError("Fresh reserved test scenes must be separate from consumed/development scenes")
     return ledger
+
+
+def appearance_cache_validator(paths):
+    """Dispatch only the explicit new sidecar contract; preserve old validation."""
+    if any(json.loads(Path(path).read_text()).get("schema_version") == CURRENT_APPEARANCE_CACHE_SCHEMA
+           for path in paths):
+        from .current_policy_features import validate_appearance_cache_splits
+    else:
+        from .appearance_features import validate_appearance_cache_splits
+    return validate_appearance_cache_splits
 
 
 def compact_reservations(*nodes) -> dict:
@@ -416,7 +427,8 @@ def main(argv=None) -> int:
     train_manifests, val_manifests, view_manifests = validate_retention_training_splits(args.train_cache, args.val_cache, args.retention_view)
     appearance_train, appearance_val, appearance_report = [], [], None
     if appearance_mode:
-        from .appearance_features import validate_appearance_cache_splits
+        validate_appearance_cache_splits = appearance_cache_validator(
+            [*args.appearance_train_cache, *args.appearance_val_cache])
         train_views, val_views, appearance_report = validate_appearance_cache_splits(
             [*args.train_cache, *args.appearance_train_cache], [*args.val_cache, *args.appearance_val_cache])
         appearance_train, appearance_val = train_views[len(train_manifests):], val_views[len(val_manifests):]

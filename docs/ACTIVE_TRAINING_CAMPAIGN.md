@@ -81,6 +81,163 @@ not controls for the new suite. Preparation source and command notes are in
 `.runtime/novel48-evaluation-prep/`.
 See [the protocol](NOVEL_SCENE_PROTOCOL.md) for CLI and final-freeze details.
 
+### Current-policy pilot source reviewed; preflight deployment authorized
+
+Root75combinedtests passed50.12sec, reviewer accepted collector and complete
+cache/trainer/reader pipeline. Collector-only commit4c2236c5fc8991b16d8326c0fdb960796e8b393f,
+tree441371d80093ef0169f0f9cdc75787e377742a4f. eval_audit owns separateStudio
+/Users/generator/ai/drone-current-collect deployment/pin and1train+1val preflight,
+shared360sec cap (actualactorreference validationcost), actualreservation/source/
+actor0de/encoder4c/teacher002/NAS+GPUidle gates. Neverupdateproducercheckout.
+
+RootstandingconditionalGO: afterfailure_code_review independentlyacceptsactual
+preflightproof (arrays/action9/native128/source/no-swap), resume39+19 withsame
+plans+checkpoint/source, oneMPSworker/shared1800sec hardcap/no retries. Reviewer
+maytellcollectorPASS directly; don'twaitrootnextheartbeat. Preserveallpartial
+outputs. No training untilnewactualRGBcaches/loader/RAM/MPS gates passed.
+Newpipelinecode remainslocal untilrootpublishesnextcommit; oldsource2dd untouched.
+
+### Next intervention: current-policy DAgger, preparation authorized
+
+CPUposthocteacheranalysis complete1.05sec,1060valid/139unsafe_origin masked.
+026near-goal candidatewaypointlengths.604/.507/.490xteacher vsparent.845/.698/.634;
+046validlateobservations mostlypointawayfromteacher, notjustshortpoints.
+Evidence reports .runtime/material-pilot-prep/epoch006-posthoc-teacher-001/.
+Exactduplicatedtrainingtargetaudit464rows cosine.9986, weightedaverage length
+99.98%parent, so generic cancellation/lengthpenalty notsupported asmaincause.
+Concretecoveragegap: all40newappearanceflights fleworiginalparent4c007;
+NO V3epoch1/6 realbehavior/actionhistories intraining.
+
+Rootauthorizedminimal NEWcurrent_policy_collection.py/tests/docs byeval_audit:
+40NEWtrain850000..39/20val950000..19 pendingfullreservationaudit, same20families/
+materialprofile/base-correctivebalance, frozenV3epoch6actor0de209/context128/
+realaction9/currentteacherquality002. Oldproducer/cacheimpl bytesunchanged.
+2flightpreflightthenfull60 bounded1800s afterrootreview/commit+idleGPU. Optional
+separate2TRAINONLY safeearlyprefix teacher-takeover physicalproof, nothiddenextra
+trainingepisodes; reuseexistingcore. Noevaltracesaddedtotraining.
+
+Combineold40parentappearance+new40current inexistingepisode-balanced newDAQ
+origin≈12.5%each, old25%anchor/25%retention/25%oldDAQ unchanged. Exact246325
+samples/482updates, same3cbfreshhead fromoriginal4c, samearchitecture/objective,
+onefreshmatchedpilotonly afterdata/cache/MPSgates. Noresumingregressedepoch6.
+temporal_training coordinatesdataadapter: retainoldcachevalidatorbytes, but
+minimalexplicitnewtrainer/readercontractbranch inNEWcheckout allowedifneeded.
+Nevermonkeypatch/relabelcurrentdataasoldprofile. Per-currentvalidationmetric
+canberuntimeposthoc; oldcheckpointselectionconstant, mixture clearlylabelled.
+Actualper-behavior allocation mustbeverified, zeroeligibleepisodes surfaced.
+
+sequence_data currentlyownsapprovedFOURFLIGHTMPSchunkproof only, afterreviewPASS:
+2singles+onecount2, source2dd/epoch6 cases0,1, passivefullstreamdigests,
+550sactive+50sshutdownreserve. COMPLETEPASS227.91sec/GPUreleased:
+exactRGB/state/action9/prediction/commands/fulltrajectory streams matchedtwo
+cases across2singlesvsonecount2. Singles136.55sec vschunk91.24sec (1.497x
+measuredtwo-casewallratio), no swap. ProofSHA978a2eab1f6a38e5e2170f669716bb6476c0bcf9af9aef0e0012d1a1d3da866e
+at material-train/.runtime/chunk-equivalence-001/proof.json. No count4/8adoption.
+Afterproof, sequence_data designs NEWcurrentpolicycacheadapter/encoder onactual
+newRGB, preservingoldercachebytes/identity. No newcollectionGPU untilrootcommit.
+
+### Current diagnosis: replays complete, expert comparison and efficiency proof next
+
+All3instrumentedepoch6replayspassed101.92sec/strictMPS/no retries/no swap,
+nativeendfields reproduced/sourceweightsunchanged, all25files274.36MB NASverified.
+Local metadata .runtime/material-pilot-prep/epoch006-three-case-001/.
+Traceanalysis SHA2603ece8a52bf3b09dfadd5e7e5c72ddf0b9e95570fd19893d33c1b07acf4af0.
+016earlycollisionstillmoving~.44m/s.046 approached1.971m, thenmovedaway and
+collided6.089m; last10smoved3.56m withoutnewbestprogress.026timeoutwasSTILL
+PROGRESSING(last10spath2.87m/gained2.36m), final1.32m, no8cmstop/revisits;
+candidatefirstpointmedian.199m vsparent same-statecounterfactual.282m.
+DoNOTcallalltimeoutsstationarystalls orclaimmemory/routingcauseproven.
+
+Active authorizednextwork:
+- eval_audit CPU-onlyposthoccanonicalteacher labels onrecorded3actual10Hzstates,
+  exactsource/teacherquality/scene, comparecandidate+parentshadowdirections,
+  length/MSE/invalidlabels; <=600s, noGPU/replay/sourcechange.
+- temporal_training read-onlyobjective/historydistributiondiagnosis; prioritize
+  CURRENTpolicy DAgger onfreshtrainseeds vsisolatedlosschange, noepoch7/code.
+- sequence_data runtime-onlyactualMPSchunk equivalence proof,2singlesvs1count2
+  onconsumeddevindices0,1,epoch6immutable/source2dd; atmost4flights<=600s,
+  PASSIVEobs/state/action9/prediction/command/pose streamdigests preferred.
+  No core sourceedits. Mustreceivefailure_code_reviewPASS+verifyGPUidlebefore
+  launching underrootstandingconditionalGO. Keepfullbefore/aftervalidators;
+  preservenativereports/checkpoints, no retries/no swap. Actualtimingandnumerical
+  proof required beforeadoptingcount4; CPUtoyproofaloneisnotsufficient.
+- failure_code_review ownsreviewofthatboundedchunkproof, noGPUitself.
+No furthertraining untilposthoc/traceevidenceguidesnewdata/objectivepilot.
+Originalselected4c007 preserved. Existingheld-out970geometryunopened.
+
+### Offline comparison complete; three-case trace gate approved
+
+Offline reconciliation verified all96native reports; finalbest47 hadcompleted
+postchecks beforeprocess teardown. Preservedoriginalpartial/95accepted/
+2390.52sec interruptionrecord; no replay/fakedexit0. Supplementalproof
+6d5ee47baa32033584f0e98bbeddfd1eba45b326455a8ff6782e74c96f9d46a2.
+Fullscores latest6=1/48(19collision3bounds25timeout), best5=2/48
+(23collision7bounds16timeout), parent11/48. Bothlostall5epoch1successes
+ANDall11parentsuccesses;zeroof19epoch1timeoutsrescued. No unchangedtraining.
+
+Root readboundplan andapprovedtrace execution02:40UTC:
+Studio material-train/.runtime/epoch006-three-case-001/bound-plan.json
+SHA04aa797d4fb989c1ff61051ec04093c2e5f7a7b3d91e1321f66e5f705c6faaab.
+root-gate.json SHA29b4ea514d046a20b49df0f647d718191f7ac7546b7efdcdee2a0469314b5f00.
+ActualGPUidleverified; source2dd4/runtime8c51df05/epoch6CP0de209 unchanged.
+eval_audit ownsdetachedlaunch/execution; checkprocessesandoutputbeforeaction.
+Exactly3cases960016/046/026, parent-shadowON/posthocteacherOFF,600sec,
+512MiBtracecap/no retries, actualNASmirror. These casesnowcollision7.1958s,
+collision52.6625s, timeout60s respectively; originalpredeclaredlistpreserved.
+No moretraining/newsceneGPUwork untiltracesreviewed. Nativeendfieldscompare;
+historicalfullpath/commands unavailable, do notclaimequivalencebeyondproof.
+
+### Current stage: more training regressed; stop unchanged recipe, trace failures
+
+Continuation comparison coordinator STOPPEDpartial at2390.52sec within2400cap,
+95/96accepted. Latest6FULL48=1success/19collision/3bounds/25timeouts, worse
+thanepoch1=5/48 andparent11/48. Noepoch7orfurtherunchangedtraining authorized.
+Best5accepted47=2success/23collision/7bounds/15timeouts, case47interrupted.
+However finalbest47native report existscomplete/verified+logprintedcomplete
+beforecoordinatortermination. memory_model is OFFLINEvalidating/reconciling
+allpostchecks/hash/identity; preserveoriginalpartialprogress/interruptrecord,
+neverfakeexit0. Ifvalid, supplementalcompletionproof+fullmerged/dashboardexport;
+otherwise reportmissingproofbeforeanyboundedmissingcasefollowup. NoGPUretryyet.
+
+Rootauthorizedeval_audit deployPREPAREONLY reviewedruntime replay8c51df05 on
+Studio, fixedcases960016/046/026 andepoch6immutable0de209. Mustwaitwholecomparison
+completionproof, bindnative48+summary/plan/source2dd/registration/checkpoint.
+Parent-shadowON(counterfactualonly), posthocteacherOFFinitially. Sendrootboundplan
+SHA/fields+GPUidleforgate review; then3actualMPSreplays<=600sec/no retries/NAS.
+No sourcecheckoutchanges. Script/localhandoff .runtime/material-pilot-prep/
+replay_epoch006.py, REPLAY_EPOCH006_HANDOFF.md, epoch006-replay-preparation.json.
+Independent6CPUtests/reviewerPASS. Loggingispassive; nativeendoutcome/steps/
+distance reproduce, original fullpath/commands unavailable acknowledged.
+Goal diagnoseactualcommands/progress/reversals insteadofassumingstationarystalls,
+8cmshrinkage, loops ormodelcapacity. DoNOTrepeatmoreepochswhilethisisunresolved.
+
+### Current stage: epochs2–6 complete, latest/best flight comparison authorized
+
+Block completed01:43:54UTC in1206.81sec, epochs2–6/2410newupdates/2892total,
+no epoch7. Allfive local+NASversions/source/finite/parent/no-swap verified.
+Latestepoch6 SHA0de2099d27903cac40b4b94d9b2ddf6043c4e2672ae34395da4ad36e633cd382;
+oldvalidation-bestepoch5 SHA145d4c85995c452cc394751ef547c829d6a301d8aab44b5f98062510ffde7901.
+Modeltensorsdiffer. Handoff .runtime/appearance-round-001/block-002-006/handoff.json.
+Oldval6=.00900562; newappearanceMSE6=.0175389; oldvalbest5=.00874660.
+No navigationimprovement inferred fromloss.
+
+Root01:51heartbeat reactivatedmemory_model with explicitGO to run96newcandidate
+flights(latest6+best5),2400sec/4workers afterindependentcompletiongates, exact
+verified48parentcacheoriginalepoch1carrier/rows retained. Runtimecontinuation
+dispatcher9bc72385/helper30c2136f reviewedPASS, changed/missingresumedrowsreject.
+No newparentflights, noepoch7. Publishfullverifiedsummary tocurrentnewrun,
+includeepoch1pairedsuccesschanges andoutcomesof19previous timeoutcases.
+Checkliveprocesses/handoff; do notduplicate ifalreadylaunched.
+
+Read-onlyfailureanalysis saved .runtime/material-pilot-prep/v3-epoch001-failure-analysis.json:
+15/19timeoutsnewrelativebotholdV2models,15families,medianenddistance2.101m,
+nonewithin.5m. Noonlinewaypoint/commandtraces, so stationary/loop/8cmcauseunproven.
+Inspectedmaterialteacherlabelsnotcollapsed. Collision→timeout is NOTa rescue.
+
+sequence_data nowprepares runtime-only fixedpolicychunk feasibility usingexisting
+CLIcount toamortize~50sec/provenanceoverhead, noGPU/deploy/sourcechanges until
+rootequivalencegate. Current96evaluation mustremainunchanged/uninterrupted.
+
 ### Latest decision: completed V3 epoch1 evaluation, one continuation block
 
 All96 flights completed1787.60sec, no missingcases/no swap, source/checkpoints/
@@ -95,7 +252,9 @@ rollout time~51–55sec vs~9sec oldrun, cause notindividuallyprofiled.
 Rootauthorized ONEcontinued5epochblock1→6 onexisting2dd4/data/objective,
 max1800sec, exactordinarylatestresume(corestatevsimmutable59bede),482updates
 perepoch/B512/LR1e-4/NASperepoch/no-newswap. temporal_training ownslaunch;
-checkactualprocesses/handoff, neverduplicate. This is firstcontinuationblock
+LAUNCHED01:23:47UTC learner67328/coordinator67323. Runtime
+material-train/.runtime/appearance-round-001/block-002-006/{launch.json,command.json,proof.json}.
+Checkactualprocesses/handoff, neverduplicate. This is firstcontinuationblock
 fornewappearance data. No furtherunchangedblocksifthisdoesnotimproveflight.
 eval_audit doesread-onlytimeoutanalysis vsparent+oldV2results, noGPU/replay.
 memory_model preparespostblockevaluation withsame2dd4registration andverified
@@ -429,3 +588,5 @@ New scene evaluation code belongs in a separate checkout with explicit loader
 and adaptation hashes; never weaken checkpoint/source checks to accept it.
 Keep datasets, checkpoints, runtime artifacts, credentials and environments out
 of Git. NAS history and the active Studio source must remain recoverable.
+
+Currentlearnerbranch decision: temporal_training ownsminimalexplicitSIDECAR-schema dispatch in recovery_training; memory_model ownsreader conditionalnewsidecar/source-hashvalidation. Newadapter bysequence_data; oldcacheimplfilesunchanged, samearchitecture/sampler/objective/freshV3runidentity binding allnewrefs/source. NoGPUuntilnewsourcecommitted+reviewed.

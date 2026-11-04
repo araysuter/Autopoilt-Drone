@@ -381,6 +381,118 @@ def test_v3_source_checks_preserve_old_actor_bytes_and_bind_new_cache_sampler():
             evaluation.validate_training_source(saved, changed)
 
 
+def test_current_policy_dispatch_requires_exact_hash_bound_schema(tmp_path):
+    from drone_nav.current_policy_features import CURRENT_SCHEMA
+    assert evaluation.CURRENT_POLICY_CACHE_SCHEMA == CURRENT_SCHEMA
+    assert {'current_policy_features.py', 'current_policy_collection.py'} <= set(evaluation.SOURCE_FILES)
+    path = tmp_path / 'current-policy-cache.json'
+    reference = lambda: {'path': str(path), 'sha256': evaluation.checkpoint_sha256(path)}
+    path.write_text(json.dumps({'schema_version': evaluation.CURRENT_POLICY_CACHE_SCHEMA + '-unknown'}))
+    assert not evaluation.uses_current_policy_sidecars({'appearance_train_caches': [reference()]})
+    path.write_text(json.dumps({'schema_version': evaluation.CURRENT_POLICY_CACHE_SCHEMA}))
+    refs = {'appearance_train_caches': [reference()]}
+    assert evaluation.uses_current_policy_sidecars(refs)
+    path.write_text(json.dumps({'schema_version': 'planner-material-feature-cache-v1'}))
+    with pytest.raises(ValueError, match='hash differs'):
+        evaluation.uses_current_policy_sidecars(refs)
+    for malformed in ({'path': 'relative.json', 'sha256': 'e' * 64},
+                      {'path': str(path), 'sha256': 'e' * 64, 'schema_version': evaluation.CURRENT_POLICY_CACHE_SCHEMA}):
+        with pytest.raises(ValueError, match='Malformed'):
+            evaluation.uses_current_policy_sidecars({'appearance_train_caches': [malformed]})
+
+
+def test_current_policy_source_requires_both_adapter_and_collector(tmp_path):
+    saved = appearance_checkpoint()
+    sidecar = tmp_path / 'sidecar.json'
+    sidecar.write_text(json.dumps({'schema_version': evaluation.CURRENT_POLICY_CACHE_SCHEMA}))
+    saved['identity']['references'] = {'appearance_train_caches': [
+        {'path': str(sidecar), 'sha256': evaluation.checkpoint_sha256(sidecar)}]}
+    names = ('current_policy_features.py', 'current_policy_collection.py')
+    saved['identity']['source']['source_sha256'].update({name: 'e' * 64 for name in names})
+    current = deepcopy(saved['identity']['source'])
+    evaluation.validate_training_source(saved, current)
+    for name in names:
+        for remove in (False, True):
+            changed = deepcopy(current)
+            if remove:
+                changed['source_sha256'].pop(name)
+            else:
+                changed['source_sha256'][name] = 'f' * 64
+            with pytest.raises(ValueError, match='source differs'):
+                evaluation.validate_training_source(saved, changed)
+
+
+def test_current_policy_reader_dispatches_adapter_and_binds_its_complete_proof(appearance_references, monkeypatch):
+    # Isolate the adapter boundary here; its raw current-actor/real-RGB audits
+    # have their own tests. All surrounding old cache/retention checks stay real.
+    import sys
+    from types import SimpleNamespace
+    from drone_nav.appearance_features import validate_appearance_cache_splits
+    saved, sidecars, _ = appearance_references
+    refs = saved['identity']['references']
+    train_paths = [item['path'] for item in refs['train_caches'] + refs['appearance_train_caches']]
+    val_paths = [item['path'] for item in refs['validation_caches'] + refs['appearance_validation_caches']]
+    train, validation, proof = validate_appearance_cache_splits(train_paths, val_paths)
+    header = json.loads(sidecars[0].read_text())
+    header['schema_version'] = evaluation.CURRENT_POLICY_CACHE_SCHEMA
+    sidecars[0].write_text(json.dumps(header))
+    new_ref = {'path': str(sidecars[0]), 'sha256': evaluation.checkpoint_sha256(sidecars[0])}
+    refs['appearance_train_caches'][0] = new_ref
+    train[-1]['appearance_compatibility']['sidecar_ref'] = new_ref
+    proof['current_policy_adapter_sha256'] = 'a' * 64
+    saved['identity']['appearance']['compatibility_report_sha256'] = __import__('hashlib').sha256(
+        json.dumps(proof, sort_keys=True).encode()).hexdigest()
+    saved['identity']['source']['source_sha256'].update(
+        {'current_policy_features.py': 'e' * 64, 'current_policy_collection.py': 'e' * 64})
+    monkeypatch.setattr(evaluation, 'source_identity', lambda: deepcopy(saved['identity']['source']))
+    calls = []
+    def adapter(actual_train, actual_val, *, check_hashes):
+        assert actual_train == train_paths and actual_val == val_paths and check_hashes is True
+        calls.append(True)
+        return train, validation, proof
+    monkeypatch.setitem(sys.modules, 'drone_nav.current_policy_features',
+                        SimpleNamespace(validate_appearance_cache_splits=adapter))
+    assert evaluation.verify_references(saved) == refs
+    assert calls == [True]
+    proof['current_policy_adapter_sha256'] = 'b' * 64
+    with pytest.raises(ValueError, match='compatibility report'):
+        evaluation.verify_references(saved)
+
+
+def test_current_policy_reader_validates_real_mixed_sidecars_and_rejects_actor_relabeling(
+        appearance_references, tmp_path, monkeypatch):
+    from test_current_policy_features import current_source, build_current
+    from drone_nav import current_policy_features as current
+    saved, _, _ = appearance_references
+    monkeypatch.setattr(current, '_load_current', lambda path, **kwargs: json.loads(Path(path).read_text()))
+    refs = saved['identity']['references']
+    new_sidecars = []
+    for split, seed, appearance_seed in (('train', 850000, 4100000), ('validation', 950000, 5100000)):
+        raw, parent, quality = current_source(tmp_path / ('current-' + split),
+            split=split, seed=seed, appearance_seed=appearance_seed)
+        path = build_current(raw, parent, quality, tmp_path / ('current-cache-' + split))
+        reference = {'path': str(path), 'sha256': evaluation.checkpoint_sha256(path)}
+        refs['appearance_train_caches' if split == 'train' else 'appearance_validation_caches'].append(reference)
+        saved['train_scene_seeds' if split == 'train' else 'validation_scene_seeds'].append(seed)
+        new_sidecars.append(path)
+    train, validation, proof = current.validate_appearance_cache_splits(
+        [item['path'] for item in refs['train_caches'] + refs['appearance_train_caches']],
+        [item['path'] for item in refs['validation_caches'] + refs['appearance_validation_caches']])
+    saved['identity']['appearance'].update(
+        compatibility_report_sha256=__import__('hashlib').sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest(),
+        resolved_cache_refs=[m['resolved_cache_ref'] for m in train[len(refs['train_caches']):]
+                             + validation[len(refs['validation_caches']):]])
+    saved['identity']['source'] = evaluation.source_identity()
+    assert evaluation.verify_references(saved) == refs
+    assert saved['identity']['epoch_samples'] == 25
+    header = json.loads(new_sidecars[0].read_text())
+    header['behavior_checkpoint_sha256'] = saved['model_metadata']['parent_checkpoint_sha256']
+    new_sidecars[0].write_text(json.dumps(header))
+    refs['appearance_train_caches'][-1]['sha256'] = evaluation.checkpoint_sha256(new_sidecars[0])
+    with pytest.raises(ValueError, match='behavior_checkpoint_sha256|behavior checkpoint'):
+        evaluation.verify_references(saved)
+
+
 def test_both_training_schemas_validate_without_changing_the_model_contract():
     old, new = checkpoint(), retention_checkpoint()
     assert old['model_contract'] == new['model_contract']
