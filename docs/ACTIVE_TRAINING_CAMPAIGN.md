@@ -81,6 +81,48 @@ not controls for the new suite. Preparation source and command notes are in
 `.runtime/novel48-evaluation-prep/`.
 See [the protocol](NOVEL_SCENE_PROTOCOL.md) for CLI and final-freeze details.
 
+### Latest runtime pipeline state
+
+Source pipeline committed at2dd4cff6c2fd9c37866cda0a05fb7c2a812b6e0d
+(tree715989b157b7eee3c42b71686da70d1d3b7c82ab); root83combined tests passed.
+Collector stays pinned1cc0f1f6 in /Users/generator/ai/drone-material-collect.
+New learner/cache checkout /Users/generator/ai/drone-material-train stays2dd4.
+No edits to either pinned source checkout.
+
+Actual two-flight preflight passed21.51sec, one train+one validation, both
+student successes; all15arrays/realRGB/labels/actions validated, no new swap.
+Full reservation union1838seeds excludes840/940 pilot blocks. Runtime:
+drone-material-collect/.runtime/material-pilot-001/preflight-001.
+Raw manifests: drone-material-collect/datasets/material-pilot-001/
+train/manifest.json and validation/manifest.json. Both collecting after preflight.
+
+Standing root execution authorization and GPU ownership sequence:
+1. sequence_data actualMPS feature probe PASSED2.68sec, errors3.58e-6/3.22e-6,
+   no swap; verifiedNAScopies. GPUreleased tocollector. Proof at
+   drone-material-train/.runtime/appearance-round-001/encoder-preflight-001/proof.json.
+2. eval_audit full60 continuation LAUNCHED tmux drone-material-collection-001,
+   remaining39train+19val, one worker,900sec overall collection cap/no retries.
+   Runtime drone-material-collect/.runtime/material-pilot-001/collection-001.
+   Root reviewedpreflight/probe. Preserve failures/partialstatus; NAS copies.
+3. On full60verified+GPUrelease, sequence_data builds realRGB MPS caches
+   with600sec helper cap, livefeatureparity, verifiedNAS backup.
+4. temporal_training binds finalsidecar/proofhashes, then runs5update
+   MPS/NASrestore/exact3+2vs5 smoke, freshoriginquotas. Root authorizedsmoke.
+5. Root conditionally authorized freshoneepoch900sec pilot after ALLsmoke
+   gates PASS and independent failure_code_review reads actualproof and confirms
+   exactNASrestore3+2vs5, epoch0parentparity, finite/source/no-swap. SendPASS
+   directlytemporal_training; no needwaitrootnextwake. Stoponanyfailure.
+   No further epochs or promotion authorized without outcome review.
+No overlapping GPUjobs; agents coordinate ownership. Never duplicate stages.
+
+Runtime helper handoffs locally:
+.runtime/material-cache-handoff/encode-material-pilot.py
+.runtime/appearance-round-001/learner-preparation-001/HANDOFF.json
+memory_model prepares explicitnewloader registered noveldevelopment comparison
+on sameconsumed48descriptors, freshoriginalcontrols preferred; noGPUyet.
+NewV3reader source checks are accepted; oldcanonicalregistration must not be
+silentlyused withchangedsource. Final970 geometry remainsunopened.
+
 ### Live implementation handoff after user Continue
 
 Collector-only source committed and published at1cc0f1f6ddc18c8f96893a8eedb1f16fdab8e01c
