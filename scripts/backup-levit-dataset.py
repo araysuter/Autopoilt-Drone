@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 from pathlib import Path
 import shutil
 import sys
@@ -136,6 +137,7 @@ def main():
     parser.add_argument('--prepare', action='store_true')
     parser.add_argument('--publish-nas', action='store_true')
     parser.add_argument('--nas-root', type=Path)
+    parser.add_argument('--nas-mib-per-second', type=float, default=64, help='Bound each NAS write/read pass to 1..128 MiB/s')
     parser.add_argument('--upload', action='store_true')
     parser.add_argument('--max-archive-bytes', type=int, default=20*1024**3)
     parser.add_argument('--max-private-bytes', type=int, default=MAX_BYTES)
@@ -146,6 +148,9 @@ def main():
         parser.error('NAS publication requires existing mounted NAS root')
     if not 0 < args.max_archive_bytes <= MAX_BYTES or not 0 < args.max_private_bytes <= MAX_BYTES:
         parser.error('Budgets must be positive and at most 100 GB')
+    if not math.isfinite(args.nas_mib_per_second) or not 1 <= args.nas_mib_per_second <= 128:
+        parser.error('NAS pacing must be 1..128 MiB/s')
+    base.NAS_MIB_PER_SECOND = args.nas_mib_per_second
     try:
         splits = inspect(args.train_data, args.val_data)
         result = {'action': 'validated', 'episodes': {name:len(split['episodes']) for name,split in splits.items()}}

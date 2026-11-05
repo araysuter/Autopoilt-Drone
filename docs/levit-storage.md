@@ -12,7 +12,7 @@ Substitute the actual immutable collection directories if different. The validat
 .venv/bin/python scripts/backup-levit-dataset.py --train-data data/levit-attitude-v1-train --val-data data/levit-attitude-v1-validation --staging-dir artifacts/levit-attitude-v1-archive --prepare --publish-nas --nas-root /Volumes/ML_Checkpoints/drone-model
 ```
 
-The NAS root must already exist under a real mounted volume. Publication copies complete lossless archives under `datasets/levit-attitude-v1/<backup-manifest-sha256>` without overwriting earlier versions. NAS copies use the existing 8 MiB/s pacing and SHA256 verification. Local staging and original datasets remain intact.
+The NAS root must already exist under a real mounted volume. Publication copies complete lossless archives under `datasets/levit-attitude-v1/<backup-manifest-sha256>` without overwriting earlier versions. NAS copies use the default 64 MiB/s pacing (bounded by `--nas-mib-per-second` to 1..128 MiB/s) and SHA256 verification. Local staging and original datasets remain intact.
 
 Both existing Studio environments use Python 3.10.22. The following verified environment overlay supplies the cached backup SDK (`huggingface_hub==1.12.1`) to the simulator environment without installing packages or changing authentication:
 
