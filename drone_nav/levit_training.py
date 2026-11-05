@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import time
+import zlib
 
 import numpy as np
 import torch
@@ -47,7 +48,7 @@ def pooled(model, images):
 
 
 def chunk(model, data, hidden):
-    visual = model.visual(data['features'])
+    visual = model.encode(data['images']) if 'images' in data else model.visual(data['features'])
     outputs = []
     for i in range(len(visual)):
         out, hidden = model.forward_encoded(visual[i:i+1], data['state'][i:i+1],
@@ -65,8 +66,11 @@ def main():
     p.add_argument('--epochs', type=int, default=5)
     p.add_argument('--wall-seconds', type=int, default=3600)
     p.add_argument('--resume', type=Path)
+    p.add_argument('--unfreeze-vision', action='store_true')
+    p.add_argument('--chunk-size',type=int,default=32)
     args = p.parse_args()
-    assert 1 <= args.epochs <= 5 and 300 <= args.wall_seconds <= 3600
+    assert 1 <= args.epochs <= 100 and 300 <= args.wall_seconds <= 28800
+    assert args.chunk_size in (32,64,128,256,512)
     if not torch.backends.mps.is_available() or os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK') != '0':
         raise RuntimeError('Strict MPS required')
     mount_check()
@@ -93,13 +97,14 @@ def main():
         model = LevitControlPolicy(hover_fraction=4/9).to('mps')
         init = torch.load(args.initial, map_location='cpu', weights_only=False)
         assert init['metadata']['model_contract'] == MODEL_CONTRACT
-        model.load_state_dict(init['model']); model.configure_backbone(trainable=False); model.eval()
+        model.load_state_dict(init['model']); model.configure_backbone(trainable=args.unfreeze_vision); model.eval()
         identity = {'contract': MODEL_CONTRACT, 'initial_sha256':digest(args.initial),
                     'trainer_sha256':digest(Path(__file__)), 'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
                     'manifests':{s:digest(args.data/s/'manifest.json') for s in ('train','validation')},
                     'model_source_sha256':digest(Path(__file__).with_name('levit_control_model.py')),
                     'contract_source_sha256':digest(Path(__file__).with_name('attitude_contract.py')),
-                    'chunk':128,'lr':0.0003,'backbone_frozen':True}
+                    'chunk':args.chunk_size if args.unfreeze_vision else 128,'lr':0.0003,
+                    'vision_lr':0.00001 if args.unfreeze_vision else 0.,'backbone_frozen':not args.unfreeze_vision}
         assert identity['manifests'] == {'train':'bdd9ad0c62fce4d56bddd3fb88ef64ca0d5fb7b8f0aff6c270e3ccf73a9aae57', 'validation':'04a5c765572c0de182b7bca6f5381af6611f39c90af4847e5d441d1315ad6317'}, 'Requires the independently audited dataset'
         datasets = {}; seeds = set()
         # Cache only the immutable pretrained spatial features, not trainable projections.
@@ -115,19 +120,30 @@ def main():
                 assert digest(path) == rec['files']['arrays.npz']['sha256']
                 with np.load(path, allow_pickle=False) as arrays:
                     images = arrays['frames']
-                    with torch.no_grad():
-                        features = torch.cat([pooled(model, torch.from_numpy(images[k:k+64]).to('mps')).cpu()
-                                              for k in range(0,len(images),64)])
-                        if j == 0:
-                            raw = model.encode(torch.from_numpy(images[:2]).to('mps'))
-                            torch.testing.assert_close(model.visual(features[:2].to('mps')),raw,rtol=1e-4,atol=1e-5)
                     data = {k:torch.from_numpy(arrays[k].copy()) for k in ('state','previous_actions','actions')}
-                    data['features'] = features
-                    assert all(torch.isfinite(v).all() for v in data.values())
+                    if args.unfreeze_vision:
+                        data['compressed_images'] = zlib.compress(images.tobytes(),level=1)
+                        data['image_shape'] = images.shape
+                    else:
+                        with torch.no_grad():
+                            features = torch.cat([pooled(model, torch.from_numpy(images[k:k+64]).to('mps')).cpu()
+                                                  for k in range(0,len(images),64)])
+                            if j == 0:
+                                raw = model.encode(torch.from_numpy(images[:2]).to('mps'))
+                                torch.testing.assert_close(model.visual(features[:2].to('mps')),raw,rtol=1e-4,atol=1e-5)
+                        data['features'] = features
+                    assert all(torch.isfinite(v).all() for v in data.values() if isinstance(v,torch.Tensor))
                     episodes.append(data)
                 status(stage='encoding',split=split,episodes_done=j+1,episodes_total=len(manifest['episodes']))
             datasets[split] = episodes
-        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],lr=3e-4,weight_decay=1e-4)
+        groups=[{'params':[p for n,p in model.named_parameters() if not n.startswith('backbone.') and p.requires_grad],'lr':3e-4}]
+        if args.unfreeze_vision: groups.append({'params':list(model.backbone.parameters()),'lr':1e-5})
+        optimizer = torch.optim.AdamW(groups,weight_decay=1e-4)
+        def episode(split,index):
+            data=datasets[split][index]
+            if not args.unfreeze_vision:return data
+            images=np.frombuffer(zlib.decompress(data['compressed_images']),dtype=np.uint8).reshape(data['image_shape']).copy()
+            return {**{k:v for k,v in data.items() if isinstance(v,torch.Tensor)},'images':torch.from_numpy(images)}
         first_epoch = 1
         def checkpoint(epoch):
             return {'model':model.state_dict(),'optimizer':optimizer.state_dict(),'identity':identity,
@@ -144,14 +160,17 @@ def main():
         # Real update + exact save/load continuation preflight on a short sequence.
         import copy
         initial_state = copy.deepcopy(checkpoint(first_epoch-1))
-        data = {k:v[:32].to('mps') for k,v in datasets['train'][0].items()}
+        data = {k:v[:32].to('mps') for k,v in episode('train',0).items()}
         def update():
             optimizer.zero_grad(set_to_none=True)
             pred,_ = chunk(model,data,model.initial_state(1))
             loss = (pred-data['actions']).square().mean(); loss.backward()
             assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
             optimizer.step(); return float(loss.detach().cpu())
-        model.train(); before = model.control[-1].weight.detach().clone(); update()
+        model.train(); before = model.control[-1].weight.detach().clone()
+        vision_parameter=next(model.backbone.parameters());vision_before=vision_parameter.detach().clone()
+        update()
+        if args.unfreeze_vision: assert not torch.equal(vision_before,vision_parameter), 'Vision weights did not update'
         assert not torch.equal(before,model.control[-1].weight)
         proof_path=args.output/'resume-preflight.pt'; torch.save(checkpoint(first_epoch-1),proof_path)
         expected_loss=update(); expected=copy.deepcopy(model.state_dict())
@@ -175,10 +194,10 @@ def main():
                 if split=='train': random.shuffle(order)
                 squared=np.zeros(4); count=0
                 for episode_index,index in enumerate(order):
-                    data=datasets[split][index]; hidden=model.initial_state(1)
-                    for offset in range(0,len(data['actions']),128):
+                    data=episode(split,index); hidden=model.initial_state(1)
+                    for offset in range(0,len(data['actions']),identity['chunk']):
                         guard()
-                        batch={k:v[offset:offset+128].to('mps') for k,v in data.items()}
+                        batch={k:v[offset:offset+identity['chunk']].to('mps') for k,v in data.items()}
                         with torch.set_grad_enabled(split=='train'):
                             prediction,hidden=chunk(model,batch,hidden)
                             errors=(prediction-batch['actions']).square()
