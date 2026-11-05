@@ -1,0 +1,5 @@
+# Install in the isolated Studio environment, retaining the existing torch stack.
+-r requirements-planner.txt
+timm==1.0.31
+huggingface_hub==2.4.0
+safetensors==0.8.0
