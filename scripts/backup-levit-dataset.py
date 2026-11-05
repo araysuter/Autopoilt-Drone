@@ -139,6 +139,7 @@ def main():
     parser.add_argument('--nas-root', type=Path)
     parser.add_argument('--nas-mib-per-second', type=float, default=64, help='Bound each NAS write/read pass to 1..128 MiB/s')
     parser.add_argument('--upload', action='store_true')
+    parser.add_argument('--hf-batch-size', type=int, default=8, help='Bound HF object batches to 1..16')
     parser.add_argument('--max-archive-bytes', type=int, default=20*1024**3)
     parser.add_argument('--max-private-bytes', type=int, default=MAX_BYTES)
     args = parser.parse_args()
@@ -150,6 +151,8 @@ def main():
         parser.error('Budgets must be positive and at most 100 GB')
     if not math.isfinite(args.nas_mib_per_second) or not 1 <= args.nas_mib_per_second <= 128:
         parser.error('NAS pacing must be 1..128 MiB/s')
+    if not 1 <= args.hf_batch_size <= 16:
+        parser.error('HF batch size must be 1..16')
     base.NAS_MIB_PER_SECOND = args.nas_mib_per_second
     try:
         splits = inspect(args.train_data, args.val_data)
@@ -161,7 +164,7 @@ def main():
                 result['nas'] = base.publish_nas(args.staging_dir,args.nas_root,prefix,manifest)
             if args.upload:
                 from huggingface_hub import HfApi
-                result['bucket'] = dag.upload(HfApi(),base.DEFAULT_BUCKET,prefix,manifest,args.staging_dir,max_private_bytes=args.max_private_bytes,batch_size=1)
+                result['bucket'] = dag.upload(HfApi(),base.DEFAULT_BUCKET,prefix,manifest,args.staging_dir,max_private_bytes=args.max_private_bytes,batch_size=args.hf_batch_size)
         print(json.dumps(result,sort_keys=True),flush=True)
     except Exception as error:
         if isinstance(error, ValueError):

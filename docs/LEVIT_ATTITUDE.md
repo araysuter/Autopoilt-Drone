@@ -48,8 +48,12 @@ normalized/physical targets, timestamps, terminal flags, physics tick counts,
 and actual motor RPM for provenance. Privileged route geometry is confined
 to the expert and does not enter policy inputs.
 
-The first registered dataset has 120 training flights and 30 validation
-flights across 20 scene families, with seed-disjoint episodes. Successful
+The first completed dataset contains 120 training flights (88,374 examples)
+and 30 validation flights (22,282 examples) across 20 scene families, with
+seed-disjoint episodes. All 150 expert demonstrations reached their destinations
+without collision or boundary exit. Flights last 34.25–44.2 seconds. Raw
+compressed dataset files total 3,192,273,894 bytes. These outcomes describe the
+programmed expert; learned-policy flight performance still requires training. Successful
 short flights remain usable. Longer flights support 20–30 second training
 sequences. Failed demonstrations are retained for diagnosis and excluded
 from the eligible imitation subset. Duration alone never proves memory use.
@@ -65,3 +69,17 @@ Publication uses `scripts/backup-levit-dataset.py`, versioned NAS directories,
 and a new canonical `datasets/levit-attitude-v1/<manifest-sha>` bucket prefix.
 See `levit-storage.md` for verification commands. Collection and publication
 receipts are kept outside Git under `.runtime/levit-attitude-001` on the Studio.
+
+## Completed publication
+
+NAS and the private HF bucket both hold version
+`aa0334bc640b932506515a9bbe33a4de3c2ae56be40fb8f55913654dc914a667`
+at `datasets/levit-attitude-v1/<version>`. The archive version contains 171 objects
+and 3,171,168,881 bytes. All 170 payloads were downloaded back from HF on the Studio,
+SHA256-verified, and archive members checked before the completion marker.
+NAS publication also verified payload checksums. The private bucket now uses
+28,309,191,565 bytes of its 100 GB allowance. Earlier dataset versions are retained.
+
+Collector source is `b87092905b8965c7092b4cc84fcea911d3a037d3`.
+Publication source is `01bf27953934e83d767b25988468ab3e5d878839`.
+Collection and publication completed. Navigation training has not started.
