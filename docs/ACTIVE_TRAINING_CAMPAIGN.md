@@ -1,5 +1,16 @@
 # Active simulator navigation campaign
 
+## Paired simulated local-map pilot (2026-11-09)
+
+The overnight continuation ended with no navigation improvement; original velocity
+policy remains best. User authorized a new GPS-free sensor-input experiment and
+25epochs before review. Read docs/SLAM_INPUT_PILOT_2026-11-09.md. New contract;
+visible-map and map-zero arms, same initialization/data, evaluated everyfiveepochs.
+This is noisy simulated odometry plus observed rendered depth, not real visual
+SLAM. Training only StudioMPS; private dashboard; per-epoch verifiedNAS. Check
+actualprocess/runtimehandoff before launch. Previous runs/checkouts remain intact.
+
+
 ## Registered overnight continuation (2026-11-09)
 
 User authorized up to ten hours following review of velocity pilot v002.
