@@ -139,3 +139,52 @@ def test_real_file_resume_preflight_restores_model_optimizer_and_rng(tmp_path,mo
         training.assert_tree_close(before[key],after[key])
     with pytest.raises(ValueError,match='identity'):
         training.restore_checkpoint(before,model,optimizer,{**identity,'map_mode':'different'},mps=False)
+
+
+def extension_identities():
+    old=dict(trainer_contract=training.TRAINER_CONTRACT,model_contract=MODEL_CONTRACT,map_mode='visible',
+        source_commit=training.PARENT_SOURCE_COMMIT,
+        source_sha256={'slam_training.py':training.PARENT_TRAINER_SHA256,'slam_model.py':'model','velocity_training.py':'helper'},
+        manifests={'train':'trainhash','validation':'valhash'},seed=20261109,vision_lr=1e-5,head_lr=3e-4)
+    new=copy.deepcopy(old);new.update(trainer_contract=training.EXTENSION_CONTRACT,source_commit='new-reviewed-commit')
+    new['source_sha256']['slam_training.py']='new-reviewed-trainer'
+    new['extension']=dict(parent_sha256='a'*64,parent_identity=copy.deepcopy(old),parent_epoch=25,maximum_epoch=75)
+    return old,new
+
+
+def test_extension_budget_is_explicit_and_still_bounded():
+    training.validate_budget(75,10800,extension=True)
+    for epochs in (25,76,100):
+        with pytest.raises(ValueError):training.validate_budget(epochs,10800,extension=True)
+    with pytest.raises(ValueError):training.validate_budget(75,10800)
+
+
+def test_budget_extension_keeps_next_update_and_optimizer_exact(tmp_path):
+    model=policy();opt=training.optimizer_for(model);old,new=extension_identities()
+    data=dict(images=torch.randint(256,(3,224,224,3),dtype=torch.uint8),state=torch.randn(3,13),
+              maps=torch.rand(3,3,32,32),actions=torch.rand(3,3)*.5)
+    training.run_episode(model,opt,data,training=True,map_mode='visible',device='cpu')
+    saved=training.capture_checkpoint(model,opt,old,25,1631.,mps=False)
+    path=tmp_path/'parent.pt';torch.save(saved,path)
+    migrated=training.extend_checkpoint(torch.load(path,weights_only=False),new,'a'*64)
+    assert migrated['model'] is not None and migrated['epoch']==25 and migrated['cumulative_wall_seconds']==1631.
+    child=policy(39);child_opt=training.optimizer_for(child)
+    training.restore_checkpoint(migrated,child,child_opt,new,mps=False)
+    for key in ('model','optimizer','torch_rng','numpy_rng','python_rng'):
+        training.assert_tree_close(saved[key],training.capture_checkpoint(child,child_opt,new,25,1631.,mps=False)[key])
+    training.run_episode(model,opt,data,training=True,map_mode='visible',device='cpu')
+    training.run_episode(child,child_opt,data,training=True,map_mode='visible',device='cpu')
+    training.assert_tree_close(model.state_dict(),child.state_dict());training.assert_tree_close(opt.state_dict(),child_opt.state_dict())
+    cp=training.capture_checkpoint(child,child_opt,new,30,2000.,mps=False)
+    training.restore_checkpoint(cp,child,child_opt,new,mps=False)
+    for mutation in ('data','lr','model','mode','parent_epoch','source'):
+        bad=copy.deepcopy(new)
+        if mutation=='data':bad['manifests']['train']='different'
+        elif mutation=='lr':bad['head_lr']=.01
+        elif mutation=='model':bad['source_sha256']['slam_model.py']='different'
+        elif mutation=='mode':bad['map_mode']='zero'
+        elif mutation=='parent_epoch':bad['extension']['parent_epoch']=24
+        else:bad['extension']['parent_identity']['source_commit']='different'
+        with pytest.raises(ValueError):training.extend_checkpoint(saved,bad,'a'*64)
+    with pytest.raises(ValueError):training.extend_checkpoint({**saved,'epoch':24},new,'a'*64)
+    with pytest.raises(ValueError):training.extend_checkpoint(saved,new,'b'*64)

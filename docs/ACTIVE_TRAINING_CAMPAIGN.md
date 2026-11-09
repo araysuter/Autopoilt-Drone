@@ -1,5 +1,16 @@
 # Active simulator navigation campaign
 
+## Local-map extension to epoch 75 (2026-11-09)
+
+The paired pilot completed25epochs. Map-enabled epoch25 achieved1/8 navigation
+and0/8 recovery goals; zero-map achieved0/8 in both. User authorized50moreepochs.
+Read docs/SLAM_CONTINUATION_2026-11-09.md. New isolated runtime/output preserves
+weights, optimizer and RNG through a strict budget-only identity migration.
+Reuse the unchanged data and model; evaluate both arms everyfiveepochs, cap75
+and fourhours overall, verify each NAS checkpoint and stop on new swap/errors.
+Check live processes and latest private handoff before launching or resuming.
+
+
 ## Paired simulated local-map pilot (2026-11-09)
 
 The overnight continuation ended with no navigation improvement; original velocity

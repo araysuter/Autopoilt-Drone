@@ -1,6 +1,7 @@
 """Paired simulator SLAM-map experiment: raw RGB, full-flight TBPTT, strict MPS."""
 from __future__ import annotations
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -17,13 +18,17 @@ from .velocity_training import (strict_mps, cpu_tree, capture_checkpoint, optimi
 from .levit_training import atomic_json, digest, swapouts
 
 TRAINER_CONTRACT = 'slam-raw-rgb-map-paired-tbptt128-v1'
+EXTENSION_CONTRACT = 'slam-raw-rgb-map-paired-tbptt128-extension75-v2'
+PARENT_SOURCE_COMMIT = 'b32c82574e149b20c9329abb93a8bdcc0e35da9c'
+PARENT_TRAINER_SHA256 = 'f9fd0c8f3912d55d14ea351a747b06f6b32f9469cabb2abe456ea2d5bd9db4fe'
 CHUNK_SIZE = 128
 MAP_MODES = ('visible', 'zero')
 
 
-def validate_budget(epochs, wall_seconds):
-    if type(epochs) is not int or not 1 <= epochs <= 25:
-        raise ValueError('SLAM paired experiment permits one to 25 total epochs per arm')
+def validate_budget(epochs, wall_seconds, *, extension=False):
+    low,high = (26,75) if extension else (1,25)
+    if type(epochs) is not int or not low <= epochs <= high:
+        raise ValueError(f'SLAM experiment permits {low} to {high} total epochs per arm')
     if not math.isfinite(wall_seconds) or not 1 <= wall_seconds <= 10800:
         raise ValueError('SLAM arm permits at most 10800 cumulative wall seconds')
 
@@ -135,7 +140,8 @@ def run_episode(model, optimizer, data, *, training, map_mode, guard=lambda:None
 def restore_checkpoint(saved, model, optimizer, identity, *, mps=True):
     if saved.get('identity')!=identity or saved.get('metadata',{}).get('model_contract')!=MODEL_CONTRACT:
         raise ValueError('SLAM resume identity/contract mismatch')
-    if type(saved.get('epoch')) is not int or not 0<=saved['epoch']<=25:
+    maximum=75 if identity.get('trainer_contract')==EXTENSION_CONTRACT else 25
+    if type(saved.get('epoch')) is not int or not 0<=saved['epoch']<=maximum:
         raise ValueError('Invalid saved SLAM epoch')
     if not math.isfinite(saved.get('cumulative_wall_seconds',float('nan'))) or saved['cumulative_wall_seconds']<0:
         raise ValueError('Invalid saved SLAM wall counter')
@@ -143,6 +149,35 @@ def restore_checkpoint(saved, model, optimizer, identity, *, mps=True):
     torch.set_rng_state(saved['torch_rng'])
     if mps:torch.mps.set_rng_state(saved['mps_rng'])
     random.setstate(saved['python_rng']);np.random.set_state(saved['numpy_rng'])
+
+
+def extend_checkpoint(saved, identity, parent_sha256):
+    """Allow only the reviewed epoch25 budget migration; retain all learning state.
+
+    The caller verifies the parent file SHA before deserialization. Dataset,
+    model, initialization, hyperparameters and helper sources must match exactly.
+    Only this trainer's source/version and the enclosing commit may change.
+    """
+    old=saved.get('identity',{})
+    if (saved.get('trained') is not True or saved.get('epoch')!=25
+            or saved.get('metadata',{}).get('model_contract')!=MODEL_CONTRACT
+            or old.get('trainer_contract')!=TRAINER_CONTRACT
+            or old.get('source_commit')!=PARENT_SOURCE_COMMIT
+            or old.get('source_sha256',{}).get('slam_training.py')!=PARENT_TRAINER_SHA256
+            or identity.get('trainer_contract')!=EXTENSION_CONTRACT):
+        raise ValueError('Only the registered completed epoch25 parent may extend')
+    lineage=identity.get('extension',{})
+    if (lineage.get('parent_sha256')!=parent_sha256 or lineage.get('parent_identity')!=old
+            or lineage.get('parent_epoch')!=25 or lineage.get('maximum_epoch')!=75):
+        raise ValueError('Extension lineage mismatch')
+    before,after=copy.deepcopy(old),copy.deepcopy(identity)
+    after.pop('extension')
+    for value in (before,after):
+        value.pop('trainer_contract');value.pop('source_commit')
+        value['source_sha256'].pop('slam_training.py')
+    if before!=after:
+        raise ValueError('Extension changed data, model, initialization or training recipe')
+    return {**saved,'identity':identity}
 
 
 def assert_tree_close(expected, observed):
@@ -200,9 +235,15 @@ def main(argv=None):
     p.add_argument('--initial-backbone-sha256',required=True)
     p.add_argument('--map-mode',choices=MAP_MODES,required=True)
     p.add_argument('--resume',type=Path);p.add_argument('--epochs',type=int,default=25)
+    p.add_argument('--extension-parent',type=Path)
+    p.add_argument('--extension-parent-sha256')
     p.add_argument('--wall-seconds',type=float,default=10800.)
     p.add_argument('--seed',type=int,default=20261109)
-    args=p.parse_args(argv);validate_budget(args.epochs,args.wall_seconds);strict_mps()
+    args=p.parse_args(argv)
+    if bool(args.extension_parent)!=bool(args.extension_parent_sha256):
+        raise ValueError('Extension requires both parent path and SHA256')
+    validate_budget(args.epochs,args.wall_seconds,extension=bool(args.extension_parent));strict_mps()
+    trainer_contract=EXTENSION_CONTRACT if args.extension_parent else TRAINER_CONTRACT
     args.nas=verified_nas_path(args.nas)
     if args.output.resolve().is_relative_to(Path('/Volumes')):raise ValueError('Active training must remain local')
     args.output.mkdir(parents=True,exist_ok=True)
@@ -215,7 +256,7 @@ def main(argv=None):
         if elapsed()>=args.wall_seconds:raise RuntimeError('SLAM cumulative wall cap reached; previous epoch is resumable')
         if swapouts()>initial_swap:raise RuntimeError('New swapouts; SLAM arm stopped')
     def status(**values):
-        atomic_json(args.output/'status.json',dict(model_contract=MODEL_CONTRACT,trainer_contract=TRAINER_CONTRACT,
+        atomic_json(args.output/'status.json',dict(model_contract=MODEL_CONTRACT,trainer_contract=trainer_contract,
             map_mode=args.map_mode,device='mps',simulator_only=True,cumulative_wall_seconds=elapsed(),
             elapsed=time.monotonic()-started,last_complete_epoch=last_epoch,**values))
     try:
@@ -228,7 +269,7 @@ def main(argv=None):
         for split in ('train','validation'):
             datasets[split]=manifest_records(args.data/split/'manifest.json',split,seen,guard)
         from .slam_experiment import source_identity
-        identity=dict(trainer_contract=TRAINER_CONTRACT,model_contract=MODEL_CONTRACT,map_mode=args.map_mode,
+        identity=dict(trainer_contract=trainer_contract,model_contract=MODEL_CONTRACT,map_mode=args.map_mode,
             initial_checkpoint_sha256=initial_hash,manifests=manifests,dataset_source_hashes=source_identity(),
             source_sha256={name:digest(Path(__file__).with_name(name)) for name in
                 ('slam_training.py','slam_model.py','velocity_training.py','levit_training.py')},
@@ -241,11 +282,25 @@ def main(argv=None):
         identity['initialized_model_sha256']=model_fingerprint(model)
         if not all(p.requires_grad for p in model.parameters()):raise RuntimeError('All SLAM weights must be trainable')
         model.to('mps');optimizer=optimizer_for(model);first_epoch=1
+        parent=None
+        if args.extension_parent:
+            if digest(args.extension_parent)!=args.extension_parent_sha256:
+                raise ValueError('Extension parent checkpoint SHA256 mismatch')
+            parent=torch.load(args.extension_parent,map_location='cpu',weights_only=False)
+            identity['extension']=dict(parent_sha256=args.extension_parent_sha256,
+                parent_identity=parent['identity'],parent_epoch=25,maximum_epoch=75,
+                transition='budget-only; preserve model, optimizer and all RNG states')
+            parent=extend_checkpoint(parent,identity,args.extension_parent_sha256)
         if args.resume:
             saved=torch.load(args.resume,map_location='cpu',weights_only=False)
             restore_checkpoint(saved,model,optimizer,identity)
             last_epoch=saved['epoch'];first_epoch=last_epoch+1;cumulative_before=float(saved['cumulative_wall_seconds'])
             del saved
+        elif parent is not None:
+            restore_checkpoint(parent,model,optimizer,identity)
+            last_epoch=parent['epoch'];first_epoch=last_epoch+1
+            cumulative_before=float(parent['cumulative_wall_seconds'])
+        del parent
         guard()
         probe=load_episode(datasets['train'][0]['path'])
         changed=resume_preflight(model,optimizer,probe,identity,args.output/'resume-preflight.pt',
