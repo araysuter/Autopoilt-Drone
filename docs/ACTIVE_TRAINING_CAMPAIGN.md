@@ -1,5 +1,18 @@
 # Active simulator navigation campaign
 
+## Authorized map96 50-epoch learner (2026-11-09)
+
+Dataset preparation completed and the user explicitly authorized approximately
+50 epochs with measured throughput tuning. Read SLAM96_TRAINING_2026-11-09.md.
+Use batch2/chunk128, full-flight ordered uint8 RAM caches, critical-example
+balanced loss, all weights trainable, warmup/cosine learning rates and strict
+Studio MPS. One hash-verified NAS checkpoint per epoch; autonomous new24-flight
+development evaluations everyfiveepochs, kept distinct from historical16.
+Bound by50epochs/eighthours, exact-resume preflight and no-new-swap guards.
+Actual detached process, pinned source and private runtime handoff remain
+authoritative. Do not duplicate or modify a healthy running checkout. The older
+preparation-only restriction below is superseded by this user authorization.
+
 ## SLAM96 dataset preparation (2026-11-09)
 
 The map-enabled continuation through75 is complete, with no reliable improvement.
