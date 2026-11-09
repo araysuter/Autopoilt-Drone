@@ -1,0 +1,387 @@
+"""Five-epoch raw-RGB simulator velocity pilot; strict Studio MPS, no fallback."""
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import os
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import time
+
+import numpy as np
+import torch
+
+from .velocity_model import VelocityPolicy, MODEL_CONTRACT
+from .levit_training import atomic_json, digest, mount_check, swapouts
+
+TRAINER_CONTRACT = 'velocity-raw-rgb-flight-tbptt128-pilot-v1'
+OLD_MODEL_CONTRACT = 'levit224-gru512-state13-prevaction4-attitude20hz-v1'
+CHUNK_SIZE = 128
+VISION_LR = 1e-5
+HEAD_LR = 3e-4
+
+
+def validate_budget(epochs, wall_seconds):
+    if type(epochs) is not int or not 1 <= epochs <= 5:
+        raise ValueError('Velocity pilot permits one to five total epochs')
+    if not math.isfinite(wall_seconds) or not 1 <= wall_seconds <= 3600:
+        raise ValueError('Velocity pilot permits at most 3600 cumulative wall seconds')
+
+
+def strict_mps():
+    if not torch.backends.mps.is_available() or os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK') != '0':
+        raise RuntimeError('Strict MPS required with PYTORCH_ENABLE_MPS_FALLBACK=0; no CPU/CUDA fallback')
+
+
+def cpu_tree(value):
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().clone()
+    if isinstance(value, dict):
+        return {k: cpu_tree(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [cpu_tree(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(cpu_tree(v) for v in value)
+    return value
+
+
+def load_initial_backbone(model, checkpoint):
+    """Copy only original initialized ImageNet backbone, never old control weights."""
+    metadata = checkpoint.get('metadata', {})
+    if metadata.get('model_contract') != OLD_MODEL_CONTRACT:
+        raise ValueError('Initial backbone must use the original LeViT initialized checkpoint contract')
+    if checkpoint.get('trained', False) or checkpoint.get('epoch', 0) > 0:
+        raise ValueError('Initial backbone must be the original untrained initialization')
+    state = checkpoint.get('model', {})
+    backbone = {key[len('backbone.'):]: value for key, value in state.items() if key.startswith('backbone.')}
+    if not backbone:
+        raise ValueError('Initialized checkpoint contains no backbone')
+    model.backbone.load_state_dict(backbone, strict=True)
+    return {'copied': 'backbone_only', 'source_model_contract': metadata['model_contract'],
+            'fresh_components': ['visual', 'telemetry13', 'memory_gru512', 'control3']}
+
+
+def load_episode(path):
+    with np.load(path, allow_pickle=False) as arrays:
+        # Reject action-history arrays so old labels cannot be silently repurposed.
+        if 'previous_actions' in arrays:
+            raise ValueError('Velocity dataset must not contain previous action inputs')
+        data = {k: torch.from_numpy(arrays[v].copy()) for k, v in
+                [('images', 'frames'), ('state', 'state'), ('actions', 'actions')]}
+    n = len(data['actions'])
+    if n < 1 or data['images'].dtype != torch.uint8 or data['images'].shape != (n,224,224,3):
+        raise ValueError('Expected ordered raw uint8 RGB episode')
+    for name, width in [('state',13),('actions',3)]:
+        value = data[name]
+        if value.shape != (n,width) or not value.is_floating_point() or not torch.isfinite(value).all():
+            raise ValueError(f'Invalid velocity episode {name}')
+    if data['actions'].abs().max() > 1.000001:
+        raise ValueError('Velocity targets must be normalized to [-1,1]')
+    return data
+
+
+def manifest_records(path, split, seen, guard=lambda: None):
+    from .velocity_collection import validate_manifest
+    manifest = validate_manifest(path, require_complete=True)
+    contract = manifest.get('model_contract', manifest.get('contract'))
+    if manifest.get('status') != 'complete' or manifest.get('split') != split or contract != MODEL_CONTRACT:
+        raise ValueError('Complete velocity-contract split manifest required')
+    root = path.parent.resolve()
+    records = []
+    split_seeds = set()
+    layouts = set()
+    episode_ids = set()
+    for record in manifest['episodes']:
+        guard()
+        if not record.get('eligible_for_training') or record['seed'] in seen:
+            raise ValueError('Ineligible or overlapping train/validation layout seed')
+        split_seeds.add(record['seed'])
+        layouts.add(record['layout_id'])
+        episode_id = record.get('episode_id', record['directory'])
+        if episode_id in episode_ids:
+            raise ValueError('Duplicate flight identity')
+        episode_ids.add(episode_id)
+        source = (root / record['directory'] / 'arrays.npz').resolve()
+        if not source.is_relative_to(root) or digest(source) != record['files']['arrays.npz']['sha256']:
+            raise ValueError('Episode path/hash mismatch')
+        records.append(dict(path=source, frames=int(record['n']), seed=record['seed'],
+                            sha256=record['files']['arrays.npz']['sha256']))
+    if len(records) != 32 or len(layouts) != 8 or len(split_seeds) != 8:
+        raise ValueError('Pilot requires exactly 32 flights and eight layouts per split')
+    seen.update(split_seeds)
+    return records
+
+
+def finite_gradients(model):
+    missing = []
+    for name, parameter in model.named_parameters():
+        if parameter.requires_grad:
+            if parameter.grad is None:
+                missing.append(name)
+            elif not torch.isfinite(parameter.grad).all():
+                raise RuntimeError(f'Non-finite gradient: {name}')
+    if missing:
+        raise RuntimeError(f'Trainable parameters without gradients: {missing}')
+
+
+def optimizer_for(model):
+    return torch.optim.AdamW([
+        {'params': list(model.backbone.parameters()), 'lr': VISION_LR},
+        {'params': [p for n,p in model.named_parameters() if not n.startswith('backbone.')], 'lr': HEAD_LR},
+    ], weight_decay=1e-4)
+
+
+def forward_chunk(model, data, hidden):
+    outputs, hidden = model.sequence(data['images'][None],data['state'][None],hidden=hidden)
+    return outputs[0], hidden
+
+
+def run_episode(model, optimizer, data, *, training, guard, device='mps', chunk_size=CHUNK_SIZE):
+    """Carry recurrent state chronologically across chunks; zero only per flight."""
+    hidden = model.initial_state(1)
+    squared = np.zeros(3, dtype=np.float64)
+    frames = updates = 0
+    for offset in range(0,len(data['actions']),chunk_size):
+        guard()
+        batch = {k: v[offset:offset+chunk_size].to(device) for k,v in data.items()}
+        with torch.set_grad_enabled(training):
+            prediction, candidate = forward_chunk(model,batch,hidden)
+            errors = (prediction-batch['actions']).square()
+            loss = errors.mean()
+            if not torch.isfinite(loss):
+                raise RuntimeError('Non-finite loss')
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                finite_gradients(model)
+                torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+            hidden = candidate.detach()
+        squared += errors.detach().sum(0).cpu().numpy()
+        frames += len(prediction)
+        updates += int(training)
+        del batch,prediction,candidate,errors,loss
+    del hidden
+    return squared,frames,updates
+
+
+def capture_checkpoint(model, optimizer, identity, epoch, wall_seconds, *, mps=True):
+    return cpu_tree(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), identity=identity,
+        metadata=model.metadata(), epoch=epoch, trained=epoch > 0,
+        cumulative_wall_seconds=wall_seconds, torch_rng=torch.get_rng_state(),
+        mps_rng=torch.mps.get_rng_state() if mps else None,
+        python_rng=random.getstate(), numpy_rng=np.random.get_state()))
+
+
+def restore_checkpoint(saved, model, optimizer, identity, *, mps=True):
+    if saved.get('identity') != identity or saved.get('metadata',{}).get('model_contract') != MODEL_CONTRACT:
+        raise ValueError('Resume identity/contract mismatch')
+    model.load_state_dict(saved['model'],strict=True)
+    optimizer.load_state_dict(saved['optimizer'])
+    torch.set_rng_state(saved['torch_rng'])
+    if mps:
+        torch.mps.set_rng_state(saved['mps_rng'])
+    random.setstate(saved['python_rng'])
+    np.random.set_state(saved['numpy_rng'])
+
+
+def release_cache():
+    gc.collect()
+    torch.mps.synchronize()
+    torch.mps.empty_cache()
+
+
+def verified_nas_path(path):
+    mount_check()
+    resolved = path.resolve()
+    root = Path('/Volumes/ML_Checkpoints/drone-model').resolve()
+    if not resolved.is_relative_to(root) or resolved == root:
+        raise ValueError('NAS run path must be below the verified drone-model mount')
+    return resolved
+
+
+def mirror_file(source, nas):
+    nas = verified_nas_path(nas)
+    # Never mkdir until the real SMB mount has been verified.
+    nas.mkdir(parents=True,exist_ok=True)
+    destination = nas / source.name
+    checksum = digest(source)
+    if destination.exists():
+        if digest(destination) != checksum:
+            raise RuntimeError('Refusing to overwrite a different NAS artifact')
+        return checksum
+    partial = destination.with_suffix(destination.suffix+'.partial')
+    shutil.copyfile(source,partial)
+    if digest(partial) != checksum:
+        raise RuntimeError('NAS artifact hash mismatch')
+    verified_nas_path(nas)
+    partial.replace(destination)
+    if digest(destination) != checksum:
+        raise RuntimeError('NAS published artifact hash mismatch')
+    return checksum
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('data','output','nas','initial-backbone'):
+        parser.add_argument('--'+name,type=Path,required=True)
+    parser.add_argument('--resume',type=Path)
+    parser.add_argument('--initial-backbone-sha256',help='Optional explicit original initialization hash pin')
+    parser.add_argument('--epochs',type=int,default=5)
+    parser.add_argument('--wall-seconds',type=float,default=3600.)
+    parser.add_argument('--seed',type=int,default=20261108)
+    args = parser.parse_args(argv)
+    validate_budget(args.epochs,args.wall_seconds)
+    strict_mps()
+    args.nas = verified_nas_path(args.nas)
+    args.output.mkdir(parents=True,exist_ok=True)
+    if not args.resume and any(args.output.iterdir()):
+        raise RuntimeError('New velocity pilot requires a new empty run directory')
+    lock = args.output/'run.lock'
+    fd = os.open(lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY)
+    os.write(fd,str(os.getpid()).encode());os.close(fd)
+    started = time.monotonic()
+    initial_swap = swapouts()
+    cumulative_before = 0.
+    last_epoch = 0
+    def elapsed():
+        return cumulative_before+time.monotonic()-started
+    def guard():
+        if elapsed() >= args.wall_seconds:
+            raise RuntimeError('Cumulative pilot wall cap reached; last complete epoch is resumable')
+        if swapouts() > initial_swap:
+            raise RuntimeError('New system swapouts; stopped to preserve memory headroom')
+    def status(**values):
+        atomic_json(args.output/'status.json',dict(model_contract=MODEL_CONTRACT,trainer_contract=TRAINER_CONTRACT,
+            device='mps',simulator_only=True,cumulative_wall_seconds=elapsed(),
+            elapsed=time.monotonic()-started,last_complete_epoch=last_epoch,**values))
+    try:
+        status(stage='preparing',epochs=args.epochs)
+        torch.set_num_threads(4)
+        torch.manual_seed(args.seed);random.seed(args.seed);np.random.seed(args.seed)
+        initial_hash = digest(args.initial_backbone)
+        if args.initial_backbone_sha256 and args.initial_backbone_sha256 != initial_hash:
+            raise ValueError('Original initialization SHA256 mismatch')
+        datasets = {};seen = set()
+        manifest_hashes = {s: digest(args.data/s/'manifest.json') for s in ('train','validation')}
+        for split in ('train','validation'):
+            datasets[split] = manifest_records(args.data/split/'manifest.json',split,seen,guard)
+        identity = dict(trainer_contract=TRAINER_CONTRACT,model_contract=MODEL_CONTRACT,
+            initial_backbone_sha256=initial_hash,manifests=manifest_hashes,
+            source_sha256={name:digest(Path(__file__).with_name(name)) for name in
+                ('velocity_training.py','velocity_model.py','velocity_collection.py','velocity_control.py','levit_training.py')},
+            source_commit=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
+            chunk_size=CHUNK_SIZE,vision_lr=VISION_LR,head_lr=HEAD_LR,seed=args.seed,
+            simulator_only=True,altitude_target_m=1.)
+        model = VelocityPolicy()
+        original = torch.load(args.initial_backbone,map_location='cpu',weights_only=False)
+        initialization = load_initial_backbone(model,original)
+        del original
+        model.to('mps')
+        optimizer = optimizer_for(model)
+        first_epoch = 1
+        if args.resume:
+            saved = torch.load(args.resume,map_location='cpu',weights_only=False)
+            restore_checkpoint(saved,model,optimizer,identity)
+            first_epoch = int(saved['epoch'])+1
+            last_epoch = int(saved['epoch'])
+            cumulative_before = float(saved['cumulative_wall_seconds'])
+            del saved
+        guard()
+        # Real backward/update + file save/load + next update prove continuation.
+        # Restore the exact original model/optimizer/RNG after the proof.
+        original = capture_checkpoint(model,optimizer,identity,first_epoch-1,elapsed())
+        probe = load_episode(datasets['train'][0]['path'])
+        probe = {k:v[:min(32,len(probe['actions']))] for k,v in probe.items()}
+        model.train()
+        before = cpu_tree(dict(model.named_parameters()))
+        def update():
+            return run_episode(model,optimizer,probe,training=True,guard=guard)
+        update()
+        changed = [n for n,p in model.named_parameters() if not torch.equal(before[n],p.detach().cpu())]
+        for prefix in ('backbone.','visual.','telemetry.','memory.','control.'):
+            if not any(n.startswith(prefix) for n in changed):
+                raise RuntimeError(f'Preflight did not update {prefix}')
+        del before
+        proof = args.output/'resume-preflight.pt'
+        torch.save(capture_checkpoint(model,optimizer,identity,first_epoch-1,elapsed()),proof)
+        expected_metrics = update()
+        expected = cpu_tree(model.state_dict())
+        expected_optimizer = cpu_tree(optimizer.state_dict())
+        restore_checkpoint(torch.load(proof,map_location='cpu',weights_only=False),model,optimizer,identity)
+        observed_metrics = update()
+        np.testing.assert_allclose(expected_metrics[0],observed_metrics[0],rtol=1e-5,atol=1e-6)
+        for name,value in expected.items():
+            torch.testing.assert_close(value,model.state_dict()[name].detach().cpu(),rtol=1e-5,atol=1e-6)
+        observed_optimizer = cpu_tree(optimizer.state_dict())
+        for key,state in expected_optimizer['state'].items():
+            for name,value in state.items():
+                torch.testing.assert_close(value,observed_optimizer['state'][key][name],rtol=1e-5,atol=1e-6)
+        restore_checkpoint(original,model,optimizer,identity)
+        proof.unlink()
+        del original,probe,expected,expected_optimizer,observed_optimizer
+        release_cache()
+        atomic_json(args.output/'preflight.json',dict(passed=True,initialization=initialization,
+            changed_parameters=changed,identity=identity,continuation_tolerance=dict(rtol=1e-5,atol=1e-6)))
+        for epoch in range(first_epoch,args.epochs+1):
+            epoch_started = time.monotonic()
+            metrics = {}
+            for split in ('train','validation'):
+                training = split == 'train'
+                model.train(training)
+                order = list(range(len(datasets[split])))
+                if training:
+                    random.shuffle(order)
+                squared = np.zeros(3);frames = updates = 0
+                split_started = time.monotonic()
+                for position,index in enumerate(order):
+                    guard()
+                    entry = datasets[split][index]
+                    if digest(entry['path']) != entry['sha256']:
+                        raise RuntimeError('Dataset changed during pilot')
+                    data = load_episode(entry['path'])
+                    errors,n,steps = run_episode(model,optimizer,data,training=training,guard=guard)
+                    squared += errors;frames += n;updates += steps
+                    del data
+                    release_cache()
+                    status(stage=split,epoch=epoch,epochs=args.epochs,episodes_done=position+1,
+                        episodes_total=len(order),frames=frames,optimizer_steps=updates,
+                        mse=float(squared.sum()/(frames*3)),samples_per_second=frames/max(time.monotonic()-split_started,1e-9),
+                        allocated_bytes=torch.mps.current_allocated_memory(),driver_bytes=torch.mps.driver_allocated_memory())
+                if frames != sum(r['frames'] for r in datasets[split]):
+                    raise RuntimeError('Flight frame exposure mismatch')
+                metrics[split] = dict(mse=float(squared.sum()/(frames*3)),
+                    rmse_per_action=np.sqrt(squared/frames).tolist(),frames=frames,optimizer_steps=updates)
+            guard()
+            destination = args.output/f'epoch-{epoch:03d}.pt'
+            if destination.exists():
+                raise RuntimeError('Refusing to overwrite completed local epoch')
+            temporary = destination.with_suffix('.tmp')
+            saved = capture_checkpoint(model,optimizer,identity,epoch,elapsed())
+            torch.save(saved,temporary);del saved
+            temporary.replace(destination)
+            checksum = mirror_file(destination,args.nas)
+            last_epoch = epoch
+            record = dict(epoch=epoch,epoch_seconds=time.monotonic()-epoch_started,metrics=metrics,
+                model_contract=MODEL_CONTRACT,checkpoint_sha256=checksum,nas_verified=True,
+                cumulative_wall_seconds=elapsed(),new_swapouts=swapouts()-initial_swap)
+            local_record = args.output/f'epoch-{epoch:03d}.json'
+            atomic_json(local_record,record)
+            mirror_file(local_record,args.nas)
+            print(json.dumps(record,allow_nan=False),flush=True)
+            release_cache()
+        status(stage='complete',epoch=last_epoch,epochs=args.epochs)
+    except Exception as exc:
+        status(stage='stopped',epoch=last_epoch,epochs=args.epochs,reason=str(exc))
+        raise
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+if __name__ == '__main__':
+    main()
