@@ -31,7 +31,7 @@ def snapshot(root):
  phase=d.get('phase','preparing');progress=''
  if phase.startswith('collect'):
   progress=' | '.join(split+': '+str(len(base.read(root/'dataset'/split/'manifest.json').get('episodes',[])))+'/16 flights collected' for split in ('train','validation'))
- elif s:progress=f"{mode} map · {s.get('stage','preparing')} · epoch {s.get('epoch',0)}/25 · {s.get('episodes_done',0)}/{s.get('episodes_total',0)} demonstrations"
+ elif s:progress=f"{mode} map · {s.get('stage','preparing')} · epoch {s.get('epoch',0)}/{d.get('epoch_target',25)} · {s.get('episodes_done',0)}/{s.get('episodes_total',0)} demonstrations"
  rows=[];scores={};success={}
  for r in d.get('evaluations',[]):
   n,e=r['navigation'],r['recovery'];label=r['arm']+' epoch '+str(r['epoch'])
@@ -41,7 +41,9 @@ def snapshot(root):
   success.setdefault(r['epoch'],dict(epoch=r['epoch'],label='Epoch '+str(r['epoch'])))[r['arm']]=100*(n['success']+e['success'])/16
  loss=[]
  if mode in ('visible','zero'):
-  for p in sorted((root/'arms'/mode).glob('epoch-*.json')):
+  history=list((root/'history/arms'/mode).glob('epoch-*.json'))
+  current=list((root/'arms'/mode).glob('epoch-*.json'))
+  for p in sorted(history+current,key=lambda p:p.name):
    r=base.read(p);m=r.get('metrics',{})
    if m:loss.append(dict(epoch=r['epoch'],label=mode+' epoch '+str(r['epoch']),train=m['train']['mse'],validation=m['validation']['mse']))
  ended=phase in ('complete-review-required','stopped-review-required')
@@ -55,7 +57,9 @@ def main():
  if not(ip.is_loopback or ip in ipaddress.ip_network('100.64.0.0/10')):raise ValueError('Private binding required')
  class Handler(BaseHTTPRequestHandler):
   def do_GET(self):
-   if self.path=='/':body=HTML.encode();kind='text/html; charset=utf-8'
+   if self.path=='/':
+    target=base.read(a.root/'campaign.json').get('epoch_target',25)
+    body=HTML.replace('25 epochs per arm',f'{int(target)} total epochs per arm').encode();kind='text/html; charset=utf-8'
    elif self.path=='/api/status':body=json.dumps(snapshot(a.root),allow_nan=False).encode();kind='application/json'
    else:self.send_error(404);return
    self.send_response(200);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(body)
