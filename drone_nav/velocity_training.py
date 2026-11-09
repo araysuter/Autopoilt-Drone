@@ -1,4 +1,4 @@
-"""Five-epoch raw-RGB simulator velocity pilot; strict Studio MPS, no fallback."""
+"""Explicit bounded pilot/continuation training; strict Studio MPS, no fallback."""
 from __future__ import annotations
 
 import argparse
@@ -19,17 +19,22 @@ from .velocity_model import VelocityPolicy, MODEL_CONTRACT
 from .levit_training import atomic_json, digest, mount_check, swapouts
 
 TRAINER_CONTRACT = 'velocity-raw-rgb-flight-tbptt128-pilot-v1'
+CONTINUATION_CONTRACT = 'velocity-raw-rgb-flight-tbptt128-continuation-v2'
+MAX_DAGGER_FRACTION = .25
 OLD_MODEL_CONTRACT = 'levit224-gru512-state13-prevaction4-attitude20hz-v1'
 CHUNK_SIZE = 128
 VISION_LR = 1e-5
 HEAD_LR = 3e-4
 
 
-def validate_budget(epochs, wall_seconds):
-    if type(epochs) is not int or not 1 <= epochs <= 5:
-        raise ValueError('Velocity pilot permits one to five total epochs')
-    if not math.isfinite(wall_seconds) or not 1 <= wall_seconds <= 3600:
-        raise ValueError('Velocity pilot permits at most 3600 cumulative wall seconds')
+def validate_budget(epochs, wall_seconds, run_kind='pilot'):
+    if run_kind not in ('pilot', 'continuation'):
+        raise ValueError('Unknown velocity run kind')
+    max_epochs, max_seconds = (5, 3600) if run_kind == 'pilot' else (100, 36000)
+    if type(epochs) is not int or not 1 <= epochs <= max_epochs:
+        raise ValueError(f'Velocity {run_kind} permits one to {max_epochs} total epochs')
+    if not math.isfinite(wall_seconds) or not 1 <= wall_seconds <= max_seconds:
+        raise ValueError(f'Velocity {run_kind} permits at most {max_seconds} cumulative wall seconds')
 
 
 def strict_mps():
@@ -63,6 +68,23 @@ def load_initial_backbone(model, checkpoint):
     model.backbone.load_state_dict(backbone, strict=True)
     return {'copied': 'backbone_only', 'source_model_contract': metadata['model_contract'],
             'fresh_components': ['visual', 'telemetry13', 'memory_gru512', 'control3']}
+
+
+def load_initial_policy(model, checkpoint):
+    """Explicit model-only fork: optimizer/RNG are deliberately newly initialized."""
+    if checkpoint.get('metadata', {}).get('model_contract') != MODEL_CONTRACT:
+        raise ValueError('Initial policy contract differs')
+    if checkpoint.get('trained') is not True or type(checkpoint.get('epoch')) is not int or checkpoint['epoch'] < 1:
+        raise ValueError('Initial policy must be a trained completed-epoch velocity checkpoint')
+    if not isinstance(checkpoint.get('identity'), dict):
+        raise ValueError('Initial policy requires its source/dataset identity')
+    state = checkpoint.get('model', {})
+    if not state or any(not torch.isfinite(value).all() for value in state.values()):
+        raise ValueError('Initial policy weights must be finite')
+    model.load_state_dict(state, strict=True)
+    return dict(copied='full_velocity_policy_only', optimizer='fresh_adamw', rng='fresh_seeded',
+        parent_epoch=checkpoint['epoch'], parent_identity=checkpoint['identity'],
+        parent_cumulative_wall_seconds=checkpoint.get('cumulative_wall_seconds'))
 
 
 def load_episode(path):
@@ -127,6 +149,102 @@ def validate_dataset_sources(data):
     if sources['train'] != source_identity():
         raise ValueError('Dataset source identity differs from pinned current source')
     return sources['train']
+
+
+def expanded_records(path, base_sources, seen, guard=lambda: None):
+    """An explicitly versioned train-only curriculum; frozen validation is untouched."""
+    from .velocity_curriculum import validate_manifest, source_identity
+    path = Path(path)
+    if path.is_dir():
+        path /= 'manifest.json'
+    manifest = validate_manifest(path, require_complete=True, expected_source_hashes=source_identity())
+    if manifest.get('split') != 'train' or manifest.get('contract') != MODEL_CONTRACT:
+        raise ValueError('Expanded curriculum must be train-only with matching velocity contract')
+    if any(manifest['source_hashes'].get(name) != sha for name,sha in base_sources.items()):
+        raise ValueError('Expanded teacher/simulator source differs from base curriculum')
+    records, seeds, layouts, directories = [], set(), set(), set()
+    root = path.parent.resolve()
+    for record in manifest['episodes']:
+        guard()
+        if not record.get('eligible_for_training') or record['seed'] in seen:
+            raise ValueError('Expanded curriculum is ineligible or overlaps reserved/base layouts')
+        source = (root / record['directory'] / 'arrays.npz').resolve()
+        sha = record['files']['arrays.npz']['sha256']
+        if not source.is_relative_to(root) or source in directories or digest(source) != sha:
+            raise ValueError('Expanded curriculum path/hash differs or repeats')
+        directories.add(source); seeds.add(record['seed']); layouts.add(record['layout_id'])
+        records.append(dict(path=source, frames=int(record['n']), seed=record['seed'],
+                            sha256=sha, expanded=True))
+    if len(records) != 128 or len(seeds) != 32 or len(layouts) != 32:
+        raise ValueError('Expanded curriculum requires 128 flights on 32 training layouts')
+    seen.update(seeds)
+    return records, dict(manifest_sha256=digest(path), flights=len(records), layouts=len(layouts))
+
+
+def dagger_records(paths, base_sources, train_seeds, validation_seeds, guard=lambda: None):
+    """Qualify training-only learner visits; preserve failed raw records separately."""
+    if not paths:
+        return [], []
+    from .velocity_dagger import validated_eligible_records, source_identity
+    records, identities, seen_hashes = [], [], set()
+    if len(paths) > 4:
+        raise ValueError('At most four auxiliary correction collections per stage')
+    for path in paths:
+        path = Path(path)
+        if path.is_dir():
+            path /= 'manifest.json'
+        guard()
+        eligible = validated_eligible_records(path, min_eligible=16, expected_source_hashes=source_identity())
+        manifest = json.loads(path.read_text())
+        if manifest.get('split') != 'train' or manifest.get('contract') != MODEL_CONTRACT:
+            raise ValueError('Auxiliary corrections must use the training velocity contract')
+        if any(manifest['source_hashes'].get(name) != sha for name,sha in base_sources.items()):
+            raise ValueError('Auxiliary teacher/simulator source differs from base curriculum')
+        for name in ('velocity_dagger.py', 'velocity_model.py'):
+            if manifest['source_hashes'].get(name) != digest(Path(__file__).with_name(name)):
+                raise ValueError('Auxiliary collector/model source differs from current source')
+        parent_sha = manifest.get('checkpoint_sha256')
+        if not isinstance(parent_sha, str) or len(parent_sha) != 64:
+            raise ValueError('Auxiliary corrections require actor checkpoint provenance')
+        identities.append(dict(manifest_sha256=digest(path), actor_checkpoint_sha256=parent_sha,
+                               eligible_flights=len(eligible), rejected_flights=len(manifest['episodes'])-len(eligible)))
+        root = path.parent.resolve()
+        for record in eligible:
+            guard()
+            if record['seed'] not in train_seeds or record['seed'] in validation_seeds:
+                raise ValueError('Auxiliary correction seed must belong only to training layouts')
+            if not record.get('eligible_for_training'):
+                raise ValueError('Auxiliary correction episode is ineligible')
+            source = (root / record['directory'] / 'arrays.npz').resolve()
+            sha = record['files']['arrays.npz']['sha256']
+            if not source.is_relative_to(root) or digest(source) != sha or sha in seen_hashes:
+                raise ValueError('Auxiliary correction path/hash is invalid or duplicated')
+            seen_hashes.add(sha)
+            records.append(dict(path=source, frames=int(record['n']), seed=record['seed'], sha256=sha,
+                                auxiliary=True, actor_checkpoint_sha256=parent_sha))
+    return records, identities
+
+
+def epoch_records(base, auxiliary, *, training, seed, epoch):
+    """Keep every base flight; add whole causal flights within a 25% frame cap."""
+    records = list(base)
+    if not training:
+        return records
+    rng = random.Random(seed + 100003 * epoch)
+    candidates = list(auxiliary)
+    rng.shuffle(candidates)
+    frame_budget = sum(record['frames'] for record in base) // 3
+    added = 0
+    for record in candidates:
+        if record['frames'] <= 0:
+            raise ValueError('Auxiliary flight must be nonempty')
+        if added + record['frames'] <= frame_budget:
+            records.append(record)
+            added += record['frames']
+    if auxiliary and not added:
+        raise ValueError('No whole auxiliary flight fits the 25% training-frame cap')
+    rng.shuffle(records)
+    return records
 
 
 def finite_gradients(model):
@@ -241,20 +359,33 @@ def mirror_file(source, nas):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('data','output','nas','initial-backbone'):
+    for name in ('data','output','nas'):
         parser.add_argument('--'+name,type=Path,required=True)
+    initialization_group = parser.add_mutually_exclusive_group(required=True)
+    initialization_group.add_argument('--initial-backbone',type=Path)
+    initialization_group.add_argument('--initial-policy',type=Path)
+    parser.add_argument('--run-kind',choices=('pilot','continuation'),default='pilot')
     parser.add_argument('--resume',type=Path)
     parser.add_argument('--initial-backbone-sha256',help='Optional explicit original initialization hash pin')
+    parser.add_argument('--initial-policy-sha256',help='Required hash for an explicit fresh-optimizer policy fork')
+    parser.add_argument('--expanded-data',type=Path,help='Validated explicit expanded train curriculum manifest')
+    parser.add_argument('--dagger-data',type=Path,action='append',default=[],
+                        help='Validated training-only learner correction manifest; repeat at most four times')
     parser.add_argument('--epochs',type=int,default=5)
     parser.add_argument('--wall-seconds',type=float,default=3600.)
     parser.add_argument('--seed',type=int,default=20261108)
     args = parser.parse_args(argv)
-    validate_budget(args.epochs,args.wall_seconds)
+    validate_budget(args.epochs,args.wall_seconds,args.run_kind)
+    if args.initial_policy and (args.run_kind != 'continuation' or not args.initial_policy_sha256):
+        raise ValueError('--initial-policy requires --run-kind continuation and --initial-policy-sha256')
+    if (args.dagger_data or args.expanded_data) and args.run_kind != 'continuation':
+        raise ValueError('Expanded curriculum/corrections require an explicit continuation run')
+    trainer_contract = CONTINUATION_CONTRACT if args.run_kind == 'continuation' else TRAINER_CONTRACT
     strict_mps()
     args.nas = verified_nas_path(args.nas)
     args.output.mkdir(parents=True,exist_ok=True)
     if not args.resume and any(args.output.iterdir()):
-        raise RuntimeError('New velocity pilot requires a new empty run directory')
+        raise RuntimeError('New velocity training stage requires a new empty run directory')
     lock = args.output/'run.lock'
     fd = os.open(lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY)
     os.write(fd,str(os.getpid()).encode());os.close(fd)
@@ -266,35 +397,49 @@ def main(argv=None):
         return cumulative_before+time.monotonic()-started
     def guard():
         if elapsed() >= args.wall_seconds:
-            raise RuntimeError('Cumulative pilot wall cap reached; last complete epoch is resumable')
+            raise RuntimeError('Cumulative training-stage wall cap reached; last complete epoch is resumable')
         if swapouts() > initial_swap:
             raise RuntimeError('New system swapouts; stopped to preserve memory headroom')
     def status(**values):
-        atomic_json(args.output/'status.json',dict(model_contract=MODEL_CONTRACT,trainer_contract=TRAINER_CONTRACT,
+        atomic_json(args.output/'status.json',dict(model_contract=MODEL_CONTRACT,trainer_contract=trainer_contract,run_kind=args.run_kind,
             device='mps',simulator_only=True,cumulative_wall_seconds=elapsed(),
             elapsed=time.monotonic()-started,last_complete_epoch=last_epoch,**values))
     try:
         status(stage='preparing',epochs=args.epochs)
         torch.set_num_threads(4)
         torch.manual_seed(args.seed);random.seed(args.seed);np.random.seed(args.seed)
-        initial_hash = digest(args.initial_backbone)
-        if args.initial_backbone_sha256 and args.initial_backbone_sha256 != initial_hash:
-            raise ValueError('Original initialization SHA256 mismatch')
-        validate_dataset_sources(args.data)
+        initial_path = args.initial_policy or args.initial_backbone
+        initial_hash = digest(initial_path)
+        expected_hash = args.initial_policy_sha256 if args.initial_policy else args.initial_backbone_sha256
+        if expected_hash and expected_hash != initial_hash:
+            raise ValueError('Explicit initialization SHA256 mismatch')
+        base_sources = validate_dataset_sources(args.data)
         datasets = {};seen = set()
         manifest_hashes = {s: digest(args.data/s/'manifest.json') for s in ('train','validation')}
         for split in ('train','validation'):
             datasets[split] = manifest_records(args.data/split/'manifest.json',split,seen,guard)
-        identity = dict(trainer_contract=TRAINER_CONTRACT,model_contract=MODEL_CONTRACT,
-            initial_backbone_sha256=initial_hash,manifests=manifest_hashes,
+        expanded_identity = None
+        if args.expanded_data:
+            expanded, expanded_identity = expanded_records(args.expanded_data,base_sources,seen,guard)
+            datasets['train'].extend(expanded)
+        auxiliary, auxiliary_identities = dagger_records(args.dagger_data,base_sources,
+            {record['seed'] for record in datasets['train']},
+            {record['seed'] for record in datasets['validation']},guard)
+        identity = dict(trainer_contract=trainer_contract,model_contract=MODEL_CONTRACT,
+            run_kind=args.run_kind, initialization_kind='policy_fork_fresh_optimizer' if args.initial_policy else 'original_backbone',
+            initial_checkpoint_sha256=initial_hash,manifests=manifest_hashes,
+            expanded_curriculum=expanded_identity,
+            auxiliary_collections=auxiliary_identities, max_auxiliary_frame_fraction=MAX_DAGGER_FRACTION,
             source_sha256={name:digest(Path(__file__).with_name(name)) for name in
-                ('velocity_training.py','velocity_model.py','velocity_collection.py','velocity_control.py','levit_training.py')},
+                (('velocity_training.py','velocity_model.py','velocity_collection.py','velocity_control.py','velocity_dagger.py','levit_training.py')
+                 + (('velocity_curriculum.py',) if args.expanded_data else ()))},
             source_commit=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
             chunk_size=CHUNK_SIZE,vision_lr=VISION_LR,head_lr=HEAD_LR,seed=args.seed,
             simulator_only=True,altitude_target_m=1.)
         model = VelocityPolicy()
-        original = torch.load(args.initial_backbone,map_location='cpu',weights_only=False)
-        initialization = load_initial_backbone(model,original)
+        original = torch.load(initial_path,map_location='cpu',weights_only=False)
+        initialization = load_initial_policy(model,original) if args.initial_policy else load_initial_backbone(model,original)
+        identity['initialization'] = initialization
         del original
         model.to('mps')
         optimizer = optimizer_for(model)
@@ -348,29 +493,30 @@ def main(argv=None):
             for split in ('train','validation'):
                 training = split == 'train'
                 model.train(training)
-                order = list(range(len(datasets[split])))
-                if training:
-                    random.shuffle(order)
-                squared = np.zeros(3);frames = updates = 0
+                order = epoch_records(datasets[split],auxiliary,training=training,seed=args.seed,epoch=epoch)
+                squared = np.zeros(3);frames = updates = auxiliary_frames = expanded_frames = 0
                 split_started = time.monotonic()
-                for position,index in enumerate(order):
+                for position,entry in enumerate(order):
                     guard()
-                    entry = datasets[split][index]
                     if digest(entry['path']) != entry['sha256']:
-                        raise RuntimeError('Dataset changed during pilot')
+                        raise RuntimeError('Dataset changed during training stage')
                     data = load_episode(entry['path'])
                     errors,n,steps = run_episode(model,optimizer,data,training=training,guard=guard)
                     squared += errors;frames += n;updates += steps
+                    auxiliary_frames += n if entry.get('auxiliary') else 0
+                    expanded_frames += n if entry.get('expanded') else 0
                     del data
                     release_cache()
                     status(stage=split,epoch=epoch,epochs=args.epochs,episodes_done=position+1,
-                        episodes_total=len(order),frames=frames,optimizer_steps=updates,
+                        episodes_total=len(order),frames=frames,optimizer_steps=updates,auxiliary_frames=auxiliary_frames,expanded_frames=expanded_frames,
                         mse=float(squared.sum()/(frames*3)),samples_per_second=frames/max(time.monotonic()-split_started,1e-9),
                         allocated_bytes=torch.mps.current_allocated_memory(),driver_bytes=torch.mps.driver_allocated_memory())
-                if frames != sum(r['frames'] for r in datasets[split]):
+                if frames != sum(r['frames'] for r in order):
                     raise RuntimeError('Flight frame exposure mismatch')
                 metrics[split] = dict(mse=float(squared.sum()/(frames*3)),
-                    rmse_per_action=np.sqrt(squared/frames).tolist(),frames=frames,optimizer_steps=updates)
+                    rmse_per_action=np.sqrt(squared/frames).tolist(),frames=frames,optimizer_steps=updates,
+                    auxiliary_frames=auxiliary_frames,auxiliary_fraction=auxiliary_frames/frames,
+                    expanded_frames=expanded_frames)
             guard()
             destination = args.output/f'epoch-{epoch:03d}.pt'
             if destination.exists():

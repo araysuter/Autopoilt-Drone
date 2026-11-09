@@ -1,5 +1,25 @@
 # Active simulator navigation campaign
 
+## Registered overnight continuation (2026-11-09)
+
+User authorized up to ten hours following review of velocity pilot v002.
+Read `docs/VELOCITY_OVERNIGHT_2026-11-09.md` for measured results and the fixed
+staged schedule. Runtime state, detached processes and the latest private handoff
+remain authoritative; do not launch a duplicate from this note.
+
+The five-epoch pilot completed with all NAS checkpoint hashes verified and no
+new swap. Epoch five reached 4/8 training goals and 3/8 development goals. The
+old recovery setup yielded 7 successes, 9 collisions, 2 exits and 6 invalid
+setups in 24 attempts; preserve that result. The new physical-disturbance-v2
+suite removes an inappropriate teacher-route precondition; rerun the original
+checkpoint under it before comparing candidates. No generalization claim yet.
+
+The new continuation trainer uses explicit full-policy forks with fresh optimizer
+state at stage boundaries and exact optimizer/RNG resumes inside a stage.
+Continue in five-epoch blocks, then qualified training-only DAgger, then gated
+layout expansion. Preserve every raw attempt and failed data. Freeze any strong
+candidate before fresh confirmation; never train on the confirmation layouts.
+
 ## Velocity recovery pilot (2026-11-09)
 
 PRs #5, #6 and #7 are merged into main. Runtime checkouts remain pinned; a
