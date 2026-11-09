@@ -1,5 +1,17 @@
 # Active simulator navigation campaign
 
+## Authorized all20-family recovery v2 learner (2026-11-09)
+
+The user authorized correcting map96 regression, adding braking/reverse recovery
+in all20families, and50epochs from the best previousflight checkpoint. Read
+MAP96_SCORE_DIAGNOSIS_2026-11-09.md and RECOVERY96_TRAINING_2026-11-09.md.
+The oldrun is being ended after its epoch20 evaluation; select by verified
+flight evidence, retainallversions, and do notrestart it. New recovery96v2 has
+explicit low-drift sensor/stop-hold task contracts, fresh data/optimizer/schedule,
+weight-only parenttransfer, full60matchedparent/child development, and once-epoch
+NAS versions. Verify actual processes/privatehandoff before any launch. The
+prior map96 learner instructions below are historical after authorizedreplacement.
+
 ## Authorized map96 50-epoch learner (2026-11-09)
 
 Dataset preparation completed and the user explicitly authorized approximately
