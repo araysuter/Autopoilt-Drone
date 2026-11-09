@@ -32,7 +32,7 @@ def test_capture_requires_stationary_twenty_consecutive_safe_steps():
 
 
 def make_scene():
-    return SimpleNamespace(bounds=(-5.,25.,-5.,5.),obstacles=[])
+    return SimpleNamespace(bounds=(-5.,25.,-5.,5.),obstacles=[],goal=(18.,0.))
 
 
 def make_env():
@@ -49,6 +49,11 @@ def test_scenarios_deterministic_safe_and_reverse_goal_inputs():
         point=np.array(case['position_world_xyz'])
         assert clearance_xy(env.scene,point[:2])>=.45
         assert np.linalg.norm(case['velocity_world_xyz'])<=1.5
+        if kind=='dagger':
+            assert 3.<=np.linalg.norm(point[:2]-env.goal[:2])<=5.
+            from drone_nav.recovery_teacher import RecoveryTeacher
+            _,status=RecoveryTeacher(env.scene,clearance=.4).waypoints(point)
+            assert status['valid'] and 3.<=status['routecost_m']<=5.
     case=recovery_scenario(env,'near-goal-overshoot')
     delta=env.goal[:2]-np.array(case['position_world_xyz'])[:2]
     facing=np.array([np.cos(case['yaw']),np.sin(case['yaw'])])
@@ -92,3 +97,38 @@ def test_step_does_not_inherit_legacy_early_success_stop():
         assert done==(index==19) and not truncated
         assert info['goal_hold_steps']==index+1
     assert info['success'] and info['horizontal_speed']==0.
+
+
+def test_dagger_rejects_physically_near_goal_route_and_searches_earlier_segments():
+    env=make_env()
+    # Route indices are not a safe distance proxy: its final segment is tiny.
+    env.route=np.array([[0.,0.],[17.8,0.],[18.,0.]])
+    case=recovery_scenario(env,'dagger')
+    assert np.linalg.norm(np.array(case['position_world_xyz'])[:2]-env.goal[:2])>=3.
+    env.route=np.array([[17.8,0.],[18.,0.]])
+    with pytest.raises(ValueError,match='No safe DAgger launch'):
+        recovery_scenario(env,'dagger')
+
+
+def test_dagger_caps_canonical_remaining_route_and_densifies_launch_search():
+    from drone_nav.recovery_teacher import RecoveryTeacher
+    env=make_env()
+    env.route=np.array([[0.,0.],[18.,0.]])
+    case=recovery_scenario(env,'dagger')
+    point=np.asarray(case['position_world_xyz'])
+    _,status=RecoveryTeacher(env.scene,clearance=.4).waypoints(point)
+    assert 3.<=status['routecost_m']<=5.
+    assert clearance_xy(env.scene,point[:2])>=.8
+    # Quarter/mid/three-quarter samples on this long segment miss3..5m.
+    assert not any(3.<=abs(18.-fraction*18.)<=4. for fraction in (.25,.5,.75))
+
+
+def test_dagger_refuses_safe_but_overlong_teacher_route(monkeypatch):
+    import drone_nav.recovery96_env as recovery_module
+    class OverlongTeacher:
+        def __init__(self,scene,clearance): pass
+        def waypoints(self,position):
+            return np.zeros((1,3)),{'valid':True,'routecost_m':13.8}
+    monkeypatch.setattr(recovery_module,'RecoveryTeacher',OverlongTeacher)
+    with pytest.raises(ValueError,match='No safe DAgger launch'):
+        recovery_scenario(make_env(),'dagger')

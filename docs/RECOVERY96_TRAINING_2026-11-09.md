@@ -77,3 +77,17 @@ improvement, and retain the original-noise stress check as a distinct follow-up.
 The private read-only dashboard shows preparation, current-run errors and matched
 parent/child flight evidence. Actual processes and the private runtime handoff
 are authoritative; do not duplicate a healthy job or change its pinned checkout.
+
+## Collection qualification correction
+
+The first preparation attempt is retained as failed development of the collection
+recipe. Its route-segment midpoint sampler could start a DAgger case inside the
+goal guard, miss a safe corridor start, or select a route too long for the
+recovery time budget. The corrected dataset schema v3 preserves the same layout
+seeds and uses dense same-layout sampling with physical goal distance of3–5m,
+clearance at least.8m and qualified remaining teacher route length of3–5m.
+The collector independently checks launch qualification and records it. These
+are privileged collection diagnostics, never model inputs. All60 train/validation
+layouts passed geometry initialization checks; actual completion is still a
+required gate on every collected flight. Preserve prior failed attempts and
+source versions rather than replacing their records.

@@ -127,3 +127,30 @@ def test_length_buckets_preserve_flights_chronology_and_neighbor_pairing():
             assert abs(len(pair[0]['actions'])-len(pair[1]['actions']))<=10
         for e in ordered:torch.testing.assert_close(e['state'],original[id(e)],rtol=0,atol=0)
     assert [len(e['actions']) for e in training.length_bucket_order(episodes,2)]==[100,110,120,130,800,810,820]
+
+
+def test_resume_wall_watermark_never_resets_prior_runtime_budget():
+    assert training.wall_watermark(120.,90.,100.)==120.
+    assert training.wall_watermark()==0.
+    for value in (-1.,float('nan'),float('inf'),'12'):
+        with pytest.raises(ValueError):training.wall_watermark(0.,value)
+
+
+def test_resume_cannot_skip_required_full_flight_evaluation(tmp_path):
+    import json
+    from tests.test_recovery96_evaluation import result
+    identity=dict(evaluation_every=5,dataset_source_hashes={'sensor':'a'},
+                  source_sha256={'recovery96_evaluation.py':'b'})
+    training.require_resume_evaluation(tmp_path,4,'a'*64,identity)
+    with pytest.raises(RuntimeError,match='missing'):
+        training.require_resume_evaluation(tmp_path,5,'a'*64,identity)
+    value=result();value.update(source_hashes={'sensor':'a'},evaluation_source_sha256='b')
+    path=tmp_path/'evaluation-005.json';path.write_text(json.dumps(value))
+    training.require_resume_evaluation(tmp_path,5,'a'*64,identity)
+    value['complete']=False;path.write_text(json.dumps(value))
+    with pytest.raises(RuntimeError,match='incomplete'):
+        training.require_resume_evaluation(tmp_path,5,'a'*64,identity)
+    value=result();value.update(source_hashes={'sensor':'a'},evaluation_source_sha256='b',checkpoint_sha256='c'*64)
+    path.write_text(json.dumps(value))
+    with pytest.raises(RuntimeError,match='invalid'):
+        training.require_resume_evaluation(tmp_path,5,'a'*64,identity)

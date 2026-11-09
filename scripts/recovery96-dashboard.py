@@ -85,7 +85,8 @@ def snapshot(root):
         progress=f"{status.get('split',status.get('stage','Current phase'))}: {status.get('episodes_done',0)} / {status['episodes_total']} flights"
     datasets=[]
     for split,target in (('train',160),('validation',80)):
-        manifest=read(root/'dataset'/split/'manifest.json')
+        manifest_path=next((path for path in (root/'preparation'/'dataset'/split/'manifest.json',root/'dataset'/split/'manifest.json') if path.exists()),root/'dataset'/split/'manifest.json')
+        manifest=read(manifest_path)
         rows=manifest.get('episodes',[])
         if not isinstance(rows,list): rows=[]
         qualified=sum(isinstance(row,dict) and row.get('eligible_for_training') is True for row in rows)

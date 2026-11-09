@@ -12,6 +12,7 @@ from .velocity_control import (VelocityEnv, VelocityExpert, physical_velocity_ac
     normalized_velocity_action, heading_to_world, world_to_heading, segment_aabb_clearance)
 from .attitude_sim import wrapped
 from .scenes import segment_clear
+from .recovery_teacher import RecoveryTeacher
 
 SENSOR_PROFILES=('low-drift','legacy-stress')
 OBSERVATION_CONTRACT='simulated-lowdrift-vio-localgoal13-visibledepth-map3x96-v2'
@@ -205,17 +206,41 @@ def recovery_scenario(env,name):
         raise ValueError('Unknown recovery scenario')
     goal=np.asarray(env.goal[:2]);route=np.asarray(env.route)[:,:2]
     if name=='dagger':
-        # Prefer a mid-route point; retry other existing route segments only
-        # within this same layout if a tight corner fails conservative checks.
-        pairs=list(zip(route[:-1],route[1:]))
-        pairs.sort(key=lambda pair:abs(np.linalg.norm(.5*(pair[0]+pair[1])-goal)-4.))
-        for start,end in pairs:
-            point=.5*(start+end)
-            if clearance_xy(env.scene,point)>=.8 and segment_clear(point,point,env.scene,.4):
-                direction=end-start;direction/=max(np.linalg.norm(direction),1e-9)
-                return dict(label=name,position_world_xyz=[*point,1.],
-                    yaw=float(np.arctan2(direction[1],direction[0])+.35),
-                    velocity_world_xyz=[*(.25*direction),0.])
+        # Require real physical distance, not a route index: long final route
+        # segments can otherwise place a midpoint inside the goal-capture guard.
+        # Three metres reserves >1.5 m travel over a forty-step prefix at the
+        # maximum diagonal command plus a conservative capture-guard margin.
+        candidates=[]
+        for start,end in zip(route[:-1],route[1:]):
+            direction=end-start
+            length=float(np.linalg.norm(direction))
+            if length<1e-9: continue
+            direction=direction/length
+            normal=np.array([-direction[1],direction[0]])
+            # Dense arc sampling avoids skipping the clear interior of a short
+            # corridor segment. Small route-relative offsets can recover margin
+            # around conservative graph corners; each is requalified below.
+            for fraction in np.linspace(0.,1.,max(2,int(np.ceil(length/.2))+1)):
+                for lateral in (0.,.2,-.2,.4,-.4):
+                    point=start+fraction*(end-start)+lateral*normal
+                    distance=float(np.linalg.norm(point-goal))
+                    if 3.<=distance<=5.:
+                        candidates.append((abs(distance-3.5),point,direction))
+        candidates.sort(key=lambda candidate:candidate[0])
+        teacher=RecoveryTeacher(env.scene,clearance=.4)
+        qualified=[]
+        for _,point,direction in candidates:
+            if clearance_xy(env.scene,point)<.8 or not segment_clear(point,point,env.scene,.4):
+                continue
+            _,status=teacher.waypoints(np.r_[point,1.])
+            cost=status.get('routecost_m')
+            if not status['valid'] or cost is None or not 3.<=cost<=5.: continue
+            qualified.append((abs(cost-3.5),point,direction))
+        if qualified:
+            _,point,direction=min(qualified,key=lambda candidate:candidate[0])
+            return dict(label=name,position_world_xyz=[*point,1.],
+                yaw=float(np.arctan2(direction[1],direction[0])+.35),
+                velocity_world_xyz=[*(.25*direction),0.])
         raise ValueError('No safe DAgger launch on registered layout')
     # Search deterministic approach directions on the same goal neighbourhood.
     approach=goal-route[-2] if len(route)>1 else np.array([1.,0.])
