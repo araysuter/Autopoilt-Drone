@@ -1,5 +1,15 @@
 # Active simulator navigation campaign
 
+## SLAM96 dataset preparation (2026-11-09)
+
+The map-enabled continuation through75 is complete, with no reliable improvement.
+User authorized a96x96 remembered map and more varied paired image/map/state/action
+data. Read SLAM96_DATASET_2026-11-09.md and SLAM_FAILURE_AUDIT_2026-11-09.md.
+New model/data contracts preserve old experiments. Register96train/24validation
+expert flights,32/8independent layouts and baseline/lateral/heading variants.
+Prepare on StudioCPU and archive to verified NAS; no long learner auto-launch.
+Check actual processes and latest private handoff before starting duplicate work.
+
 ## Local-map extension to epoch 75 (2026-11-09)
 
 The paired pilot completed25epochs. Map-enabled epoch25 achieved1/8 navigation
