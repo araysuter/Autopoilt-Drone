@@ -254,7 +254,274 @@ The following sections describe previous MobileNet experiments.
 ## Current direction: full-model fine-tuning viability passed
 
 User requested unfreezing the entire existing model before adopting a much
-larger EVA model. Prepare the isolated new arm de…4319 tokens truncated…ot-prep/epoch006-posthoc-teacher-001/.
+larger EVA model. Prepare the isolated new arm described in
+[FULL_MODEL_FINETUNE_PILOT.md](FULL_MODEL_FINETUNE_PILOT.md). A bounded three-update
+raw-RGB/full128 MPS probe passed on isolated source cdcebe; all6.335M parameters
+trainable, actual vision/memory weight changes, no new swap, ~0.7seconds per
+window after warmup. Probe ended; it proves viability only, not navigation
+improvement or full-trainer resume. Trainer acceptance and a measured pilot
+are next. Keep existing results/checkpoints, data
+splits and paused automation. The preceding epochs2–6 evaluation stopped at
+its cap with40 common cases: epoch2=11 successes, epoch6=8, epoch1=7,
+original=9. Eight cases per new policy remain unverified; no resume authorized
+by this new model experiment and no promotion has been made.
+
+## New interactive training authorization
+
+Continuation LAUNCHED 2026-11-04T13:09:12Z, learner40572/coordinator40566
+(historical launch PIDs; verify actual processes). Stage
+/Users/generator/ai/drone-current-train/.runtime/current-policy-round-001/block-002-006.
+Independent prelaunch PASS: ordinary latest07d39 exactly matches immutablef09
+model/optimizer/all RNG/counters/identity/totals; only final-save memory snapshot
+and cumulative wall time differ. CLI uses ordinary same-run path as required.
+Stop epoch6,1800second cap with1755+45shutdown reserve; source remainsd3bd.
+Epoch-one archives preserved. Estimated five additional epochs~23minutes.
+
+User asked to begin a 50-epoch run or take a better preliminary step. Root
+selected a reviewed five-additional-epoch continuation (epochs2–6) before
+committing to the remainder, and informed the user. Current pilot f09 scored9/48
+versus original11/48, with0/16 light-ground successes; offline loss alone does
+not justify an unattended50. Resume exact current-policy state on pinned d3bd,
+same data/architecture/optimizer/RNG/quotas, at most1800seconds for this block,
+NAS once per epoch and no new swap. temporal_training owns preparation/launch;
+failure_code_review actual preflight PASS authorizes launch without another
+root prompt. No further block until flight review. Scheduled automation stays
+PAUSED; this new interactive authorization does not re-enable it.
+
+## Scheduling paused by user
+
+Dashboard labeling fix deployed from GitHub commit9bb06a476a81c193c4c006b3e74f217c8a917550
+as isolated /Users/generator/ai/drone-dashboard-ui/<commit>/dashboard.py,
+PID50548 at deployment, Tailscale100.110.197.4:8765. Learner checkout remainsd3bd.
+29 dashboard tests pass; actual API/served HTML verified pilot1/1, configured50
+ceiling distinct, explicit last-training-update label, completed48/48 model and
+parent evaluation. Existing novel results preserved. No training resumed.
+
+Final already-running evaluation has now completed and stopped: new current-policy
+epoch-one candidate 9/48 successes, 23 collisions, 8 boundary exits, 8 timeouts;
+original parent 11/48, 27 collisions, 10 boundary exits, 0 timeouts. Shared wall
+1,686.52 seconds, no swap growth; all native evidence and NAS copies verified.
+Candidate is not promoted. Results published to current private dashboard.
+Completion handoff SHA9a09bca5e99b193b14a5df5e35e19bcdd68b1e00560df7124a4e038bd6bdd0e8;
+stopped handoff SHAbcdc72a646832260a9009d7b7fb92f89cbd8d5ca27fa5501a96a9c5ea81145cd.
+Current-policy canonical private HF copy is verified: 975 objects / 5.44 GB,
+bucket total25.14 GB; full source snapshots remain on NAS. Dashboard labeling
+fix is separately authorized to show actual1/1 pilot rather than configured50
+ceiling and distinguish training freshness from evaluation completion.
+
+User requested the scheduled task be turned off. Automation
+`drone-training-progress` was updated to `PAUSED` and confirmed by the app.
+Leave the already-running bounded current-policy epoch-one evaluation intact;
+its owner may finish verification, publication and handoff. Do not launch new
+training blocks or further experiments from the paused schedule.
+
+Updated 2026-11-03. The user explicitly authorized repeated, reviewed five-epoch
+blocks, scene preparation in parallel, and a recurring follow-up in this chat.
+Their suggested 40/48 successes is a rough milestone, not an exact stopping rule.
+Aim for strong performance across scene types, then challenge a frozen candidate
+on fresh layouts and appearances. Do not promise perfect navigation.
+
+## Current control and learner
+
+- Selected original control: epoch 98, SHA256
+  `4c00761799d5dd8f5bad4cea8f8906fadb604232a90e2ddd490b63aa77f6aefd`.
+- Experimental learner: `studio-retention-001`, action-history memory with the
+  existing MobileNet backbone, context 128. Epoch 3 latest SHA256
+  `9161f64e76cd8397002b59ed376690a17e32d4d0a1af8c066e7e310e972e5e23`.
+- Last complete development comparison: original 34/40; learner epoch 1 15/40,
+  epoch 3 23/40. Epoch 3 had 5 collisions, 9 boundary exits and 3 timeouts.
+  These are consumed development scenes, not unseen final results.
+- Studio checkout: `/Users/generator/ai/drone-retention-train`, pinned commit
+  `19abd25746bddac31eb168e27abe58dbf5d56df9`. Do not update this checkout while
+  training or use a documentation commit as a new exact-resume identity.
+- Run directory: `/Users/generator/ai/drone-retention-train/runs/studio-retention-001`.
+  The trainer requires `--resume` to reference the ordinary checkpoint inside
+  this run directory. Verify it against the immutable epoch snapshot first.
+  Resume model, optimizer, counters and all RNG states; no weight-only restart.
+- Initial new block: epochs 4 through 8, same data, architecture, optimizer and
+  sampling, at most 1,800 seconds. It completed at 22:30:19 UTC in 1,198 seconds,
+  adding 2,410 updates without new swap. Every epoch was verified against NAS.
+  Review the new flight comparison before another block.
+- Actual device must be Studio PyTorch MPS with fallback disabled. No Ubuntu or
+  CPU training. Stop and diagnose new swap growth, nonfinite values or failed
+  provenance checks. Existing swap usage alone is not new growth.
+
+## Monitoring and ownership
+
+Use Tailscale SSH: `/Applications/Tailscale.app/Contents/MacOS/Tailscale ssh
+generator@generator`. Check live processes and detached sessions before starting
+anything. Do not duplicate a healthy learner or evaluator. Keep unrelated AI,
+SMI and other services intact. Scene/source preparation can proceed during
+training; GPU evaluation waits until training ends.
+
+Heartbeat ID: `drone-training-progress`, attached to this chat every 15 minutes.
+Use the Codex automation tool to update or pause it. Check this document, the
+latest runtime handoff and actual processes at each wakeup. Remain quiet when
+nothing meaningful changed. Report block completion, meaningful improvement,
+failure, or a required decision. The user has authorized continued blocks;
+do not ask again for routine continuation within this scope.
+
+The earlier two-epoch handoff is
+`.runtime/retention-round-001/continuation-epochs002-003/compact-proof.json`.
+The epochs 4–8 block started at 2026-11-03 22:10:22 UTC with learner PID 96429
+and coordinator PID 96426. Its Studio handoff is
+`/Users/generator/ai/drone-retention-train/.runtime/retention-round-001/block-004-008-attempt002/`:
+`launch.json`, `command.json`, `coordinator.py`, and eventual `proof.json`.
+These PIDs are historical launch identifiers; check actual live status before
+acting. An earlier archived-path resume attempt was rejected before any updates;
+its log is preserved. Attempt 2 uses the verified ordinary run checkpoint.
+The isolated evaluation checkout is `/Users/generator/ai/drone-novel-eval`, pinned
+to `efd626b939d2c030c03fbbf740ba51ee1dc9c981`. Its training-bound base source files
+were verified byte-identical to source 19. Local combined evaluator/dashboard
+checks passed: 64 tests. The private dashboard now runs from this checkout while
+reading the existing learner's run directory; this did not change learner source.
+
+Canonical protocol directory:
+`/Users/generator/ai/drone-novel-eval/.runtime/novel48-v1`.
+Its registration binds `development-manifest.json`, the unopened
+`held_out-manifest.json`, and historical exclusions (1,743 excluded seeds from
+16 checkpoint/cache/ledger/teacher references). CPU physical expert qualification
+completed with 48/48 successes and no collisions or boundary exits. Its report
+SHA256 is `ae0c56627224fd48abdeda47007b3e2d0055859eb2f3ebf5c85ca1caf1a345f6`.
+This is an expert preview, not a learned-policy result. Final geometry remains
+unopened.
+
+The first new-scene comparison is authorized after learner completion and
+successful qualification: original parent, actual epoch-8 latest, and the best
+validation checkpoint if its model differs. Freeze all identities before any
+student results. Up to four concurrent MPS workers; 144 flights/2,400 seconds
+for three policies or 96/1,800 for two. Cache the parent's 48 controls only with
+exact suite/loader/source/settings identity. The existing 34/40 controls are
+not controls for the new suite. Preparation source and command notes are in
+`.runtime/novel48-evaluation-prep/`.
+See [the protocol](NOVEL_SCENE_PROTOCOL.md) for CLI and final-freeze details.
+
+### Fresh current-policy pilot complete; reviewed flight comparison authorized
+
+04:06 UTC heartbeat: actual learner handoff verified complete, one epoch /
+482 updates / 271.85 seconds on Studio MPS; no new swap and all owned GPU
+jobs ended. Independent smoke review passed before the pilot. Frozen original
+parent unchanged; latest and best contain the same learned policy and are
+verified on NAS. Immutable latest SHA
+f09c6b5962f4959324fa85bf082dcd68cd99e769c43a09406ff824509267780a;
+best c70bc3c7df6269c507b6ff8c64101b4b9b869f82de8bfb81f3eb4d567f697d1a.
+Studio handoff current-policy-round-001/learner-001/handoff.json SHA
+00773a44b13bb0481f523aab1762997daf57faf6ab3448a834dcb39f333105b5.
+
+Separate current-policy validation: 8,161 endpoints / 20 episodes; teacher MSE
+old appearance pilot .055594 -> new .038082, episode-balanced .052143 -> .039308.
+This is offline fit evidence only, not improved flight success.
+
+Root authorized memory_model to bind actual candidate/source/NAS/finite/idle
+proofs and obtain failure_code_review actual-gate PASS, then launch prepared
+100-execution / 96-unique-development-case comparison without another heartbeat.
+One shared 2,400-second cap including both-role equivalence proofs, no retries,
+no final scenes, original parent on identical 48 cases. No extra training epochs.
+temporal_training owns private-dashboard switch to the new run and coordinates
+with memory_model for subsequent separately labeled verified evaluation results.
+HF canonical publication was approved on same-action reconsideration using
+native user-message authorization records; low-priority IO is independent.
+
+### Current-policy collection and encoding complete; learner smoke authorized
+
+03:51 UTC heartbeat: collector completed 60/60 in 1,216.36 seconds, no retries
+or new swap. Training 40 flights: 21 successes, 6 collisions, 8 boundary exits,
+5 timeouts; validation 20: 10 successes, 3 collisions, 2 exits, 5 timeouts.
+These are behavior-collection outcomes, not evidence of a newly improved learner.
+24,942 observations / 23,092 eligible / 1,850 masked unsafe labels retained.
+All 60 episodes have eligible endpoints. Raw NAS mirror verified 1,008 files /
+5,444,712,527 bytes; receipt SHA
+585d7e361e963833ad3295c31825ce967c45d78afe4fe025eda327c37567c3b5.
+
+Actual MPS encoding, live parity and feature NAS mirror passed in 121.21 seconds,
+no new swap. 429 files / 386,735,685 bytes mirrored. New train sidecar SHA
+455e7063c3200d45d4162b1c1cfb9351657b86b3feb9581906dabe4ed32f4572;
+validation 958437fc321e0480eadee6ca6d7f4183cce1da1422fa1aac2c1490264ba38c3a.
+GPU released to temporal_training for preauthorized bounded resume/parity smoke;
+only independent actual-proof PASS permits the one-epoch pilot, not extra epochs.
+audit_dataset owns selective private HF publication independently of compute.
+
+Two CPU-only teacher takeover checks succeeded from failed training prefixes
+850006 and 850013 with exact recorded-prefix replay. These privileged teacher
+recoveries are proof only, not learned successes or added weighted episodes.
+
+New evaluation observer now captures the actual common NumpySession.predict
+boundary for both original parent and temporal candidate; parent bypassed the
+old ActionTemporalPlannerSession hook. Independent CPU review PASS. Worker
+8d34ad83, proof runner fa8e7525, coordinator 31c06737 remain runtime-only.
+Execution still awaits verified actual pilot, immutable identities and GPU handoff.
+
+### Current-policy collection active; evaluation proof budget authorized
+
+Latest live check in the 03:36 UTC heartbeat: 43/60 flights committed
+(40 training, 3 validation), 849.9 seconds into the bounded full phase.
+Collector and its detached coordinator are healthy; swapouts and swap usage
+have not increased. Preflight passed independent review before this continuation.
+Do not start a duplicate collector or competing GPU work.
+
+Root authorized the future same-core chunk equivalence proof for both roles:
+candidate and original parent each run two singles versus one count-two chunk
+on development cases 0/1. Reuse chunk rows in the 96 unique scored cases:
+100 actual executions including four duplicate proof flights, all within the
+existing 2,400-second shared budget. Before execution, independently review
+that passive instrumentation captures the parent prediction path as well as
+the temporal candidate; empty or missing streams cannot establish parity.
+This is protocol approval, not GPU launch approval. Actual verified pilot,
+review gates and explicit GPU ownership handoff remain prerequisites.
+
+### Current-policy preflight launched; full learner source published
+
+Collector source4c223 pinned /Users/generator/ai/drone-current-collect.
+Preflight LAUNCHED tmuxdrone-current-policy-preflight-001,1train+1val,360sec
+shared watchdog. Runtime .runtime/current-policy-pilot-001/preflight-001.
+failure_code_review independentlyreviewsactualproof; standingconditionalGO39+19
+under1800sec onlyafterPASS, no retries/sourcechange/duplicatejobs.
+
+Completecache/trainer/readersource published d3bd50599849738fab60ff49cfd343e05519b5cc
+(tree1ffaad64929703adeb3942b55ab79d63fabf7056), reviewerPASS, root75testsPASS;
+agentbroader97testspassed57.63sec. Separate /Users/generator/ai/drone-current-train
+willstaypinnedd3bd. Oldsixcacheimplementationbytesunchanged from2dd.
+
+sequence_data deploysnewlearnercheckout+finalactualRGBMPSencoding onlyafter
+full40/20canonicalcollection+explicitGPUrelease. <=600sec/no swap/NASfullhash
+mirror/liveparity/currentactor0de vsencoder4c proof. No repeatedpartialprobe.
+temporal_training preparesfreshstudio-current-policy-001 original4c/3cb,
+samefouroriginquotas/246325samples482updates/B512/LR1e-4. Verifyactual40old+
+40currenteligibleepisodes andseed17cohortalloc30788/30794 (rounding), no fake50/50.
+AfterfullcachePASS/GPUrelease runactual3+NASrestore2vs5+epoch0paritysmoke;
+independentfailure_code_review PASS authorizesONLYfresh1epoch<=900sec.
+No additionalepochs. Keepactiveagentsforhandoffs, don'twaitrootheartbeatifall
+standinggatesPASS. Runtimeposthoc currentvalMSE vsoldV3epoch1 baseline may be
+separate; oldvalcheckpointselectionunchanged.
+
+memory_model preparesnewd3bddev-onlyregistration/CPUqualification (1worker/
+600sec, nofinalgeometry) andfuture96candidate+parent comparison. Runtimecount2
+chunk orchestration needsfocusedreview; native2dd two-caseequivalence measured,
+newcandidateequivalence mayneed2additionalsingles asproof (notextrascores),
+bounded2400total. NoGPUeval beforeactualpilotcomplete/gates. Noactivecoreedits.
+
+### Current-policy pilot source reviewed; preflight deployment authorized
+
+Root75combinedtests passed50.12sec, reviewer accepted collector and complete
+cache/trainer/reader pipeline. Collector-only commit4c2236c5fc8991b16d8326c0fdb960796e8b393f,
+tree441371d80093ef0169f0f9cdc75787e377742a4f. eval_audit owns separateStudio
+/Users/generator/ai/drone-current-collect deployment/pin and1train+1val preflight,
+shared360sec cap (actualactorreference validationcost), actualreservation/source/
+actor0de/encoder4c/teacher002/NAS+GPUidle gates. Neverupdateproducercheckout.
+
+RootstandingconditionalGO: afterfailure_code_review independentlyacceptsactual
+preflightproof (arrays/action9/native128/source/no-swap), resume39+19 withsame
+plans+checkpoint/source, oneMPSworker/shared1800sec hardcap/no retries. Reviewer
+maytellcollectorPASS directly; don'twaitrootnextheartbeat. Preserveallpartial
+outputs. No training untilnewactualRGBcaches/loader/RAM/MPS gates passed.
+Newpipelinecode remainslocal untilrootpublishesnextcommit; oldsource2dd untouched.
+
+### Next intervention: current-policy DAgger, preparation authorized
+
+CPUposthocteacheranalysis complete1.05sec,1060valid/139unsafe_origin masked.
+026near-goal candidatewaypointlengths.604/.507/.490xteacher vsparent.845/.698/.634;
+046validlateobservations mostlypointawayfromteacher, notjustshortpoints.
+Evidence reports .runtime/material-pilot-prep/epoch006-posthoc-teacher-001/.
 Exactduplicatedtrainingtargetaudit464rows cosine.9986, weightedaverage length
 99.98%parent, so generic cancellation/lengthpenalty notsupported asmaincause.
 Concretecoveragegap: all40newappearanceflights fleworiginalparent4c007;
