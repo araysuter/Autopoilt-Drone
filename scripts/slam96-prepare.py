@@ -13,6 +13,28 @@ from drone_nav.attitude_collection import atomic_json, file_hash
 from drone_nav.velocity_training import mirror_file, verified_nas_path
 
 
+def collection_budget(total):
+    return min(3600,total-300)
+
+
+def archive_dataset(root,nas,state,save):
+    state['phase']='archiving-nas';save()
+    try:
+        inventory=[]
+        for path in sorted((root/'dataset').rglob('*')):
+            if path.is_file():
+                relative=path.relative_to(root)
+                digest=mirror_file(path,nas/relative.parent)
+                inventory.append(dict(path=str(relative),bytes=path.stat().st_size,sha256=digest))
+        atomic_json(root/'nas-receipt.json',dict(files=inventory,verified=True,total_bytes=sum(x['bytes'] for x in inventory)))
+        mirror_file(root/'nas-receipt.json',nas)
+        state.update(phase='ready-for-training-review',nas_verified=True,files=len(inventory),
+                     bytes=sum(x['bytes'] for x in inventory));save();mirror_file(root/'status.json',nas)
+    except Exception as exc:
+        state.update(phase='failed-nas-archive',nas_verified=False,error=f'{type(exc).__name__}: {exc}')
+        save();raise
+
+
 def run(a):
     from drone_nav.slam96_collection import validate_manifest
     source=Path(__file__).resolve().parents[1]
@@ -31,7 +53,7 @@ def run(a):
     try:
         for split in ('train','validation'):
             argv=[sys.executable,'-m','drone_nav.slam96_collection','--split',split,
-                  '--output',str(root/'dataset'/split),'--wall-seconds',str(a.wall_seconds-300)]
+                  '--output',str(root/'dataset'/split),'--wall-seconds',str(collection_budget(a.wall_seconds))]
             log=(root/(split+'.log')).open('w')
             p=subprocess.Popen(argv,cwd=source,stdout=log,stderr=subprocess.STDOUT)
             workers.append((split,p,log));state[split+'_pid']=p.pid
@@ -55,17 +77,7 @@ def run(a):
                 except subprocess.TimeoutExpired:p.kill();p.wait()
             log.close()
         save()
-    state['phase']='archiving-nas';save()
-    inventory=[]
-    for path in sorted((root/'dataset').rglob('*')):
-        if path.is_file():
-            relative=path.relative_to(root)
-            digest=mirror_file(path,nas/relative.parent)
-            inventory.append(dict(path=str(relative),bytes=path.stat().st_size,sha256=digest))
-    atomic_json(root/'nas-receipt.json',dict(files=inventory,verified=True,total_bytes=sum(x['bytes'] for x in inventory)))
-    mirror_file(root/'nas-receipt.json',nas)
-    state.update(phase='ready-for-training-review',nas_verified=True,files=len(inventory),
-                 bytes=sum(x['bytes'] for x in inventory));save();mirror_file(root/'status.json',nas)
+    archive_dataset(root,nas,state,save)
 
 
 def main():
