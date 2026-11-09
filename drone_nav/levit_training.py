@@ -68,9 +68,11 @@ def main():
     p.add_argument('--resume', type=Path)
     p.add_argument('--unfreeze-vision', action='store_true')
     p.add_argument('--chunk-size',type=int,default=32)
+    p.add_argument('--vision-lr',type=float,default=1e-5)
     args = p.parse_args()
     assert 1 <= args.epochs <= 100 and 300 <= args.wall_seconds <= 28800
     assert args.chunk_size in (32,64,128,256,512)
+    assert 0 < args.vision_lr <= 3e-5
     if not torch.backends.mps.is_available() or os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK') != '0':
         raise RuntimeError('Strict MPS required')
     mount_check()
@@ -104,7 +106,7 @@ def main():
                     'model_source_sha256':digest(Path(__file__).with_name('levit_control_model.py')),
                     'contract_source_sha256':digest(Path(__file__).with_name('attitude_contract.py')),
                     'chunk':args.chunk_size if args.unfreeze_vision else 128,'lr':0.0003,
-                    'vision_lr':0.00001 if args.unfreeze_vision else 0.,'backbone_frozen':not args.unfreeze_vision}
+                    'vision_lr':args.vision_lr if args.unfreeze_vision else 0.,'backbone_frozen':not args.unfreeze_vision}
         assert identity['manifests'] == {'train':'bdd9ad0c62fce4d56bddd3fb88ef64ca0d5fb7b8f0aff6c270e3ccf73a9aae57', 'validation':'04a5c765572c0de182b7bca6f5381af6611f39c90af4847e5d441d1315ad6317'}, 'Requires the independently audited dataset'
         datasets = {}; seeds = set()
         # Cache only the immutable pretrained spatial features, not trainable projections.
@@ -137,7 +139,7 @@ def main():
                 status(stage='encoding',split=split,episodes_done=j+1,episodes_total=len(manifest['episodes']))
             datasets[split] = episodes
         groups=[{'params':[p for n,p in model.named_parameters() if not n.startswith('backbone.') and p.requires_grad],'lr':3e-4}]
-        if args.unfreeze_vision: groups.append({'params':list(model.backbone.parameters()),'lr':1e-5})
+        if args.unfreeze_vision: groups.append({'params':list(model.backbone.parameters()),'lr':args.vision_lr})
         optimizer = torch.optim.AdamW(groups,weight_decay=1e-4)
         def episode(split,index):
             data=datasets[split][index]
