@@ -150,3 +150,87 @@ def test_privileged_expert_nav_proof_and_unsafe_origin_rejection():
         expert.route = SimpleNamespace(waypoints=lambda _: (None, {'valid': False, 'reason': 'unsafe_origin'}))
         with pytest.raises(ValueError, match='unsafe_origin'):
             expert.action()
+
+
+class DisturbancePhysics:
+    """Minimal pose/velocity engine for checking exact registered mutations."""
+    def __init__(self, env, contact_at_low_altitude=False, origin_contact=False):
+        self.env=env
+        self.contact_at_low_altitude=contact_at_low_altitude
+        self.origin_contact=origin_contact
+    def performCollisionDetection(self, **kwargs): pass
+    def getContactPoints(self, **kwargs):
+        return [(1,)] if self.origin_contact or (self.contact_at_low_altitude and self.env.raw[2]<.8) else []
+    def getQuaternionFromEuler(self, angles): return [*angles,1.]
+    def resetBasePositionAndOrientation(self, body, pos, quat, **kwargs):
+        self.env.raw[:3]=pos
+        self.env.raw[3:7]=quat
+        self.env.raw[7:10]=quat[:3]
+    def resetBaseVelocity(self, body, linearVelocity, angularVelocity, **kwargs):
+        self.env.raw[10:13]=linearVelocity
+        self.env.raw[13:16]=angularVelocity
+
+
+def disturbance_fixture(**physics):
+    env=SimpleNamespace(raw=np.zeros(20),client=3,_ticks=480,_yaw_target=.9,scene=None)
+    env.raw[:3]=[1.35,1.35,1.]
+    env.raw[6]=1.
+    env.raw[10:13]=[.1,-.1,.02]
+    env.integral_attitude=np.array([.1,.2,.3])
+    env.p=DisturbancePhysics(env,**physics)
+    env.aviary=SimpleNamespace(DRONE_IDS=[7],_updateAndStoreKinematicInformation=lambda:None,
+        _getDroneStateVector=lambda _:env.raw.copy())
+    env._check_ready=lambda:None
+    env._camera=lambda:None
+    env._observation=lambda:{'timestamp':env._ticks/240.,'state':env.raw.copy()}
+    return env
+
+
+@pytest.mark.parametrize('kind', ['low-altitude','lateral-velocity','heading-overshoot'])
+def test_physical_evaluation_disturbances_do_not_query_teacher_or_move_xy(kind,monkeypatch):
+    from drone_nav import velocity_control as control
+    env=disturbance_fixture()
+    before=env.raw.copy()
+    def forbidden(*args,**kwargs): raise AssertionError('Physical evaluation queried privileged teacher')
+    monkeypatch.setattr(control,'RecoveryTeacher',forbidden)
+    obs=perturb_velocity_env(env,kind,semantics=control.EVALUATION_DISTURBANCE_CONTRACT)
+    np.testing.assert_array_equal(env.raw[:2],before[:2])
+    assert env._ticks==480 and env._yaw_target==.9 and obs['timestamp']==2.
+    np.testing.assert_array_equal(env.integral_attitude,[.1,.2,.3])
+    if kind=='low-altitude':
+        np.testing.assert_array_equal(env.raw[[2,12]],[.65,-.15])
+        np.testing.assert_array_equal(env.raw[10:12],before[10:12])
+    elif kind=='lateral-velocity':
+        np.testing.assert_allclose(env.raw[10:12],before[10:12]+[0.,.5])
+        np.testing.assert_array_equal(env.raw[:3],before[:3])
+    else:
+        assert env.raw[9]==pytest.approx(.6)
+        np.testing.assert_array_equal(env.raw[:3],before[:3])
+        np.testing.assert_array_equal(env.raw[10:13],before[10:13])
+
+
+def test_evaluation_physical_contact_checks_reject_and_restore_exact_origin():
+    from drone_nav.velocity_control import EVALUATION_DISTURBANCE_CONTRACT
+    env=disturbance_fixture(contact_at_low_altitude=True)
+    before=env.raw.copy()
+    with pytest.raises(ValueError,match='candidate physically collides'):
+        perturb_velocity_env(env,'low-altitude',semantics=EVALUATION_DISTURBANCE_CONTRACT)
+    np.testing.assert_array_equal(env.raw,before)
+    env=disturbance_fixture(origin_contact=True)
+    before=env.raw.copy()
+    with pytest.raises(ValueError,match='origin physically collides'):
+        perturb_velocity_env(env,'heading-overshoot',semantics=EVALUATION_DISTURBANCE_CONTRACT)
+    np.testing.assert_array_equal(env.raw,before)
+
+
+def test_default_training_disturbance_keeps_legacy_route_rejection(monkeypatch):
+    from drone_nav import velocity_control as control
+    env=disturbance_fixture()
+    before=env.raw.copy()
+    monkeypatch.setattr(control,'RecoveryTeacher',lambda *args,**kwargs:SimpleNamespace(
+        waypoints=lambda _: (None,{'valid':False,'reason':'unsafe_origin'})))
+    with pytest.raises(ValueError,match='unsafe_origin'):
+        perturb_velocity_env(env,'drift')
+    np.testing.assert_array_equal(env.raw,before)
+    with pytest.raises(ValueError,match='Unknown disturbance semantics'):
+        perturb_velocity_env(env,'drift',semantics='unregistered')

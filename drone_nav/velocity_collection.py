@@ -142,15 +142,25 @@ def validate_manifest(path, *, require_complete=True, expected_source_hashes=Non
     path = Path(path)
     if path.is_dir(): path /= 'manifest.json'
     value = json.loads(path.read_text())
-    if value.get('schema') != SCHEMA or value.get('contract') != CONTRACT:
+    return validate_registered_manifest(path, plan=flight_plan(value['split']),
+        schema=SCHEMA, source_files=SOURCE_FILES, require_complete=require_complete,
+        expected_source_hashes=expected_source_hashes)
+
+
+def validate_registered_manifest(path, *, plan, schema, source_files,
+                                 require_complete=True, expected_source_hashes=None):
+    """Shared causal checks; callers supply their independently frozen registry."""
+    path = Path(path)
+    if path.is_dir(): path /= 'manifest.json'
+    value = json.loads(path.read_text())
+    if value.get('schema') != schema or value.get('contract') != CONTRACT:
         raise ValueError('Velocity dataset contract differs')
-    plan = flight_plan(value['split'])
     if value['collection']['flight_plan'] != plan:
         raise ValueError('Velocity split plan differs')
     if require_complete and (value.get('status') != 'complete' or value.get('eligible_for_training') is not True
                              or len(value['episodes']) != len(plan)):
         raise ValueError('Velocity dataset is incomplete or failed')
-    if set(value['source_hashes']) != set(SOURCE_FILES):
+    if set(value['source_hashes']) != set(source_files):
         raise ValueError('Source identity file set differs')
     if expected_source_hashes is not None and value['source_hashes'] != expected_source_hashes:
         raise ValueError('Dataset source identity differs from pinned current source')

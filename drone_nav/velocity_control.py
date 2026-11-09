@@ -18,6 +18,8 @@ ACTION_SCALE = np.array([.55, .55, .8], dtype=np.float32)
 ACTION_NAMES = ('heading_velocity_x_m_s', 'heading_velocity_y_m_s', 'yaw_rate_rad_s')
 ALTITUDE_TARGET_M = 1.
 DISTURBANCES = ('low-altitude', 'lateral-velocity', 'heading-overshoot')
+LEGACY_DISTURBANCE_CONTRACT = 'teacher-route-guard-v1'
+EVALUATION_DISTURBANCE_CONTRACT = 'physical-contact-no-route-guard-v2'
 VELOCITY_TEACHER = 'canonical-route-euclidean-corner-escape-v1'
 
 
@@ -212,21 +214,31 @@ class VelocityExpert:
         raise ValueError(f'No verified corner escape: {original_status}')
 
 
-def perturb_velocity_env(env, kind):
+def perturb_velocity_env(env, kind, *, semantics=LEGACY_DISTURBANCE_CONTRACT):
     """Deterministic safe-pose disturbance; preserve yaw target and PID/GRU state.
 
-    The actor owns its GRU, so this helper never touches it. Invalid route origins
-    or collisions are errors; no pose is silently replaced by an easier sample.
+    The actor owns its GRU, so this helper never touches it. Training collection
+    retains its legacy expert-route guard by default. The separately versioned
+    evaluation mode checks actual physical contact, without asking whether the
+    privileged teacher can route from the learner's pose. Both modes apply only
+    the registered perturbation; neither searches for or teleports to a safe pose.
     """
     aliases = {'low_altitude': 'low-altitude', 'drift': 'lateral-velocity',
                'overshoot': 'heading-overshoot'}
     kind = aliases.get(kind, kind)
     if kind not in DISTURBANCES:
         raise ValueError('Unknown velocity disturbance')
+    if semantics not in (LEGACY_DISTURBANCE_CONTRACT, EVALUATION_DISTURBANCE_CONTRACT):
+        raise ValueError('Unknown disturbance semantics')
     env._check_ready()
-    _, status = RecoveryTeacher(env.scene, clearance=.4).waypoints(env.raw[:3])
-    if not status['valid']:
-        raise ValueError(f'Unsafe disturbance origin: {status}')
+    if semantics == LEGACY_DISTURBANCE_CONTRACT:
+        _, status = RecoveryTeacher(env.scene, clearance=.4).waypoints(env.raw[:3])
+        if not status['valid']:
+            raise ValueError(f'Unsafe disturbance origin: {status}')
+    else:
+        env.p.performCollisionDetection(physicsClientId=env.client)
+        if env.p.getContactPoints(bodyA=int(env.aviary.DRONE_IDS[0]), physicsClientId=env.client):
+            raise ValueError('Disturbance origin physically collides; state unchanged')
     old = env.raw.copy()
     position, rpy = old[:3].copy(), old[7:10].copy()
     velocity, angular = old[10:13].copy(), old[13:16].copy()
