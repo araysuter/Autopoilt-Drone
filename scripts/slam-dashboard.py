@@ -51,6 +51,12 @@ def snapshot(root):
   best='Camera + visible local map + noisy local motion estimates. No GPS or hidden obstacle-map input.',
   evaluations=rows,scores=list(scores.values()),success=list(success.values()),loss=loss,decision=d.get('reason','Matched map-enabled and map-disabled training; evaluations every five epochs.'),now=time.time())
 
+def render_html(root):
+ d=base.read(root/'campaign.json');target=int(d.get('epoch_target',25))
+ label=(f'Map enabled to epoch {target} · map-disabled baseline stops at 25'
+        if d.get('selected_arms')==['visible'] else f'{target} total epochs per arm')
+ return HTML.replace('25 epochs per arm',label)
+
 def main():
  p=argparse.ArgumentParser();p.add_argument('--root',type=Path,required=True);p.add_argument('--host',default='127.0.0.1');p.add_argument('--port',type=int,default=8765);a=p.parse_args()
  ip=ipaddress.ip_address(a.host)
@@ -58,8 +64,7 @@ def main():
  class Handler(BaseHTTPRequestHandler):
   def do_GET(self):
    if self.path=='/':
-    target=base.read(a.root/'campaign.json').get('epoch_target',25)
-    body=HTML.replace('25 epochs per arm',f'{int(target)} total epochs per arm').encode();kind='text/html; charset=utf-8'
+    body=render_html(a.root).encode();kind='text/html; charset=utf-8'
    elif self.path=='/api/status':body=json.dumps(snapshot(a.root),allow_nan=False).encode();kind='application/json'
    else:self.send_error(404);return
    self.send_response(200);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(body)
