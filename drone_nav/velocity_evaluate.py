@@ -1,0 +1,90 @@
+"""Bounded, separately registered velocity-policy learning diagnostics."""
+import argparse
+import json
+import os
+from pathlib import Path
+import time
+import numpy as np
+from .velocity_control import VelocityEnv, VelocityExpert, CONTRACT, DISTURBANCES, perturb_velocity_env
+from .scene_suite import DIVERSE_FAMILIES
+from .attitude_collection import atomic_json, file_hash
+
+
+def evaluate(output, checkpoint=None, expert=False, split='development', recovery=False, wall_seconds=900):
+    if output.exists():
+        raise ValueError('Preserve prior results; use a fresh output')
+    if split not in ('training', 'development') or not 10 <= wall_seconds <= 3600:
+        raise ValueError('Invalid bounded diagnostic')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    modes = DISTURBANCES if recovery else (None,)
+    base = 1700000 if split == 'training' else 1720000
+    plan = [dict(seed=base+i, family=family, perturbation=mode) for i,family in enumerate(DIVERSE_FAMILIES[:8]) for mode in modes]
+    result = dict(contract=CONTRACT, split=split, recovery=recovery, diagnostic_only=True,
+                  mode='expert' if expert else 'student', expected=len(plan), complete=False,
+                  checkpoint_sha256=file_hash(checkpoint) if checkpoint else None, flights=[],
+                  source_sha256={p.name:file_hash(p) for p in [Path(__file__),Path(__file__).with_name('velocity_control.py')]})
+    start=time.monotonic()
+    deadline=start+wall_seconds
+    if not expert:
+        import torch
+        from .velocity_model import VelocityPolicy
+        if not torch.backends.mps.is_available() or os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK')!='0':
+            raise RuntimeError('Strict Studio MPS required')
+        saved=torch.load(checkpoint,map_location='cpu',weights_only=False)
+        if saved['metadata']['model_contract'] != CONTRACT:
+            raise ValueError('Wrong policy contract')
+        model=VelocityPolicy().to('mps');model.load_state_dict(saved['model']);model.eval()
+        result['epoch']=saved.get('epoch');del saved
+    with VelocityEnv(max_steps=1200) as env:
+        result['environment']=env.settings()
+        for case in plan:
+            if time.monotonic()>deadline:
+                break
+            obs=env.reset(seed=case['seed'],family=case['family'])
+            teacher=VelocityExpert(env) if expert else None
+            hidden=None if expert else model.initial_state(1)
+            trace=[];info={};status='timeout';error=None;applied=False
+            for step in range(1200):
+                if time.monotonic()>deadline:
+                    status='wall-budget';break
+                try:
+                    if case['perturbation'] and step==40:
+                        obs=perturb_velocity_env(env,case['perturbation']);applied=True
+                    if expert:
+                        action,_=teacher.action()
+                    else:
+                        with torch.inference_mode():
+                            prediction,hidden=model(torch.from_numpy(obs['frame'][None].copy()).to('mps'),torch.from_numpy(obs['state'][None]).to('mps'),hidden)
+                            action=prediction[0].cpu().numpy()
+                    if action.shape != (3,) or not np.isfinite(action).all():
+                        raise ValueError('Invalid policy output')
+                    obs,_,done,truncated,info=env.step(action)
+                    trace.append(dict(t=obs['timestamp'],position=env.raw[:3].tolist(),action=action.tolist()))
+                    if done or truncated:
+                        status='collision' if info['collision'] else 'exit' if info['out_of_bounds'] else 'success' if info['success'] else 'timeout'
+                        break
+                except ValueError as exc:
+                    status='invalid-expert-or-disturbance';error=str(exc);break
+            row=dict(**case,status=status,error=error,disturbance_applied=applied,steps=len(trace),trace=trace,
+                     outcome={k:v for k,v in info.items() if k not in ('motor_rpm','attitude_commands')})
+            result['flights'].append(row)
+            result['outcomes']={s:sum(r['status']==s for r in result['flights']) for s in ('success','collision','exit','timeout','invalid-expert-or-disturbance','wall-budget')}
+            result['elapsed_seconds']=time.monotonic()-start
+            result['complete']=len(result['flights'])==len(plan) and not result['outcomes']['wall-budget']
+            atomic_json(output,result)
+            print(json.dumps({k:row[k] for k in ('seed','family','perturbation','status')}),flush=True)
+    atomic_json(output,result)
+    return result
+
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('--output',type=Path,required=True)
+    group=p.add_mutually_exclusive_group(required=True);group.add_argument('--checkpoint',type=Path);group.add_argument('--expert',action='store_true')
+    p.add_argument('--split',choices=['training','development'],default='development');p.add_argument('--recovery',action='store_true')
+    p.add_argument('--wall-seconds',type=int,default=900);a=p.parse_args()
+    r=evaluate(a.output,a.checkpoint,a.expert,a.split,a.recovery,a.wall_seconds)
+    return 0 if r['complete'] and not r.get('outcomes',{}).get('invalid-expert-or-disturbance') else 2
+
+
+if __name__=='__main__':
+    raise SystemExit(main())
