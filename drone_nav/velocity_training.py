@@ -85,8 +85,8 @@ def load_episode(path):
 
 
 def manifest_records(path, split, seen, guard=lambda: None):
-    from .velocity_collection import validate_manifest
-    manifest = validate_manifest(path, require_complete=True)
+    from .velocity_collection import validate_manifest, source_identity
+    manifest = validate_manifest(path, require_complete=True, expected_source_hashes=source_identity())
     contract = manifest.get('model_contract', manifest.get('contract'))
     if manifest.get('status') != 'complete' or manifest.get('split') != split or contract != MODEL_CONTRACT:
         raise ValueError('Complete velocity-contract split manifest required')
@@ -114,6 +114,19 @@ def manifest_records(path, split, seen, guard=lambda: None):
         raise ValueError('Pilot requires exactly 32 flights and eight layouts per split')
     seen.update(split_seeds)
     return records
+
+
+
+def validate_dataset_sources(data):
+    """Both splits must come from the same newly pinned teacher and simulator."""
+    from .velocity_collection import source_identity
+    sources = {split: json.loads((Path(data)/split/'manifest.json').read_text())['source_hashes']
+               for split in ('train', 'validation')}
+    if sources['train'] != sources['validation']:
+        raise ValueError('Train/validation source identities differ; recollect both splits')
+    if sources['train'] != source_identity():
+        raise ValueError('Dataset source identity differs from pinned current source')
+    return sources['train']
 
 
 def finite_gradients(model):
@@ -267,6 +280,7 @@ def main(argv=None):
         initial_hash = digest(args.initial_backbone)
         if args.initial_backbone_sha256 and args.initial_backbone_sha256 != initial_hash:
             raise ValueError('Original initialization SHA256 mismatch')
+        validate_dataset_sources(args.data)
         datasets = {};seen = set()
         manifest_hashes = {s: digest(args.data/s/'manifest.json') for s in ('train','validation')}
         for split in ('train','validation'):

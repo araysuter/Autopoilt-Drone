@@ -1,0 +1,231 @@
+{
+  "control-epoch005": {
+    "complete": true,
+    "navigation_score": 5,
+    "outcomes": {
+      "success": 0,
+      "collision": 10,
+      "exit": 10,
+      "timeout": 0
+    },
+    "altitude_exits": 10
+  },
+  "control-epoch015": {
+    "complete": true,
+    "navigation_score": 5,
+    "outcomes": {
+      "success": 0,
+      "collision": 10,
+      "exit": 10,
+      "timeout": 0
+    },
+    "altitude_exits": 10
+  },
+  "control-epoch025": {
+    "complete": true,
+    "navigation_score": 3,
+    "outcomes": {
+      "success": 0,
+      "collision": 14,
+      "exit": 6,
+      "timeout": 0
+    },
+    "altitude_exits": 6
+  },
+  "expert-recovery-preflight": {
+    "complete": false,
+    "navigation_score": null,
+    "outcomes": {
+      "success": 49,
+      "collision": 0,
+      "exit": 0,
+      "timeout": 0
+    },
+    "altitude_exits": 0
+  },
+  "parent-epoch076": {
+    "complete": true,
+    "navigation_score": 1.5,
+    "outcomes": {
+      "success": 0,
+      "collision": 17,
+      "exit": 3,
+      "timeout": 0
+    },
+    "altitude_exits": 1
+  },
+  "throttle_loss-epoch005": {
+    "complete": true,
+    "navigation_score": 3.5,
+    "outcomes": {
+      "success": 0,
+      "collision": 13,
+      "exit": 7,
+      "timeout": 0
+    },
+    "altitude_exits": 7
+  },
+  "throttle_loss-epoch015": {
+    "complete": true,
+    "navigation_score": 6.5,
+    "outcomes": {
+      "success": 0,
+      "collision": 7,
+      "exit": 13,
+      "timeout": 0
+    },
+    "altitude_exits": 13
+  },
+  "throttle_loss-epoch025": {
+    "complete": true,
+    "navigation_score": 4.5,
+    "outcomes": {
+      "success": 0,
+      "collision": 11,
+      "exit": 9,
+      "timeout": 0
+    },
+    "altitude_exits": 9
+  },
+  "vision_lr-epoch005": {
+    "complete": true,
+    "navigation_score": 5.5,
+    "outcomes": {
+      "success": 0,
+      "collision": 9,
+      "exit": 11,
+      "timeout": 0
+    },
+    "altitude_exits": 10
+  },
+  "vision_lr-epoch015": {
+    "complete": true,
+    "navigation_score": 4.5,
+    "outcomes": {
+      "success": 0,
+      "collision": 11,
+      "exit": 9,
+      "timeout": 0
+    },
+    "altitude_exits": 9
+  },
+  "vision_lr-epoch025": {
+    "complete": true,
+    "navigation_score": 4,
+    "outcomes": {
+      "success": 0,
+      "collision": 12,
+      "exit": 8,
+      "timeout": 0
+    },
+    "altitude_exits": 8
+  },
+  "altitude_controller": {
+    "complete": true,
+    "outcomes": {
+      "collision": 16,
+      "exit": 2,
+      "success": 2
+    },
+    "altitude_exits": 0
+  },
+  "training_layouts": {
+    "complete": true,
+    "outcomes": {
+      "collision": 5,
+      "exit": 15
+    },
+    "altitude_exits": 15
+  },
+  "input_ablation": {
+    "checkpoint_sha256": "d5f4cf5e985c59be8314502ce15ec26cf6b18f493035c2c373645387ac18bc94",
+    "diagnostic_only": true,
+    "elapsed": 8.181817083153874,
+    "frames": 3840,
+    "modes": {
+      "blank_rgb": {
+        "mse": 0.0017119943013691834,
+        "output_change_rmse": [
+          0.016810683120297758,
+          0.017512613094409612,
+          0.05532443813218899,
+          0.0025518296613302317
+        ],
+        "rmse_per_action": [
+          0.025454869225724076,
+          0.017682341266432536,
+          0.0764698224877191,
+          0.006303006759647953
+        ]
+      },
+      "normal": {
+        "mse": 0.0013235793022810564,
+        "output_change_rmse": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "rmse_per_action": [
+          0.022684216884249236,
+          0.011286437993357547,
+          0.06795394769879606,
+          0.005883946213550183
+        ]
+      },
+      "previous_hover": {
+        "mse": 0.011305650012415451,
+        "output_change_rmse": [
+          0.03596438727718021,
+          0.03606255190654359,
+          0.19192978657438145,
+          0.002016229184692277
+        ],
+        "rmse_per_action": [
+          0.04238473736707708,
+          0.03949457617596993,
+          0.20453509188453628,
+          0.005631050386074998
+        ]
+      },
+      "previous_prediction": {
+        "mse": 0.003999933216567797,
+        "output_change_rmse": [
+          0.02219347240017361,
+          0.014434446755201068,
+          0.09724273042112853,
+          0.0015090634977172012
+        ],
+        "rmse_per_action": [
+          0.032268324134850354,
+          0.020218172023489724,
+          0.12048732759072618,
+          0.005702414740531703
+        ]
+      },
+      "reset_memory": {
+        "mse": 0.00799725366535616,
+        "output_change_rmse": [
+          0.04330444118073207,
+          0.12955770460539015,
+          0.09481897958922822,
+          0.01740633962892065
+        ],
+        "rmse_per_action": [
+          0.04980733811716911,
+          0.12755680437905997,
+          0.11355906167487567,
+          0.01848904808881833
+        ]
+      }
+    },
+    "scope": "first128frames_each30validationepisodes"
+  },
+  "expert_navigation": {
+    "complete": true,
+    "outcomes": {
+      "success": 20
+    },
+    "altitude_exits": 0
+  }
+}

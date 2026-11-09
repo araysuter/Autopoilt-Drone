@@ -7,6 +7,8 @@ import pytest
 from drone_nav.velocity_control import (CONTRACT, ACTION_SCALE, VelocityEnv, VelocityExpert,
     heading_to_world, world_to_heading, physical_velocity_action,
     normalized_velocity_action, perturb_velocity_env)
+from drone_nav.velocity_control import segment_aabb_clearance, VELOCITY_TEACHER
+from drone_nav.scenes import Obstacle, Scene, segment_clear
 
 
 def test_action_units_and_heading_frame():
@@ -34,6 +36,56 @@ def test_fast_control_is_state_feedback_and_has_no_geometry_dependency():
     assert low[2] == .3
     env.raw[10] = .5
     assert env._velocity_attitude(np.zeros(2), 0.)[1] < 0
+
+
+def test_corner_escape_preserves_physical_clearance_and_rejects_real_unsafe_origins():
+    obstacle = Obstacle('box', 2., 2., .3, .3, 3.)
+    scene = Scene(1, (-3., 7., -3., 7.), (0., 0.), (6., 0.), (obstacle,))
+    origin = np.array([1.35, 1.35])
+    # Conservative square inflation rejects this diagonally clear point.
+    assert not segment_clear(origin, origin, scene, .4)
+    assert segment_aabb_clearance(origin, origin, obstacle) == pytest.approx(np.sqrt(2)*.35)
+    assert segment_aabb_clearance([0., 2.], [4., 2.], obstacle) == 0
+    assert segment_aabb_clearance([0., 1.], [4., 1.], obstacle) == pytest.approx(.7)
+    assert segment_aabb_clearance([1., 1.5], [1.5, 1.], obstacle) == pytest.approx(np.sqrt(2)*.45)
+    # Both endpoints can be clear while the intervening segment is unsafe.
+    assert segment_aabb_clearance([1., 1.6], [3., 1.6], obstacle) == pytest.approx(.1)
+    env = SimpleNamespace(scene=scene, raw=np.zeros(20))
+    env.raw[:3] = [*origin, 1.]
+    expert = VelocityExpert(env)
+    target, status = expert._corner_escape({'reason': 'unsafe_origin'})
+    assert status['reason'] == 'euclidean_corner_escape'
+    assert segment_clear(target, target, scene, .4)
+    assert segment_aabb_clearance(origin, target, obstacle) >= .4
+    env.raw[:2] = [1.5, 1.5]  # Actual Euclidean clearance is only 0.283 m.
+    with pytest.raises(ValueError, match='unsafe_origin'):
+        expert.action()
+
+
+def test_actual_validation_drift_corner_recovers_without_reducing_margin(monkeypatch):
+    pytest.importorskip('pybullet')
+    with VelocityEnv(max_steps=1200) as env:
+        env.reset(seed=1710001, family='staggered_poles')
+        expert, escape_steps, clearances = VelocityExpert(env), [], []
+        original = env._velocity_attitude
+        def measure(target, yaw_rate):
+            clearances.append(min(segment_aabb_clearance(env.raw[:2], env.raw[:2], o)
+                                  for o in env.scene.obstacles))
+            return original(target, yaw_rate)
+        monkeypatch.setattr(env, '_velocity_attitude', measure)
+        for step in range(1200):
+            if step == 40:
+                perturb_velocity_env(env, 'drift')
+            action, status = expert.action()
+            assert status['velocity_teacher_contract'] == VELOCITY_TEACHER
+            if status['reason'] == 'euclidean_corner_escape':
+                escape_steps.append(step)
+            _, _, term, trunc, info = env.step(action)
+            if term or trunc:
+                break
+        assert escape_steps and escape_steps[0] == 47
+        assert min(clearances) >= .4
+        assert info['success'] and not info['collision'] and not info['out_of_bounds']
 
 
 def test_world_target_is_fixed_across_ticks_but_feedback_is_recomputed(monkeypatch):

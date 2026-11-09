@@ -23,7 +23,8 @@ DEVELOPMENT_SEEDS = tuple(range(1720000, 1720008))
 FINAL_RESERVED_NAMESPACE = [1730000, 1740000]
 DISTURBANCES = ('baseline', 'altitude', 'drift', 'heading')
 SOURCE_FILES = ('velocity_collection.py', 'velocity_control.py', 'planner_sim.py',
-                'outdoor_env.py', 'scene_suite.py', 'scenes.py', 'sim.py', 'recovery_teacher.py')
+                'outdoor_env.py', 'scene_suite.py', 'scenes.py', 'sim.py', 'recovery_teacher.py',
+                'attitude_sim.py', 'attitude_contract.py')
 SHAPES = {'frames': (224,224,3), 'state': (13,), 'actions': (3,),
           'applied_actions': (3,), 'actual_applied_actions': (3,), 'behavior_actor': (), 'timestamps': (), 'next_timestamps': (),
           'terminal': (), 'eligible_for_training': (), 'disturbance_applied': ()}
@@ -52,6 +53,8 @@ def _episode(env, expert, *, disturbance, deadline, max_steps=1200, clock=time.m
     labels, events = [], []
     obs = env._observation()
     applied = disturbance == 'baseline'
+    # Legacy 'recovered' records altitude/vz settling only. Safe goal completion
+    # after the scheduled disturbance is the episode qualification criterion.
     recovered = disturbance == 'baseline'
     info, error = {}, None
     terminated = truncated = wall_reached = False
@@ -131,7 +134,11 @@ def _episode(env, expert, *, disturbance, deadline, max_steps=1200, clock=time.m
     return arrays, labels, events, outcome
 
 
-def validate_manifest(path, *, require_complete=True):
+def source_identity():
+    return {name: file_hash(Path(__file__).parent/name) for name in SOURCE_FILES}
+
+
+def validate_manifest(path, *, require_complete=True, expected_source_hashes=None):
     path = Path(path)
     if path.is_dir(): path /= 'manifest.json'
     value = json.loads(path.read_text())
@@ -143,6 +150,10 @@ def validate_manifest(path, *, require_complete=True):
     if require_complete and (value.get('status') != 'complete' or value.get('eligible_for_training') is not True
                              or len(value['episodes']) != len(plan)):
         raise ValueError('Velocity dataset is incomplete or failed')
+    if set(value['source_hashes']) != set(SOURCE_FILES):
+        raise ValueError('Source identity file set differs')
+    if expected_source_hashes is not None and value['source_hashes'] != expected_source_hashes:
+        raise ValueError('Dataset source identity differs from pinned current source')
     for name, sha in value['source_hashes'].items():
         if Path(name).name != name or file_hash(path.parent/'source-snapshot'/name) != sha:
             raise ValueError('Source identity differs')
@@ -161,6 +172,13 @@ def validate_manifest(path, *, require_complete=True):
                 if array.shape != (n,*shape) or not np.isfinite(array).all():
                     raise ValueError(f'Invalid velocity array {key}')
             if archive['frames'].dtype != np.uint8: raise ValueError('Frames must be uint8')
+            for key in ('terminal', 'eligible_for_training', 'disturbance_applied', 'behavior_actor'):
+                if archive[key].dtype != np.bool_:
+                    raise ValueError('Episode masks must be boolean')
+            if archive['behavior_actor'].any() or not np.array_equal(archive['applied_actions'], archive['actual_applied_actions']):
+                raise ValueError('Expert behavior provenance differs')
+            if n > 1 and not np.allclose(archive['next_timestamps'][:-1], archive['timestamps'][1:], rtol=0, atol=1e-8):
+                raise ValueError('Episode transitions are not contiguous')
             if n and (np.any(archive['terminal'][:-1]) or not np.all(np.diff(archive['timestamps']) > 0)
                       or not np.all(archive['next_timestamps'] > archive['timestamps'])
                       or np.max(np.abs(archive['actions'])) > 1.000001):
@@ -171,6 +189,33 @@ def validate_manifest(path, *, require_complete=True):
             if require_complete and (not n or not record['eligible_for_training']
                                      or not archive['eligible_for_training'].all()):
                 raise ValueError('Episode is ineligible')
+            if require_complete:
+                outcome = record['outcome']
+                if (outcome.get('success') is not True or outcome.get('terminated') is not True
+                        or outcome.get('eligible_for_training') is not True
+                        or any(outcome.get(key) for key in ('collision', 'out_of_bounds', 'altitude_violation',
+                            'truncated', 'error', 'wall_budget_reached'))
+                        or outcome.get('disturbance_applied') is not True or outcome.get('recovered') is not True
+                        or not archive['terminal'][-1]):
+                    raise ValueError('Episode successful terminal outcome differs')
+                if len(labels) != n or any(row.get('valid') is not True
+                        or row.get('status', {}).get('valid') is not True
+                        or row.get('transition_executed') is not True or row.get('step') != i
+                        or abs(float(row['timestamp'])-float(archive['timestamps'][i])) > 1e-8
+                        or row.get('behavior_policy') != 'velocity_geometry_expert'
+                        or row.get('label_policy') != 'velocity_geometry_expert'
+                        for i, row in enumerate(labels)):
+                    raise ValueError('Causal expert label provenance differs')
+                events = json.loads((directory/'disturbances.json').read_text())
+                expected_mask = np.ones(n, dtype=np.bool_) if record['disturbance'] == 'baseline' else archive['timestamps'] >= 2.-1e-8
+                if not np.array_equal(archive['disturbance_applied'], expected_mask):
+                    raise ValueError('Disturbance application mask differs')
+                if record['disturbance'] == 'baseline':
+                    if events: raise ValueError('Baseline contains a disturbance')
+                elif (len(events) != 1 or events[0].get('kind') != record['disturbance']
+                        or events[0].get('applied') is not True or events[0].get('step') != 40
+                        or abs(float(events[0]['timestamp'])-2.) > 1e-8):
+                    raise ValueError('Required two-second disturbance event differs')
     return value
 
 

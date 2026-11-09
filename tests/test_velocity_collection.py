@@ -87,4 +87,40 @@ class Tests(unittest.TestCase):
             arrays.write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError,'hash'): validate_manifest(output,require_complete=False)
 
+    def test_complete_dataset_rejects_semantic_outcome_label_and_event_corruption(self):
+        import copy
+        from drone_nav.attitude_collection import file_hash
+        with tempfile.TemporaryDirectory() as tmp:
+            output=Path(tmp)/'data'
+            original=collect(output,env_factory=Env,expert_factory=Expert)
+            self.assertEqual(original['status'],'complete')
+            validate_manifest(output)
+            manifest_path=output/'manifest.json'
+            for key,changed in [('success',False),('error','invalid_expert_origin'),('terminated',False)]:
+                value=copy.deepcopy(original)
+                value['episodes'][0]['outcome'][key]=changed
+                manifest_path.write_text(json.dumps(value))
+                with self.assertRaisesRegex(ValueError,'outcome'): validate_manifest(output)
+            value=copy.deepcopy(original)
+            value['source_hashes'].pop('attitude_sim.py')
+            manifest_path.write_text(json.dumps(value))
+            with self.assertRaisesRegex(ValueError,'file set'): validate_manifest(output)
+            for filename,index in [('labels.json',0),('disturbances.json',1)]:
+                value=copy.deepcopy(original)
+                record=value['episodes'][index]
+                path=output/record['directory']/filename
+                saved=path.read_text()
+                rows=json.loads(saved)
+                if filename=='labels.json': rows[0]['timestamp']+=.01
+                else: rows[0]['timestamp']+=.05
+                path.write_text(json.dumps(rows))
+                record['files'][filename]['sha256']=file_hash(path)
+                manifest_path.write_text(json.dumps(value))
+                with self.assertRaises(ValueError): validate_manifest(output)
+                path.write_text(saved)
+            manifest_path.write_text(json.dumps(original))
+            with self.assertRaisesRegex(ValueError,'pinned'):
+                validate_manifest(output,expected_source_hashes={'different':'teacher'})
+            validate_manifest(output)
+
 if __name__=='__main__': unittest.main()

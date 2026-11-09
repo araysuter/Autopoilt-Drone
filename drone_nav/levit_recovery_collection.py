@@ -40,7 +40,7 @@ def _checkpoint_seeds(value):
     found = set()
     if isinstance(value, dict):
         for key, child in value.items():
-            if 'seed' in key.lower() and isinstance(child, (list, tuple, set)) and all(type(v) is int for v in child):
+            if isinstance(key, str) and 'seed' in key.lower() and isinstance(child, (list, tuple, set)) and all(type(v) is int for v in child):
                 found.update(child)
             elif isinstance(child, (dict, list, tuple)):
                 found.update(_checkpoint_seeds(child))
