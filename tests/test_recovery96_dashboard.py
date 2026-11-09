@@ -48,9 +48,9 @@ class DashboardTests(unittest.TestCase):
 
     def test_preparation_manifest_and_status_fallback(self):
         with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp);(root/'preparation').mkdir();(root/'dataset'/'train').mkdir(parents=True)
+            root=Path(temp);(root/'preparation'/'dataset'/'train').mkdir(parents=True)
             (root/'preparation'/'status.json').write_text(json.dumps({'stage':'qualification','reason':'checking physical teachers'}))
-            (root/'dataset'/'train'/'manifest.json').write_text(json.dumps({'status':'collecting',
+            (root/'preparation'/'dataset'/'train'/'manifest.json').write_text(json.dumps({'status':'collecting',
                 'episodes':[{'eligible_for_training':True},{'eligible_for_training':False}]}))
             data=DASH.snapshot(root)
             self.assertIn('train: 2/160 flights, 1 qualified',data['progress'])

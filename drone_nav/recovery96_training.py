@@ -252,6 +252,28 @@ def summarize(totals):
     return result
 
 
+def wall_watermark(*values):
+    if any(not isinstance(value,(int,float)) or not math.isfinite(value) or value<0 for value in values):
+        raise ValueError('Invalid cumulative wall watermark')
+    return max(values,default=0.)
+
+
+def require_resume_evaluation(output,epoch,checksum,identity):
+    """A saved training epoch does not imply its required flight eval finished."""
+    if identity.get('evaluation_every') is None or epoch%identity['evaluation_every']:
+        return
+    from .recovery96_evaluation import summary
+    path=Path(output)/f'evaluation-{epoch:03d}.json'
+    if not path.exists():raise RuntimeError('Required full development evaluation is missing; complete it before resuming training')
+    result=json.loads(path.read_text())
+    if (result.get('epoch')!=epoch or result.get('checkpoint_sha256')!=checksum
+        or result.get('suite')!='full' or result.get('sensor_profile')!='low-drift' or result.get('role')!='child'
+        or result.get('source_hashes')!=identity['dataset_source_hashes']
+        or result.get('evaluation_source_sha256')!=identity['source_sha256']['recovery96_evaluation.py']
+        or not summary(result)['selectable']):
+        raise RuntimeError('Required full development evaluation is invalid or incomplete; refusing blind resume')
+
+
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('data','output','nas','initial-policy'):p.add_argument('--'+name,type=Path,required=True)
@@ -274,7 +296,7 @@ def main(argv=None):
     lock=args.output/'run.lock';fd=os.open(lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY)
     os.write(fd,str(os.getpid()).encode());os.close(fd)
     prior_status=json.loads((args.output/'status.json').read_text()) if args.resume and (args.output/'status.json').exists() else {}
-    started=time.monotonic();before=swapouts();cumulative=0.;epoch_done=0
+    started=time.monotonic();before=swapouts();cumulative=wall_watermark(prior_status.get('cumulative_wall_seconds',0.));epoch_done=0
     last_status=0.;identity_sha256=None
     def elapsed():return cumulative+time.monotonic()-started
     def guard():
@@ -327,7 +349,8 @@ def main(argv=None):
             if digest(args.resume)!=receipt['checkpoint_sha256']: raise ValueError('Resume checkpoint hash differs')
             saved=torch.load(args.resume,map_location='cpu',weights_only=False)
             restore_checkpoint(saved,model,optimizer,identity)
-            epoch_done=saved['epoch'];cumulative=max(saved['cumulative_wall_seconds'],receipt['cumulative_wall_seconds'],prior_status.get('cumulative_wall_seconds',0.));del saved
+            epoch_done=saved['epoch'];cumulative=wall_watermark(cumulative,saved['cumulative_wall_seconds'],receipt['cumulative_wall_seconds']);del saved
+            require_resume_evaluation(args.output,epoch_done,receipt['checkpoint_sha256'],identity)
         atomic_json(args.output/'identity.json',identity)
         mirror_file(args.output/'identity.json',args.nas)
         guard()

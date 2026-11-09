@@ -20,7 +20,7 @@ from .velocity_collection import _json_value
 from .slam96_collection import SOURCE_FILES as PREVIOUS_SOURCES, _inputs
 
 MODEL_CONTRACT='recovery224-map3x96-gru512-localstate13-bodyxyyaw20hz-v2'
-SCHEMA='recovery96-all20-guarded-dagger-v2'
+SCHEMA='recovery96-all20-guarded-dagger-v3'
 PARENT_CONTRACT='slam224-map3x96-gru512-localstate13-bodyxyyaw20hz-v1'
 PARENT_SHA256='2f7e58bdebebb59655b5cd71d85fd49838e25a478ef44b280975ac132ef7344f'
 SCENARIOS=('baseline','near-goal-overshoot','cross-track-late-correction','dagger')
@@ -36,6 +36,9 @@ DTYPES={key:(np.uint8 if key in ('frames','maps') else np.float64 if 'timestamps
 MAX_CACHE_BYTES=20*1024**3
 CACHE_BYTES_PER_FRAME=224*224*3+3*96*96+16*4+3
 COVERAGE_MINIMUMS=dict(reverse=1,braking=1,stop=10,goal_behind=1)
+DAGGER_LAUNCH_CONTRACT='same-layout-goal3m-canonical-route3to5m-clearance-gtpoint70-v1'
+DAGGER_MIN_GOAL_DISTANCE_M=3.
+DAGGER_MAX_ROUTE_COST_M=5.
 
 
 def flight_plan(split):
@@ -110,12 +113,41 @@ class FrozenStudent:
             return action[0].detach().cpu().numpy()
 
 
+def dagger_launch_diagnostics(env,expert):
+    """Privileged registration checks only; never part of the student mapping.
+
+    Remaining canonical route length bounds the expert takeover task, unlike
+    compressed route indices or one arbitrarily long segment's midpoint.
+    """
+    distance=float(np.linalg.norm(np.asarray(env.goal[:2])-np.asarray(env.raw[:2])))
+    clearance=float(env.teacher_clearance())
+    try:
+        _,status=expert.action()
+    except ValueError as exc:
+        status=dict(valid=False,reason=str(exc))
+    cost=status.get('routecost_m')
+    cost=float(cost) if cost is not None else None
+    valid=bool(status.get('valid') is True and math.isfinite(distance) and distance>=DAGGER_MIN_GOAL_DISTANCE_M
+        and math.isfinite(clearance) and clearance>.70 and cost is not None and math.isfinite(cost)
+        and DAGGER_MIN_GOAL_DISTANCE_M<=cost<=DAGGER_MAX_ROUTE_COST_M)
+    return dict(contract=DAGGER_LAUNCH_CONTRACT,valid=valid,physical_goal_distance_m=distance,
+        canonical_routecost_m=cost,teacher_clearance_m=clearance,initial_teacher_status=_json_value(status),
+        privileged_diagnostics_only=True)
+
+
 def _episode(env,expert,*,scenario,student,deadline,max_steps,clock=time.monotonic):
     columns={key:[] for key in SHAPES}; labels=[]; events=[]
     obs=env._observation()
     info={}; error=None; terminated=truncated=wall=False
     takeover=scenario!='dagger'
-    if not takeover: student.reset()
+    launch=None
+    if not takeover:
+        launch=dagger_launch_diagnostics(env,expert)
+        if not launch['valid']:
+            arrays,labels,events,outcome=_failed_episode('invalid_dagger_launch: bounded remaining route/goal/clearance required')
+            outcome['dagger_launch']=launch
+            return arrays,labels,events,outcome
+        student.reset()
     for index in range(max_steps):
         if clock()>=deadline:
             wall=True; break
@@ -174,7 +206,7 @@ def _episode(env,expert,*,scenario,student,deadline,max_steps,clock=time.monoton
     outcome={key:_json_value(info.get(key)) for key in ('success','collision','out_of_bounds','altitude_violation',
               'distance','horizontal_speed','goal_hold_steps')}
     outcome.update(terminated=bool(terminated),truncated=bool(truncated),wall_budget_reached=wall,error=error,
-                   student_steps=student_steps,expert_takeover=bool(takeover),eligible_for_training=eligible)
+                   student_steps=student_steps,expert_takeover=bool(takeover),eligible_for_training=eligible,dagger_launch=launch)
     return arrays,labels,events,outcome
 
 
@@ -268,6 +300,17 @@ def _check_episode(root,row,require_eligible):
             or outcome.get('goal_hold_steps',0)<20
             or outcome.get('student_steps')!=student_steps):
             raise ValueError('Recovery terminal qualification differs')
+        if row['scenario']=='dagger':
+            launch=outcome.get('dagger_launch',{})
+            if (launch.get('contract')!=DAGGER_LAUNCH_CONTRACT or launch.get('valid') is not True
+                or launch.get('initial_teacher_status',{}).get('valid') is not True
+                or not math.isfinite(launch.get('physical_goal_distance_m',float('nan')))
+                or launch['physical_goal_distance_m']<DAGGER_MIN_GOAL_DISTANCE_M
+                or not math.isfinite(launch.get('canonical_routecost_m',float('nan')))
+                or not DAGGER_MIN_GOAL_DISTANCE_M<=launch['canonical_routecost_m']<=DAGGER_MAX_ROUTE_COST_M
+                or not math.isfinite(launch.get('teacher_clearance_m',float('nan')))
+                or launch['teacher_clearance_m']<=.70):
+                raise ValueError('DAgger launch registration differs')
         if row['scenario']=='dagger' and (not student_steps or student_steps>=n or len(events)!=1
             or events[0].get('kind')!='expert_takeover' or events[0].get('step')!=student_steps
             or abs(events[0].get('timestamp',-1)-raw['timestamps'][student_steps])>1e-8):
@@ -360,6 +403,8 @@ def collect(output,split='train',wall_seconds=3600.,*,resume=False,student_check
             collection=dict(student_inputs=['frame','state','map'],label_timing='preaction_actual_state',
                 dagger='bounded pinned parent student prefix then qualified expert full completion',
                 student_prefix_max_steps=40,student_clearance_guard_m=.70,
+                dagger_launch_contract=DAGGER_LAUNCH_CONTRACT,dagger_min_goal_distance_m=DAGGER_MIN_GOAL_DISTANCE_M,
+                dagger_max_canonical_routecost_m=DAGGER_MAX_ROUTE_COST_M,
                 baseline_max_steps=1200,recovery_max_steps=400,
                 coverage_minimums=COVERAGE_MINIMUMS,cache_bytes_per_frame=CACHE_BYTES_PER_FRAME,
                 maximum_combined_training_cache_bytes=MAX_CACHE_BYTES,

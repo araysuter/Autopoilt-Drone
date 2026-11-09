@@ -10,6 +10,7 @@ class Env:
     def __init__(self, **kwargs):
         self.index=0; self.frame=np.zeros((224,224,3),np.uint8)
         self.map=np.zeros((3,96,96),np.float32); self.clearance=.9; self.executed=[]
+        self.raw=np.zeros(16); self.goal=np.array([3.5,0.,1.])
     def reset(self, **kwargs): return self._observation()
     def settings(self): return dict(contract=collection.MODEL_CONTRACT)
     def close(self): pass
@@ -30,7 +31,7 @@ class Env:
 class Expert:
     def __init__(self,env): self.env=env
     def action(self):
-        return np.array([-.5 if self.env.index<5 else 0.,0.,0.],np.float32),dict(valid=True)
+        return np.array([-.5 if self.env.index<5 else 0.,0.,0.],np.float32),dict(valid=True,routecost_m=3.5)
 
 
 class Student:
@@ -112,6 +113,23 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(raw['actions']),0)
         self.assertFalse(env.executed)
         self.assertFalse(labels[0]['transition_executed'])
+
+    def test_dagger_launch_rejects_near_goal_and_overlong_route_before_student(self):
+        for distance,cost in [(.195,.195),(13.76,13.767),(3.5,8.)]:
+            env=Env(); env.goal[0]=distance
+            class LaunchExpert(Expert):
+                def action(self):
+                    target,status=super().action()
+                    return target,{**status,'routecost_m':cost}
+            student=Student()
+            raw,labels,events,outcome=collection._episode(env,LaunchExpert(env),scenario='dagger',
+                student=student,deadline=1,max_steps=400,clock=lambda:0)
+            self.assertFalse(outcome['eligible_for_training'])
+            self.assertFalse(outcome['dagger_launch']['valid'])
+            self.assertEqual(outcome['dagger_launch']['canonical_routecost_m'],cost)
+            self.assertFalse(student.calls)
+            self.assertFalse(env.executed)
+            self.assertEqual(len(raw['actions']),0)
 
     def test_strict_array_masks_and_causality(self):
         raw,*_=episode('dagger')
