@@ -6,8 +6,12 @@ The paired pilot completed25epochs. Map-enabled epoch25 achieved1/8 navigation
 and0/8 recovery goals; zero-map achieved0/8 in both. User authorized50moreepochs.
 Read docs/SLAM_CONTINUATION_2026-11-09.md. New isolated runtime/output preserves
 weights, optimizer and RNG through a strict budget-only identity migration.
-Reuse the unchanged data and model; evaluate both arms everyfiveepochs, cap75
-and fourhours overall, verify each NAS checkpoint and stop on new swap/errors.
+Latest user steering: continue only the map-enabled arm. Keep map-disabled
+results frozen at epoch25. Adopt the active26–30block without interruption;
+the separate map-only scheduler uses the original immutable training checkout
+to preserve exact resume identity. Reuse unchanged data and model; evaluate
+everyfiveepochs, cap75 and the original fourhour deadline, verify each NAS
+checkpoint and stop on new swap/errors. Do not relaunch the paired scheduler.
 Check live processes and latest private handoff before launching or resuming.
 
 
