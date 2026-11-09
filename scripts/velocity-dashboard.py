@@ -24,7 +24,17 @@ def snapshot(root):
     for p in sorted((root/'evaluations').glob('*.json')):
         d=read(p);o=d.get('outcomes',{});evaluations.append(dict(name=p.stem,success=o.get('success',0),collision=o.get('collision',0),exit=o.get('exit',0),timeout=o.get('timeout',0),coverage=str(len(d.get('flights',[])))+'/'+str(d.get('expected','?'))+(' complete' if d.get('complete') else ' partial')))
     phase=read(root/'pipeline.json').get('phase','preparing')
-    text=' · '.join(str(s[k]) for k in ('stage','epoch','epochs','episodes_done','episodes_total') if k in s)
+    text=''
+    if s:
+        stage={'train':'Training','validation':'Validation','preparing':'Preparing training',
+               'complete':'Training complete','stopped':'Training stopped'}.get(s.get('stage'),s.get('stage','Preparing'))
+        text=stage
+        if 'epoch' in s:
+            text+=f" · epoch {s['epoch']} / {s.get('epochs',5)}"
+        if 'episodes_done' in s:
+            text+=f" · {s['episodes_done']} / {s.get('episodes_total',32)} demonstrations"
+    if phase=='stopped-review-required':
+        text+=' · Pipeline stopped for review; no further training or evaluation will start automatically.'
     return dict(phase=phase,datasets=datasets,training=text,loss=loss,evaluations=evaluations,now=time.time())
 
 def main():

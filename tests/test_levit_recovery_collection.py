@@ -75,6 +75,22 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(_checkpoint_seeds({'identity': {'validation_scene_seeds': [1500000],
                           'train_scene_seeds': [1100000]}, 'model': {}}), {1500000,1100000})
 
+    def test_optimizer_integer_keys_preserve_nested_seed_exclusions(self):
+        checkpoint = {
+            'optimizer': {
+                'state': {
+                    0: {'step': 76, 'exp_avg': [0.1, 0.2]},
+                    1: {'metadata': {'TRAIN_SCENE_SEEDS': (1100001, 1100002)}},
+                    2: [{'nested': {'validation_scene_seeds': [1200001]}}],
+                },
+                'param_groups': [{'params': [0, 1, 2], 'lr': 0.0003}],
+            },
+            'identity': {'evaluation_scene_seeds': {1300001}},
+            'unrelated': [999999],
+        }
+        self.assertEqual(_checkpoint_seeds(checkpoint),
+                         {1100001, 1100002, 1200001, 1300001})
+
     def test_invalid_nonfinite_label_masked_without_dropping_sequence(self):
         env = FakeEnv()
         class Nonfinite:

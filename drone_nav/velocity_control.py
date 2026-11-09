@@ -10,6 +10,7 @@ import numpy as np
 
 from .attitude_sim import AttitudeEnv, wrapped
 from .recovery_teacher import RecoveryTeacher
+from .scenes import segment_clear
 
 CONTRACT = 'velocity224-gru512-state13-bodyxyyaw20hz-altitudehold-v1'
 CONTROL_HZ, PHYSICS_HZ, IMAGE_SIZE = 20, 240, 224
@@ -17,6 +18,36 @@ ACTION_SCALE = np.array([.55, .55, .8], dtype=np.float32)
 ACTION_NAMES = ('heading_velocity_x_m_s', 'heading_velocity_y_m_s', 'yaw_rate_rad_s')
 ALTITUDE_TARGET_M = 1.
 DISTURBANCES = ('low-altitude', 'lateral-velocity', 'heading-overshoot')
+VELOCITY_TEACHER = 'canonical-route-euclidean-corner-escape-v1'
+
+
+def segment_aabb_clearance(start, end, obstacle):
+    """Exact Euclidean distance between a 2D segment and an obstacle AABB."""
+    start, end = np.asarray(start), np.asarray(end)
+    low = np.array([obstacle.x-obstacle.half_x, obstacle.y-obstacle.half_y])
+    high = np.array([obstacle.x+obstacle.half_x, obstacle.y+obstacle.half_y])
+    delta = end-start
+    enter, leave = 0., 1.
+    intersects = True
+    for axis in range(2):
+        if abs(delta[axis]) < 1e-12:
+            if not low[axis] <= start[axis] <= high[axis]:
+                intersects = False
+                break
+        else:
+            edges = sorted(((low[axis]-start[axis])/delta[axis],
+                            (high[axis]-start[axis])/delta[axis]))
+            enter, leave = max(enter, edges[0]), min(leave, edges[1])
+            if enter > leave:
+                intersects = False
+                break
+    if intersects:
+        return 0.
+    endpoint = min(np.linalg.norm(np.maximum(np.maximum(low-point, point-high), 0.))
+                   for point in (start, end))
+    corners = np.array([[x, y] for x in (low[0], high[0]) for y in (low[1], high[1])])
+    fraction = np.clip((corners-start)@delta/max(float(delta@delta), 1e-20), 0., 1.)
+    return float(min(endpoint, np.linalg.norm(corners-start-fraction[:, None]*delta, axis=1).min()))
 
 
 def physical_velocity_action(normalized):
@@ -131,14 +162,54 @@ class VelocityExpert:
         env = self.env
         waypoints, status = self.route.waypoints(env.raw[:3])
         if not status['valid']:
-            raise ValueError(f'Invalid velocity expert route: {status}')
-        desired_world_xy = 1.5*waypoints[0, :2].astype(np.float64)
+            if status.get('reason') != 'unsafe_origin':
+                raise ValueError(f'Invalid velocity expert route: {status}')
+            target, status = self._corner_escape(status)
+            desired_world_xy = .35*(target-env.raw[:2])/np.linalg.norm(target-env.raw[:2])
+        else:
+            desired_world_xy = 1.5*waypoints[0, :2].astype(np.float64)
+        status = {**status, 'velocity_teacher_contract': VELOCITY_TEACHER}
         speed = np.linalg.norm(desired_world_xy)
         desired_world_xy *= min(1., .55/max(speed, 1e-9))
         desired_heading_xy = world_to_heading(desired_world_xy, env.raw[9])
         yaw_goal = np.arctan2(desired_world_xy[1], desired_world_xy[0]) if speed > .04 else env.raw[9]
         yaw_rate = np.clip(1.5*wrapped(yaw_goal-env.raw[9]), -.8, .8)
         return normalized_velocity_action(np.r_[desired_heading_xy, yaw_rate]), status
+
+    def _corner_escape(self, original_status):
+        """Connect a conservative box-corner rejection to the unchanged route.
+
+        Never reduce the 0.4 m physical margin. Only rectangular-inflation corner
+        false positives qualify: the origin and entire connector must retain
+        exact 0.4 m Euclidean distance to every obstacle's enclosing AABB.
+        This geometry stays privileged and appears only in label provenance.
+        """
+        scene, origin, clearance = self.env.scene, self.env.raw[:2], .4
+        xmin, xmax, ymin, ymax = scene.bounds
+        def connector_clear(target):
+            return (xmin+clearance < target[0] < xmax-clearance
+                    and ymin+clearance < target[1] < ymax-clearance
+                    and all(segment_aabb_clearance(origin, target, o) >= clearance
+                            for o in scene.obstacles))
+        if not connector_clear(origin):
+            raise ValueError(f'Invalid velocity expert route: {original_status}')
+        # Prefer short connectors pointing away from the nearest enclosing box.
+        nearest = min(scene.obstacles, key=lambda o: segment_aabb_clearance(origin, origin, o), default=None)
+        away = origin-np.array([nearest.x, nearest.y]) if nearest else np.array([1., 0.])
+        directions = [np.array([np.cos(a), np.sin(a)]) for a in np.arange(32)*np.pi/16]
+        directions.sort(key=lambda d: -float(d@away))
+        for radius in (.05, .1, .2, .35, .5, .7, 1.):
+            for direction in directions:
+                target = origin+radius*direction
+                if not segment_clear(target, target, scene, clearance) or not connector_clear(target):
+                    continue
+                _, destination_status = self.route.waypoints(np.r_[target, self.env.raw[2]])
+                if destination_status['valid']:
+                    return target, {**destination_status, 'reason': 'euclidean_corner_escape',
+                                    'clearance_metric': 'exact-segment-to-obstacle-AABB-Euclidean',
+                                    'escape_target_world_xy': target.tolist(),
+                                    'rejected_route_reason': original_status['reason']}
+        raise ValueError(f'No verified corner escape: {original_status}')
 
 
 def perturb_velocity_env(env, kind):

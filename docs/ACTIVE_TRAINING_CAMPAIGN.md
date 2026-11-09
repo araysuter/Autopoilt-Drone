@@ -1,5 +1,185 @@
 # Active simulator navigation campaign
 
+## Velocity recovery pilot (2026-11-09)
+
+PRs #5, #6 and #7 are merged into main. Runtime checkouts remain pinned; a
+repository merge must never change a running experiment.
+
+The new contract is `velocity224-gru512-state13-bodyxyyaw20hz-altitudehold-v1`:
+RGB224 and state13 feed LeViT + GRU512, with no previous-command input. The
+20 Hz outputs are heading-frame horizontal velocity and yaw rate. A conventional
+240 Hz controller tracks velocity and holds altitude at 1 m. This is a deliberately
+limited 2.5D simulator curriculum, not free 3D navigation or real flight control.
+All visual weights train; BatchNorm running statistics stay frozen. Only the
+original pretrained visual backbone is reused, with fresh memory and action layers.
+
+Dataset v001 used source `6f96c8a65a0001f02ce38b338775a438f39c1608` and collected
+32 training flights (24,072 frames) and 32 validation flights (23,207 frames).
+All training flights succeeded; one validation drift flight failed teacher
+qualification before any model training. The drone remained collision-free, but
+the rectangular routing margin rejected a diagonal position with sufficient
+Euclidean clearance. The complete failed version is preserved with a verified
+NAS archive (281 files, 1,352,612,054 bytes). Do not reuse or silently relabel it.
+
+The repair adds an explicit, geometrically checked corner escape to reconnect to
+the unchanged canonical route, preserving the 0.4 m Euclidean clearance. Recollect
+the same registered layouts into v002 with the new source hashes; do not remove
+the failing case. Source and causal/outcome checks must pass before learning.
+
+Registration: eight families, eight independent layouts per split. Training
+seeds 1700000–1700007; validation 1710000–1710007; development 1720000–1720007.
+Each collection split has baseline, altitude, lateral-drift and heading cases:
+32 full sequences. Final seeds in [1730000,1740000) remain reserved and unused.
+The separate 1800000-series controller proof is development evidence only.
+
+The first learner trial is capped at five epochs and 3,600 cumulative seconds on
+strict Studio MPS, using 128-frame chunks, vision LR 1e-5 and other LR 3e-4.
+It must prove finite gradients across every component, file-based optimizer/RNG
+continuation, no new swap and once-per-epoch verified NAS checkpoints. The overall
+pipeline is bounded at two hours. Check current runtime status and processes
+before any launch; do not infer a running job from this historical note.
+
+After training: eight training-layout flights, eight development flights and 24
+recovery-development flights, reporting success, collision, exit and timeout
+separately. No composite score or generalization claim until complete evidence.
+Only then collect limited learner-roll-in corrections on TRAINING layouts: advance
+memory through a teacher warmup, let the learner drive for one second while the
+expert labels its actual observations, then record the teacher's recovery. These
+are separate data, not automatically fed into a second training run. Review actual
+flight results before growing the curriculum or changing the learning recipe.
+
+## Completed sweep and diagnostic review (2026-11-08)
+
+Live verification: no training/coordinator remains. Three arms completed25epochs,
+zero new swap reported, latest checkpoints verified byte-for-byte on mounted NAS.
+Recovery arm never ran (integer-key .lower() collector bug); expert recovery
+qualification stopped after49 successes on unsafe_origin. No composite qualifies.
+All9candidate development evals were0/20 success. Final control14collision6exit,
+visionLR12collision8exit, throttleloss11collision9exit. Highest numeric score6.5
+is throttle epoch15 with0success7collision13altitudeexit: do not promote.
+
+New bounded tests from throttle15: measured-state altitude controller2success,
+16collision2horizontalexit, zeroaltitudeexit; unchanged model0/20 on sampled
+TRAIN layouts; privileged expert20/20 on development. Input probe3840earlyval
+frames: ownpreviouspredictions ~3xMSE, resetmemory~6x, blankRGB~1.29x. Memory
+is used, exposure mismatch supported, no evidenceyet thatbackbone size islimiting.
+See docs/LEVIT_SWEEP_REVIEW_2026-11-08.md and companionliterature/sourceaudit.
+Raw diagnostics andscripts NASverified under runs/levit-sweep-001/diagnostics-20261108.
+No newtrainingstarted. Recommendednextphase: repairteacher/collector, tested
+velocity/altitude tracking plusnewlearnedlocalguidancecontract, smalllearnability
+pilot andrealcorrectivehistories, independentgeometry/appearance checks.
+
+New usermac-studioskill read. Current sweep runs directory is TimeMachine
+Included; models,HFcache,and designatedNotBackedUproot verifiedExcluded.
+Before futuremultiGBjobs plan bulkoutputs underverifiedexcludedtaskfolder while
+preserving agreedNASbackup ofuniquecheckpoints/data. No exclusionsorrelocations
+were changed in this investigation. Existing Noonextension is historical only.
+
+
+## Noon deadline extension (2026-11-06)
+
+User extended available time to Saturday November7 noon America/Detroit.
+Existing coordinator retains its startup deadline; runtime-only continuation
+`runs/sweep-001/extend_until_noon.py` in tmux `drone-sweep-noon-extension`
+waits for it to exit. It resumes ONLY on wall-budget exhaustion, never memory
+or training failures, and preserves25epochs/arm. Receiptdeadline-extension.json.
+Originalsource checkout remains pinned unchanged. Dashboard's original remaining
+count applies until continuation takes over. Recovery collection failed on
+integer optimizer dictionary keys in _checkpoint_seeds; that arm blocked.
+Expert recovery qualification also failed; composite unavailable. Otherarmsrunning.
+
+## Controlled LeViT sweep preparation (2026-11-06)
+
+Current authorization: four independent arms from full-run epoch76, targeting
+25 epochs each in five-epoch rotation, at most 12 hours including preparation
+and evaluations. Arms: control, vision LR 3e-5 vs 1e-5, training-only corrective
+frames replacing at most 25 percent, throttle loss weight 4 vs 1. Other LR3e-4,
+all layers trainable, common128-frame chunks, seed20261106. No automatic150epochrun.
+
+The previous quick ten-epoch LR attempt completed ZERO epochs; its memory guard
+stopped it. User authorized graceful shutdown of Studio VMPal sp-base; verified
+stopped. Existing swap is not a new training failure; guard new swapouts.
+
+New isolated source: `/Users/generator/ai/drone-levit-sweep-001`;
+run root `runs/sweep-001`, NAS `drone-model/runs/levit-sweep-001`.
+Parent SHA ddd85913bd4b46b014dc05872fd437a24425f37d97642866e9d93db6e33f1fd2.
+Current status: launched 2026-11-06 17:27 EST, deadline 2026-11-07 05:27 EST.
+Pinned source92b81a135379c7cce279c285ba6c500e1c3557cd, draftPR6.
+29 Studio tests passed. Actual MPS finite-update and save/load continuation
+preflight passed; control epoch1 is actively progressing. Coordinator tmux
+`drone-sweep-001`; dashboard `drone-sweep-dashboard`, port8765, refreshed and
+verified live in browser. Full-epoch acceptance remains automatic gate before
+collection/remaining arms. Read sweep.json/processes before any future launch.
+
+Registered nav20 and recovery60 development suite, v1. Recovery expert must
+succeed on all60 before composite qualifies; otherwise navigation only, compositeNA.
+Evaluation milestones5,15,25; no invented per-epoch flight scores. Training-only
+recovery seeds1500000–1500039; evaluation recovery1600000–1600059. Preservefinalseeds.
+First control epoch must prove real full-model MPS update, resume, no new swap,
+and verified NAS mirror. Bound children and stop on training failure.
+
+
+## Active vision-learning-rate experiment (2026-11-06)
+
+User authorized10 additional epochs starting full-run epoch76, visionLR3e-5,
+otherLR3e-4. New isolated source a67ee828f9adc57df563821867363ab674d687fa at
+`/Users/generator/ai/drone-levit-lr-001`; runtime `runs/levit-lr-001`;
+tmux `drone-levit-lr-001`. Fresh optimizer for changed-LR experiment.
+Coordinator launch.py trains1–5, evaluates20 existing development layouts, resumes
+same optimizer/RNG for6–10, then evaluates20 again. Each training block max2400s,
+each evaluation max900s. Errors or swap stop sequence; no automatic15-epoch phase.
+Dataset/splits unchanged,256-frame full-vision chunks. NAS onceper epoch plus
+verified evaluation copies under `/Volumes/ML_Checkpoints/drone-model/runs/levit-lr-001`.
+Dashboard now new run, tmux `drone-levit-lr-dashboard`, port8765/log-loss.
+Previous full-run epoch76:0/20 success17collisions3boundary exits; epoch83:
+0/20 success12collisions8altitude exits. Completed results NASverified.
+Do not duplicate detached jobs. Check coordinator/status and actualprocesses.
+
+## Full LeViT memory-guard restart (2026-11-05)
+
+First full run `levit-full-001` stopped at117seconds before epoch1 completed due
+new system swapouts.512-frame short benchmark was not sufficient sustained proof.
+Preserved failed run and receipts. Authorized replacement `levit-full-002` uses
+same pinned f412 source,256-frame chunks,100epoch ceiling,28000second watchdog.
+Tmux `drone-levit-full-002`; NAS `/Volumes/ML_Checkpoints/drone-model/runs/levit-full-002`.
+Dashboard now targets full-002 with256-frame label. Check actual processes before
+acting. Training must prove completed epoch and NAS mirror without new swap.
+
+## Previous full LeViT launch (2026-11-05)
+
+User authorized all model weights trainable, 100 epochs or eight hours maximum.
+Studio checkout `/Users/generator/ai/drone-levit-full-001` pinned at
+`f4125562e70b97375581057dc916a45de4b7c5fa`; detached tmux `drone-levit-full`.
+Run `runs/levit-full-001`, starts from pilot epoch3 SHA
+`7b30573c60548d941567a14674862d83e86b5f41ccb3d7880aecc69d7ef78381`, fresh optimizer.
+Raw RGB compressed in RAM, full backbone gradients, vision LR1e-5 and other layers3e-4.
+512-frame chunks measured563 frames/sec in three-update actual MPS benchmark,
+26.45GB driver allocation, zero new swapouts; end-to-end epoch timing still pending.
+NAS once/epoch at `/Volumes/ML_Checkpoints/drone-model/runs/levit-full-001`.
+External watchdog28800s, internal budget and no-new-swap guard. Do not duplicate jobs.
+Dashboard port8765 now points to this full-model run; automation remains paused.
+Pilot completed5 epochs14.6min. Epoch3 development replay0/20:12collisions,
+8altitude exits. Expert training replay separately in progress, all commands and
+camera frames checked against original dataset. It is not learned-policy media.
+
+## Active LeViT pilot (2026-11-05)
+
+User authorized launch and live dashboard. Five-epoch, 3600-second maximum pilot
+is running on Studio strict MPS in detached tmux `drone-levit-pilot`.
+Pinned learner source `8406b0b912f7c95cc018202ef08cab61c1a9a51c` lives at
+`/Users/generator/ai/drone-levit-pilot-001`. Runtime is `runs/levit-pilot-001`.
+Do not launch a duplicate or modify the running source. Backbone is frozen;
+spatial features cached in RAM; visual projection, telemetry, GRU and control head train.
+Actual MPS optimizer-update and save/load continuation preflight passed.
+NAS once-per-epoch versions: `/Volumes/ML_Checkpoints/drone-model/runs/levit-pilot-001`.
+New swapouts stop training; external watchdog imposes one hour including preparation.
+Status and epoch metrics are live at the existing Tailscale dashboard port 8765,
+served by isolated `levit-dashboard.py`, tmux `drone-levit-dashboard`.
+Previous dashboard process stopped; older results and files remain intact.
+Offline validation uses expert previous commands and is not closed-loop success.
+Flight evaluation and further epochs require review after this pilot. Automation remains paused.
+Source PR: https://github.com/araysuter/Autopoilt-Drone/pull/5
+
 ## Current direction: LeViT preparation complete
 
 The user authorized a new 20 Hz LeViT attitude policy with persistent GRU512

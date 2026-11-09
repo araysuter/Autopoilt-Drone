@@ -117,3 +117,20 @@ def test_cpu_checkpoint_save_load_next_update_and_rng_continuation(tmp_path):
     torch.testing.assert_close(torch.rand(1),expected_random[2],rtol=0,atol=0)
     with pytest.raises(ValueError,match='identity'):
         training.restore_checkpoint(saved,model,optimizer,{'other':'identity'},mps=False)
+
+
+def test_train_validation_require_same_current_teacher_sources(tmp_path,monkeypatch):
+    from drone_nav import velocity_collection
+    pinned={'velocity_control.py':'current','attitude_sim.py':'parent'}
+    monkeypatch.setattr(velocity_collection,'source_identity',lambda:pinned)
+    for split in ('train','validation'):
+        (tmp_path/split).mkdir()
+        (tmp_path/split/'manifest.json').write_text(json.dumps({'source_hashes':pinned}))
+    assert training.validate_dataset_sources(tmp_path)==pinned
+    validation=tmp_path/'validation'/'manifest.json'
+    validation.write_text(json.dumps({'source_hashes':{'velocity_control.py':'old'}}))
+    with pytest.raises(ValueError,match='Train/validation'):
+        training.validate_dataset_sources(tmp_path)
+    (tmp_path/'train'/'manifest.json').write_text(validation.read_text())
+    with pytest.raises(ValueError,match='pinned current'):
+        training.validate_dataset_sources(tmp_path)
