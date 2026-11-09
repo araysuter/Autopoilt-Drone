@@ -85,7 +85,8 @@ def load_episode(path):
 
 
 def manifest_records(path, split, seen, guard=lambda: None):
-    manifest = json.loads(path.read_text())
+    from .velocity_collection import validate_manifest
+    manifest = validate_manifest(path, require_complete=True)
     contract = manifest.get('model_contract', manifest.get('contract'))
     if manifest.get('status') != 'complete' or manifest.get('split') != split or contract != MODEL_CONTRACT:
         raise ValueError('Complete velocity-contract split manifest required')
@@ -107,10 +108,8 @@ def manifest_records(path, split, seen, guard=lambda: None):
         source = (root / record['directory'] / 'arrays.npz').resolve()
         if not source.is_relative_to(root) or digest(source) != record['files']['arrays.npz']['sha256']:
             raise ValueError('Episode path/hash mismatch')
-        data = load_episode(source)
-        records.append(dict(path=source, frames=len(data['actions']), seed=record['seed'],
+        records.append(dict(path=source, frames=int(record['n']), seed=record['seed'],
                             sha256=record['files']['arrays.npz']['sha256']))
-        del data
     if len(records) != 32 or len(layouts) != 8 or len(split_seeds) != 8:
         raise ValueError('Pilot requires exactly 32 flights and eight layouts per split')
     seen.update(split_seeds)
@@ -275,7 +274,7 @@ def main(argv=None):
         identity = dict(trainer_contract=TRAINER_CONTRACT,model_contract=MODEL_CONTRACT,
             initial_backbone_sha256=initial_hash,manifests=manifest_hashes,
             source_sha256={name:digest(Path(__file__).with_name(name)) for name in
-                ('velocity_training.py','velocity_model.py','levit_training.py')},
+                ('velocity_training.py','velocity_model.py','velocity_collection.py','velocity_control.py','levit_training.py')},
             source_commit=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
             chunk_size=CHUNK_SIZE,vision_lr=VISION_LR,head_lr=HEAD_LR,seed=args.seed,
             simulator_only=True,altitude_target_m=1.)
