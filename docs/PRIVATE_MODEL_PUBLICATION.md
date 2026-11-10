@@ -39,13 +39,15 @@ requires these fields:
     "kind": "privileged-expert-development-reference",
     "same_scenes": true,
     "style": "dashed-faded",
-    "file": "teacher-reference.json",
+    "file": "teacher-reference-epoch-005.json",
     "sha256": "<teacher JSON SHA256>"
   }
 }
 ```
 
-The PNG and teacher JSON must be beside the route manifest. The teacher JSON has
+The PNG and teacher JSON must be beside the route manifest, named
+`routes-epoch-NNN.png` and `teacher-reference-epoch-NNN.json` respectively so the
+published manifest remains portable. The teacher JSON has
 `complete: true`, `purpose: "consumed-development-plot-reference-only-never-training"`, the same
 `source_commit`, and twenty `flights`. Each flight must match the raw evaluation's
 `episode_id`, `seed`, `family`, `layout_id`, and `scenario`; include its actual
