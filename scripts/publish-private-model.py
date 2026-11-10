@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate a matching route plate before opt-in private model publication on Studio."""
 import argparse
+from collections import Counter
 import hashlib
 import json
 from datetime import datetime, timezone
@@ -40,6 +41,12 @@ def validate(args):
     require(summary.get('complete') is True and summary.get('valid') is True,
             'Evaluation summary must be complete and valid')
     require(evaluation.get('complete') is True, 'Raw evaluation is incomplete')
+    counts = Counter(flight['status'] for flight in evaluation['flights'])
+    require(summary.get('flights') == len(evaluation['flights'])
+            and all(summary.get('counts', {}).get(status, 0) == count
+                    for status, count in counts.items())
+            and all(counts.get(status, 0) == count for status, count in summary.get('counts', {}).items()),
+            'Evaluation summary outcome counts disagree with raw flights')
     require(manifest.get('evaluation_sha256') == sha256(args.evaluation),
             'Route plate does not match raw evaluation')
     require(manifest.get('evaluation_summary_sha256') == sha256(args.summary),
