@@ -154,3 +154,101 @@ def test_resume_cannot_skip_required_full_flight_evaluation(tmp_path):
     path.write_text(json.dumps(value))
     with pytest.raises(RuntimeError,match='invalid'):
         training.require_resume_evaluation(tmp_path,5,'a'*64,identity)
+
+
+@pytest.mark.parametrize('weighted',[False,True])
+def test_actual_microbatch_matches_logical_batch_with_unequal_flights_and_padding(weighted):
+    from drone_nav.recovery96_model import RecoveryPolicy
+    from tests.test_slam_model import TinyBackbone
+    torch.set_num_threads(2);torch.manual_seed(91)
+    full=RecoveryPolicy(backbone=TinyBackbone());micro=copy.deepcopy(full)
+    episodes=[episode(5),episode(4)]
+    for e in episodes:
+        e['images']=torch.randint(256,e['images'].shape,dtype=torch.uint8)
+        e['state']=torch.randn_like(e['state'])
+        e['actions']=torch.rand_like(e['actions'])-.5
+        e['maps']=torch.randint(2,e['maps'].shape,dtype=torch.uint8)
+        if weighted:e['sweep_weight']=torch.arange(1,len(e['actions'])+1,dtype=torch.float32)
+    loss_key='sweep_weight' if weighted else None
+    class CaptureSGD(torch.optim.SGD):
+        def __init__(self,parameters):
+            super().__init__(parameters,lr=.002);self.gradients=[]
+        def step(self,closure=None):
+            self.gradients.append([p.grad.detach().clone() for group in self.param_groups for p in group['params']])
+            return super().step(closure)
+    opt_full=CaptureSGD(full.parameters())
+    opt_micro=CaptureSGD(micro.parameters())
+    a=training.train_batch(full,opt_full,episodes,chunk_size=3,training=True,device='cpu',loss_weight_key=loss_key)
+    b=training.train_batch(micro,opt_micro,episodes,chunk_size=3,training=True,device='cpu',microbatch_size=1,loss_weight_key=loss_key)
+    assert a['updates']==b['updates']==2 and a['frames']==b['frames']==9
+    for full_step,micro_step in zip(opt_full.gradients,opt_micro.gradients):
+        for full_grad,micro_grad in zip(full_step,micro_step):
+            torch.testing.assert_close(full_grad,micro_grad,rtol=2e-5,atol=1e-7)
+    for key in a:np.testing.assert_allclose(a[key],b[key],rtol=1e-5,atol=1e-6)
+    for name,value in full.state_dict().items():
+        torch.testing.assert_close(value,micro.state_dict()[name],rtol=1e-5,atol=1e-6)
+    # Validation is also independent of how flight parts are grouped.
+    a=training.train_batch(full,None,episodes,chunk_size=3,training=False,device='cpu')
+    b=training.train_batch(full,None,episodes,chunk_size=3,training=False,device='cpu',microbatch_size=1)
+    for key in a:np.testing.assert_allclose(a[key],b[key],rtol=1e-5,atol=1e-6)
+
+
+def test_microbatch_adamw_resume_replays_next_update_and_rng():
+    model=CarryProbe();optimizer=torch.optim.AdamW(model.parameters(),lr=.003)
+    episodes=[episode(5),episode(3,2)]
+    identity=dict(memory_mode='flight_microbatch1',effective_batch=2,chunk_size=2)
+    training.train_batch(model,optimizer,episodes,chunk_size=2,training=True,device='cpu',microbatch_size=1)
+    saved=training.checkpoint(model,optimizer,identity,2,4.,mps=False)
+    expected_metrics=training.train_batch(model,optimizer,episodes,chunk_size=2,training=True,device='cpu',microbatch_size=1)
+    expected=training.checkpoint(model,optimizer,identity,2,4.,mps=False)
+    training.restore_checkpoint(saved,model,optimizer,identity,mps=False)
+    observed_metrics=training.train_batch(model,optimizer,episodes,chunk_size=2,training=True,device='cpu',microbatch_size=1)
+    observed=training.checkpoint(model,optimizer,identity,2,4.,mps=False)
+    from drone_nav.slam_training import assert_tree_close
+    for key in ('model','optimizer','torch_rng','numpy_rng','python_rng'):
+        assert_tree_close(expected[key],observed[key])
+    for key in expected_metrics:np.testing.assert_array_equal(expected_metrics[key],observed_metrics[key])
+
+
+def test_microbatch_requires_frozen_bn_and_positive_size():
+    for size in (0,-1,1.5,True):
+        with pytest.raises(ValueError):
+            training.train_batch(CarryProbe(),None,[episode(2)],training=False,device='cpu',microbatch_size=size)
+    model=CarryProbe();model.bn=nn.BatchNorm1d(1)
+    with pytest.raises(ValueError,match='frozen BatchNorm'):
+        training.train_batch(model,None,[episode(2)],training=False,device='cpu',microbatch_size=1)
+
+
+def test_weighted_loss_uses_shared_valid_weight_sum_and_keeps_reports_unweighted():
+    model=CarryProbe();model.weight.data.fill_(.01)
+    episodes=[episode(3),episode(2,2)]
+    episodes[0]['loss_weight']=torch.tensor([1.,2.,4.])
+    episodes[1]['loss_weight']=torch.tensor([3.,1.])
+    class CaptureSGD(torch.optim.SGD):
+        def step(self,closure=None):
+            self.gradient=self.param_groups[0]['params'][0].grad.clone()
+            return super().step(closure)
+    optimizer=CaptureSGD(model.parameters(),lr=0.)
+    result=training.train_batch(model,optimizer,episodes,chunk_size=3,training=True,device='cpu',
+        microbatch_size=1,loss_weight_key='loss_weight')
+    assert optimizer.gradient.item()==pytest.approx(.02*73/11,rel=1e-6)
+    np.testing.assert_allclose(result['squared'],np.repeat(.01**2*34,3),rtol=1e-6)
+    assert result['frames']==5 and result['updates']==1
+
+
+@pytest.mark.parametrize('bad',[float('nan'),float('inf'),0.,-1.])
+def test_rejects_nonfinite_or_nonpositive_frame_weights_before_updating(bad):
+    e=episode(3);e['loss_weight']=torch.ones(3);e['loss_weight'][1]=bad
+    model=CarryProbe();before=model.weight.detach().clone()
+    optimizer=torch.optim.SGD(model.parameters(),lr=.1)
+    with pytest.raises(ValueError,match='positive finite'):
+        training.train_batch(model,optimizer,[e],training=True,device='cpu',microbatch_size=1,loss_weight_key='loss_weight')
+    torch.testing.assert_close(model.weight,before,rtol=0,atol=0)
+
+
+@pytest.mark.parametrize('value',[None,torch.ones(3,1),torch.ones(3,dtype=torch.int64)])
+def test_rejects_missing_or_malformed_weight_vectors(value):
+    e=episode(3)
+    if value is not None:e['loss_weight']=value
+    with pytest.raises(ValueError,match='positive finite'):
+        training.train_batch(CarryProbe(),None,[e],training=False,device='cpu',loss_weight_key='loss_weight')
