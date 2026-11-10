@@ -20,10 +20,10 @@ class PlotModelRoutesTests(unittest.TestCase):
         flights = [dict(episode_id=f'development-{i:02d}-baseline', seed=i, family=str(i), layout_id=str(i),
                         scenario='baseline', status='success', trace=trace) for i in range(20)]
         self.raw = dict(complete=True, epoch=5, checkpoint_sha256='a'*64, flights=flights,
-                       evaluation_source_sha256='source', source_hashes={'recovery96_evaluation.py':'source'})
+                       evaluation_source_sha256='source', source_hashes={'recovery96_env.py':'env'})
         self.summary = dict(complete=True, valid=True, epoch=5, checkpoint_sha256='a'*64)
         self.teacher = dict(complete=True, teacher_used=True, student_autonomous=False,
-            source_hashes={'recovery96_evaluation.py':'source'}, flights=[
+            source_hashes={'recovery96_evaluation.py':'source','recovery96_env.py':'env'}, flights=[
                 dict(f, teacher_used=True, student_autonomous=False, geometry={'goal':[1,2,1]}) for f in flights])
 
     def run_plot(self):
