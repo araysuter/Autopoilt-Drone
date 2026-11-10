@@ -29,7 +29,7 @@ class PublishPrivateModelTests(unittest.TestCase):
                         layout_id=f'{i}:family{i}', scenario='baseline', status='success') for i in range(20)]
         self.evaluation = dict(checkpoint_sha256=digest, epoch=5, complete=True, flights=flights)
         self.write(self.args.evaluation, self.evaluation)
-        self.write(self.args.summary, dict(checkpoint_sha256=digest, epoch=5, complete=True, valid=True))
+        self.write(self.args.summary, dict(checkpoint_sha256=digest, epoch=5, complete=True, valid=True, flights=20, counts={'success':20}))
         teacher = dict(purpose='consumed-development-plot-reference-only-never-training', source_commit='a'*40, complete=True,
             flights=[dict(f, teacher_used=True, student_autonomous=False) for f in flights])
         self.write(self.root/'teacher.json', teacher)
@@ -79,6 +79,13 @@ class PublishPrivateModelTests(unittest.TestCase):
         self.write(self.args.route_manifest, self.manifest)
         (self.root/'routes.png').unlink()
         with self.assertRaises(FileNotFoundError):
+            self.validated()
+
+    def test_summary_outcomes_must_match_raw_flights(self):
+        summary = publisher.read_json(self.args.summary)
+        summary['counts'] = {'success':19, 'collision':1}
+        self.write(self.args.summary, summary)
+        with self.assertRaisesRegex(ValueError, 'outcome counts'):
             self.validated()
 
     def test_teacher_scene_mismatch_and_omitted_baseline_rejected(self):
