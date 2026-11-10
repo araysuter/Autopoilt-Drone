@@ -11,14 +11,14 @@ SHA b4c3840e7500985bb25192a425f9359c1c0d62ed967b674817cb81c15a3ff0ac,
 index60.25 on the consumed full60 development suite.
 
 Read RECOVERY96_TARGETED_ASYNC_TRAINING_2026-11-10.md and
-RECOVERY96_WALL_REPAIR_2026-11-10.md. Execution source is pinned at
-f5a351755b40d2b79c2d27d63eeece13c6af622d. The current runtime handoff is
+RECOVERY96_WALL_REPAIR_2026-11-10.md. Execution source is pinned to the source_commit recorded in the runtime
+handoff; never change a running checkout. The current runtime handoff is
 .runtime/recovery96-targeted-001/handoff.json. Inspect that handoff and actual
 Studio processes/status before launching, resuming or reporting completion.
 Do not restart an already running learner or change its pinned source.
 
-Qualified finish corpus is stoprepair-001; wall corpus is wallrepair-002,
-schema recovery96-fullhistory-scripted-wall-repair-v2. Old wall001/prototypes
+Qualified finish corpus is stoprepair-001; wall corpus is wallrepair-003,
+schema recovery96-fullhistory-scripted-wall-repair-v3. Old wall001/wall002/prototypes
 are archived failed/provisional experiments, never training inputs. All original
 160 training flights are retained; add20 finish and20 wall flights, with
 separate validation cohorts and strictly disjoint fresh layouts. Each manifest
