@@ -78,39 +78,87 @@ def length_bucket_order(episodes,batch_size,seed=None):
     return [episode for batch in batches for episode in batch]+ordered[stop:]
 
 
-def train_batch(model,opt,episodes,*,chunk_size=128,training,device='mps',guard=lambda:None):
+def train_batch(model,opt,episodes,*,chunk_size=128,training,device='mps',guard=lambda:None,
+                microbatch_size=None,loss_weight_key=None):
+    """Accumulate independent flight parts into one logical chunk update.
+
+    Opt-in microbatching keeps T=128 recurrent credit assignment and the valid
+    frame denominator of the full logical batch. It reduces simultaneous visual
+    activations without changing optimizer/clip frequency or weighting parts.
+    Frozen BN is required for independent flight microbatch equivalence.
+    """
     if type(chunk_size) is not int or chunk_size<1 or not episodes:raise ValueError('Positive chunk and nonempty flights required')
+    if microbatch_size is not None and (type(microbatch_size) is not int or microbatch_size<1):
+        raise ValueError('Positive integer microbatch size required')
     lengths=[len(e['actions']) for e in episodes]
     if min(lengths)<1:raise ValueError('Empty flight')
     if training and opt is None:raise ValueError('Training requires optimizer')
+    if microbatch_size is not None and any(isinstance(m,torch.nn.modules.batchnorm._BatchNorm) and m.training for m in model.modules()):
+        raise ValueError('Microbatching requires frozen BatchNorm statistics')
+    width=len(episodes) if microbatch_size is None else microbatch_size
+    if loss_weight_key is not None:
+        if not isinstance(loss_weight_key,str) or not loss_weight_key:raise ValueError('Loss weight key must be a nonempty string')
+        for episode,n in zip(episodes,lengths):
+            weights=episode.get(loss_weight_key)
+            if (not isinstance(weights,torch.Tensor) or weights.shape!=(n,) or not weights.is_floating_point()
+                or not torch.isfinite(weights).all().item() or not (weights>0).all().item()):
+                raise ValueError('Per-frame loss weights must be positive finite floating vectors')
     hidden=model.initial_state(len(episodes));result=empty_totals()
     for offset in range(0,max(lengths),chunk_size):
         guard();steps=min(chunk_size,max(lengths)-offset)
-        lengths_here=[max(0,min(steps,n-offset)) for n in lengths];tensors={}
-        for key in ('images','state','maps','actions','ordinary','recovery','goal_capture'):
-            example=episodes[0][key]
-            target=torch.zeros((len(episodes),steps,*example.shape[1:]),dtype=example.dtype)
-            for index,(episode,n) in enumerate(zip(episodes,lengths_here)):
-                if n:target[index,:n].copy_(episode[key][offset:offset+n])
-            tensors[key]=target.to(device)
-        tensors['maps']=tensors['maps'].float()
-        mask=torch.arange(steps,device=device)[None]<torch.tensor(lengths_here,device=device)[:,None]
-        with torch.set_grad_enabled(training):
-            prediction,candidate=model.sequence(tensors['images'],tensors['state'],tensors['maps'],hidden=hidden)
-            errors=(prediction-tensors['actions']).square()
-            loss=(errors*mask[:,:,None]).sum()/(mask.sum()*3)
-            if not torch.isfinite(loss):raise RuntimeError('Nonfinite recovery96 loss')
-            if training:
-                opt.zero_grad(set_to_none=True);loss.backward();finite_gradients(model)
-                torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
-                opt.step();opt.zero_grad(set_to_none=True)
-            hidden=candidate.detach()
-        result['squared']+=(errors.detach()*mask[:,:,None]).sum((0,1)).cpu().numpy()
-        result['frames']+=sum(lengths_here);result['updates']+=int(training)
-        for group in ('ordinary','recovery','goal_capture'):
-            selected=tensors[group]&mask
-            result[group+'_squared']+=(errors.detach()*selected[:,:,None]).sum((0,1)).cpu().numpy()
-            result[group+'_frames']+=int(selected.sum().item())
+        lengths_here=[max(0,min(steps,n-offset)) for n in lengths]
+        valid_frames=sum(lengths_here);hidden_parts=[]
+        denominator=float(valid_frames) if loss_weight_key is None else sum(
+            float(episode[loss_weight_key][offset:offset+n].detach().cpu().double().sum())
+            for episode,n in zip(episodes,lengths_here))
+        if not math.isfinite(denominator) or denominator<=0:raise ValueError('Invalid valid-frame loss weight sum')
+        if training:opt.zero_grad(set_to_none=True)
+        for begin in range(0,len(episodes),width):
+            guard();part=episodes[begin:begin+width];part_lengths=lengths_here[begin:begin+width]
+            incoming=hidden[begin:begin+len(part)]
+            if not any(part_lengths):
+                hidden_parts.append(incoming);continue
+            part_steps=steps if microbatch_size is None else max(part_lengths)
+            tensors={}
+            for key in ('images','state','maps','actions','ordinary','recovery','goal_capture'):
+                example=part[0][key]
+                target=torch.zeros((len(part),part_steps,*example.shape[1:]),dtype=example.dtype)
+                for index,(episode,n) in enumerate(zip(part,part_lengths)):
+                    if n:target[index,:n].copy_(episode[key][offset:offset+n])
+                tensors[key]=target.to(device)
+            tensors['maps']=tensors['maps'].float()
+            loss_weights=None
+            if loss_weight_key is not None:
+                target_weights=torch.zeros((len(part),part_steps),dtype=torch.float32)
+                for index,(episode,n) in enumerate(zip(part,part_lengths)):
+                    if n:target_weights[index,:n].copy_(episode[loss_weight_key][offset:offset+n])
+                loss_weights=target_weights.to(device)
+            mask=torch.arange(part_steps,device=device)[None]<torch.tensor(part_lengths,device=device)[:,None]
+            with torch.set_grad_enabled(training):
+                prediction,candidate=model.sequence(tensors['images'],tensors['state'],tensors['maps'],hidden=incoming)
+                errors=(prediction-tensors['actions']).square()
+                numerator=errors*mask[:,:,None]
+                if loss_weights is not None:numerator=numerator*loss_weights[:,:,None]
+                loss=numerator.sum()/(denominator*3)
+                if not torch.isfinite(loss):raise RuntimeError('Nonfinite recovery96 loss')
+                if training:loss.backward()
+                hidden_parts.append(candidate.detach())
+            result['squared']+=(errors.detach()*mask[:,:,None]).sum((0,1)).cpu().numpy()
+            result['frames']+=sum(part_lengths)
+            for group in ('ordinary','recovery','goal_capture'):
+                selected=tensors[group]&mask
+                result[group+'_squared']+=(errors.detach()*selected[:,:,None]).sum((0,1)).cpu().numpy()
+                result[group+'_frames']+=int(selected.sum().item())
+            # Release graph/input references before the next visual forward.
+            # Keep allocator reuse; no per-chunk synchronize/empty_cache calls.
+            del prediction,candidate,errors,loss,numerator,tensors,mask,selected,target,loss_weights
+            if loss_weight_key is not None:del target_weights
+        if training:
+            finite_gradients(model)
+            torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
+            opt.step();opt.zero_grad(set_to_none=True)
+        hidden=torch.cat(hidden_parts,dim=0).detach()
+        result['updates']+=int(training)
     return result
 
 
@@ -155,7 +203,7 @@ def checkpoint(model,optimizer,identity,epoch,wall,*,mps=True):
     return saved
 
 
-def resume_preflight(model, optimizer, episodes, path, identity, *, device='mps', chunk_size=128, guard=lambda:None):
+def resume_preflight(model, optimizer, episodes, path, identity, *, device='mps', chunk_size=128, guard=lambda:None,microbatch_size=None,loss_weight_key=None):
     """Serialize/restore a real unweighted update; restore all original learning state."""
     from .slam_training import assert_tree_close
     mps=device=='mps'
@@ -166,7 +214,7 @@ def resume_preflight(model, optimizer, episodes, path, identity, *, device='mps'
     if path.exists():raise ValueError('Preserve previous preflight artifact')
     def update():
         return train_batch(model,optimizer,probe,chunk_size=chunk_size,
-            training=True,device=device,guard=guard)
+            training=True,device=device,guard=guard,microbatch_size=microbatch_size,loss_weight_key=loss_weight_key)
     try:
         model.train();update()
         changed=[name for name,value in model.state_dict().items() if not torch.equal(original['model'][name],value.detach().cpu())]
