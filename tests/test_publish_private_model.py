@@ -32,15 +32,15 @@ class PublishPrivateModelTests(unittest.TestCase):
         self.write(self.args.summary, dict(checkpoint_sha256=digest, epoch=5, complete=True, valid=True, flights=20, counts={'success':20}))
         teacher = dict(purpose='consumed-development-plot-reference-only-never-training', source_commit='a'*40, complete=True,
             flights=[dict(f, teacher_used=True, student_autonomous=False) for f in flights])
-        self.write(self.root/'teacher.json', teacher)
-        (self.root/'routes.png').write_bytes(b'\x89PNG\r\n\x1a\nimage')
+        self.write(self.root/'teacher-reference-epoch-005.json', teacher)
+        (self.root/'routes-epoch-005.png').write_bytes(b'\x89PNG\r\n\x1a\nimage')
         self.manifest = dict(checkpoint_sha256=digest, epoch=5, source_commit='a'*40,
             evaluation_sha256=publisher.sha256(self.args.evaluation),
-            evaluation_summary_sha256=publisher.sha256(self.args.summary), plot_file='routes.png',
-            plot_sha256=publisher.sha256(self.root/'routes.png'), learned_style='solid',
+            evaluation_summary_sha256=publisher.sha256(self.args.summary), plot_file='routes-epoch-005.png',
+            plot_sha256=publisher.sha256(self.root/'routes-epoch-005.png'), learned_style='solid',
             baseline_episode_ids=[f['episode_id'] for f in flights],
             teacher_reference=dict(kind='privileged-expert-development-reference', same_scenes=True,
-                style='dashed-faded', file='teacher.json', sha256=publisher.sha256(self.root/'teacher.json')))
+                style='dashed-faded', file='teacher-reference-epoch-005.json', sha256=publisher.sha256(self.root/'teacher-reference-epoch-005.json')))
         self.write(self.args.route_manifest, self.manifest)
         self.args.card.write_text('Repeated development suite; privileged teacher.\n![routes](evaluation/routes-epoch-005.png)')
 
@@ -77,8 +77,16 @@ class PublishPrivateModelTests(unittest.TestCase):
             self.validated()
         self.manifest['evaluation_summary_sha256'] = publisher.sha256(self.args.summary)
         self.write(self.args.route_manifest, self.manifest)
-        (self.root/'routes.png').unlink()
+        (self.root/'routes-epoch-005.png').unlink()
         with self.assertRaises(FileNotFoundError):
+            self.validated()
+
+    def test_nonportable_teacher_filename_is_rejected(self):
+        original = self.root/'teacher-reference-epoch-005.json'
+        original.rename(self.root/'teacher.json')
+        self.manifest['teacher_reference']['file'] = 'teacher.json'
+        self.write(self.args.route_manifest, self.manifest)
+        with self.assertRaisesRegex(ValueError, 'canonical teacher'):
             self.validated()
 
     def test_summary_outcomes_must_match_raw_flights(self):
@@ -89,10 +97,10 @@ class PublishPrivateModelTests(unittest.TestCase):
             self.validated()
 
     def test_teacher_scene_mismatch_and_omitted_baseline_rejected(self):
-        teacher = publisher.read_json(self.root/'teacher.json')
+        teacher = publisher.read_json(self.root/'teacher-reference-epoch-005.json')
         teacher['flights'][0]['seed'] = 9999
-        self.write(self.root/'teacher.json', teacher)
-        self.manifest['teacher_reference']['sha256'] = publisher.sha256(self.root/'teacher.json')
+        self.write(self.root/'teacher-reference-epoch-005.json', teacher)
+        self.manifest['teacher_reference']['sha256'] = publisher.sha256(self.root/'teacher-reference-epoch-005.json')
         self.write(self.args.route_manifest, self.manifest)
         with self.assertRaisesRegex(ValueError, 'scene identity'):
             self.validated()
