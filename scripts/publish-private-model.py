@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Validate a matching route plate before opt-in private model publication on Studio."""
+import argparse
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def sha256(path):
+    result = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b''):
+            result.update(block)
+    return result.hexdigest()
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text())
+
+
+def validate(args):
+    for path in [args.checkpoint, args.summary, args.evaluation, args.route_manifest, args.card]:
+        require(path.is_file() and not path.is_symlink(), 'Publication inputs must be regular files')
+    summary = read_json(args.summary)
+    evaluation = read_json(args.evaluation)
+    manifest = read_json(args.route_manifest)
+    checkpoint_hash = sha256(args.checkpoint)
+    epoch = summary['epoch']
+    require(type(epoch) is int and epoch >= 0, 'Invalid epoch')
+    for record in [summary, evaluation, manifest]:
+        require(record.get('checkpoint_sha256') == checkpoint_hash,
+                'Checkpoint fingerprint differs from evaluation or plot')
+        require(record.get('epoch') == epoch, 'Epoch differs from evaluation or plot')
+    require(summary.get('complete') is True and summary.get('valid') is True,
+            'Evaluation summary must be complete and valid')
+    require(evaluation.get('complete') is True, 'Raw evaluation is incomplete')
+    require(manifest.get('evaluation_sha256') == sha256(args.evaluation),
+            'Route plate does not match raw evaluation')
+    require(manifest.get('evaluation_summary_sha256') == sha256(args.summary),
+            'Route plate does not match summary')
+    plot = args.route_manifest.parent / manifest['plot_file']
+    require(plot.resolve().parent == args.route_manifest.parent.resolve(),
+            'Plot must be alongside its manifest')
+    require(plot.suffix.lower() == '.png' and plot.read_bytes()[:8] == b'\x89PNG\r\n\x1a\n',
+            'Route plate must be PNG')
+    require(sha256(plot) == manifest.get('plot_sha256'), 'Route plate SHA256 mismatch')
+    baseline = [f for f in evaluation['flights'] if f['scenario'] == 'baseline']
+    ids = [f['episode_id'] for f in baseline]
+    require(len(ids) == 20 and len(set(ids)) == 20, 'Expected 20 baseline scenes')
+    require(sorted(manifest.get('baseline_episode_ids', [])) == sorted(ids),
+            'Route plate must cover the exact 20 evaluation baseline scenes')
+    teacher = manifest.get('teacher_reference', {})
+    require(teacher.get('kind') == 'privileged-expert-development-reference'
+            and teacher.get('same_scenes') is True and teacher.get('style') == 'dashed-faded',
+            'Matching dashed/faded privileged expert reference required')
+    require(manifest.get('learned_style') == 'solid', 'Learned route must be solid')
+    teacher_path = args.route_manifest.parent / teacher['file']
+    require(teacher_path.resolve().parent == args.route_manifest.parent.resolve(),
+            'Teacher reference must be alongside its manifest')
+    require(sha256(teacher_path) == teacher.get('sha256'), 'Teacher reference SHA256 mismatch')
+    reference = read_json(teacher_path)
+    require(reference.get('source_commit') == manifest.get('source_commit')
+            and isinstance(reference.get('source_commit'), str)
+            and len(reference['source_commit']) == 40, 'Teacher/source revision mismatch')
+    require(reference.get('purpose') == 'consumed-development-plot-reference-only-never-training',
+            'Teacher reference must be explicitly labeled')
+    require(reference.get('complete') is True, 'Teacher reference is incomplete')
+    teachers = reference['flights']
+    require(len(teachers) == 20 and sorted(f['episode_id'] for f in teachers) == sorted(ids),
+            'Teacher reference must cover the exact 20 baseline scenes')
+    by_id = {f['episode_id']: f for f in baseline}
+    for flight in teachers:
+        learned = by_id[flight['episode_id']]
+        require(all(flight.get(k) == learned[k] for k in
+                    ('seed', 'family', 'layout_id', 'scenario')), 'Teacher scene identity mismatch')
+        require(flight.get('teacher_used') is True and flight.get('student_autonomous') is False,
+                'Teacher path must not be labeled autonomous learned policy')
+        require(flight.get('status') in ('success', 'collision', 'exit', 'timeout'),
+                'Teacher flight incomplete or invalid')
+    image_name = f'evaluation/routes-epoch-{epoch:03d}.png'
+    card = args.card.read_text()
+    require(f']({image_name})' in card, 'Model card must embed the matching relative route PNG')
+    require('development' in card.lower() and 'privileged' in card.lower(),
+            'Model card must disclose development suite and privileged teacher reference')
+    require(args.checkpoint.name == f'epoch-{epoch:03d}.pt', 'Use the canonical epoch filename')
+    files = {'README.md': args.card, args.checkpoint.name: args.checkpoint,
+             f'evaluation/evaluation-{epoch:03d}.summary.json': args.summary,
+             image_name: plot,
+             f'evaluation/teacher-reference-epoch-{epoch:03d}.json': teacher_path,
+             f'evaluation/routes-epoch-{epoch:03d}.manifest.json': args.route_manifest}
+    for extra in args.extra:
+        remote, local = extra.split('=', 1)
+        path = PurePosixPath(remote)
+        require(not path.is_absolute() and '..' not in path.parts and str(path) not in files,
+                'Extra artifact path must be unique and relative')
+        require(path.suffix in ('.json', '.md'), 'Extra artifacts may only be JSON/Markdown')
+        files[str(path)] = Path(local)
+    for path in files.values():
+        require(path.is_file() and not path.is_symlink(), 'Publication inputs must be regular files')
+    return checkpoint_hash, epoch, files
+
+
+def publish(args, checkpoint_hash, epoch, files):
+    # Hugging Face is imported only after all local checks and explicit --upload.
+    from huggingface_hub import CommitOperationAdd, HfApi
+    from huggingface_hub.errors import RepositoryNotFoundError
+    api = HfApi()
+    try:
+        before = api.model_info(args.repo, files_metadata=True)
+    except RepositoryNotFoundError:
+        require(args.create, 'Repository absent; creation requires --create')
+        api.create_repo(args.repo, repo_type='model', private=True, exist_ok=False)
+        before = api.model_info(args.repo, files_metadata=True)
+    require(before.private is True, 'Repository privacy unconfirmed; upload refused')
+    existing = {f.rfilename: f for f in before.siblings}
+    checkpoint_name = args.checkpoint.name
+    expected_files = {name: {'bytes': path.stat().st_size, 'sha256': sha256(path)}
+                      for name, path in files.items()}
+    require(expected_files[checkpoint_name]['sha256'] == checkpoint_hash,
+            'Checkpoint changed after local validation')
+    operations = []
+    for name, path in files.items():
+        prior = existing.get(name)
+        if name == checkpoint_name and prior is not None:
+            lfs = prior.lfs
+            prior_hash = lfs.get('sha256') if isinstance(lfs, dict) else getattr(lfs, 'sha256', None)
+            require(prior_hash == checkpoint_hash, 'Refuse replacing an existing checkpoint')
+            continue
+        operations.append(CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(path)))
+    # Recheck the complete evidence chain immediately before sending any bytes.
+    validated_hash, validated_epoch, validated_files = validate(args)
+    require(validated_hash == checkpoint_hash and validated_epoch == epoch
+            and validated_files == files, 'Publication inputs changed after validation')
+    require(all(sha256(path) == expected_files[name]['sha256'] for name, path in files.items()),
+            'Publication files changed during preparation')
+    require(api.model_info(args.repo).private is True,
+            'Repository privacy changed during preparation; upload refused')
+    commit = api.create_commit(args.repo, repo_type='model', operations=operations,
+        commit_message=f'Publish epoch {epoch} with matching learned and expert route plate',
+        parent_commit=before.sha, num_threads=1)
+    after = api.model_info(args.repo, revision=commit.oid, files_metadata=True)
+    require(after.private is True and api.model_info(args.repo).private is True,
+            'Post-publication private verification failed')
+    remote_files = {f.rfilename: f for f in after.siblings}
+    for name, path in files.items():
+        require(name in remote_files and remote_files[name].size == path.stat().st_size,
+                f'Remote file size mismatch: {name}')
+        require(sha256(path) == expected_files[name]['sha256'],
+                f'Local file changed during publication: {name}')
+        remote = remote_files[name]
+        remote_lfs = remote.lfs
+        if remote_lfs is not None:
+            remote_digest = (remote_lfs.get('sha256') if isinstance(remote_lfs, dict)
+                             else getattr(remote_lfs, 'sha256', None))
+            require(remote_digest == expected_files[name]['sha256'], f'Remote hash mismatch: {name}')
+        else:
+            content = path.read_bytes()
+            git_blob = hashlib.sha1(b'blob ' + str(len(content)).encode() + b'\0' + content).hexdigest()
+            require(remote.blob_id == git_blob, f'Remote blob mismatch: {name}')
+    lfs = remote_files[checkpoint_name].lfs
+    remote_hash = lfs.get('sha256') if isinstance(lfs, dict) else getattr(lfs, 'sha256', None)
+    require(remote_hash == checkpoint_hash, 'Remote checkpoint hash mismatch')
+    return {'repo_id': args.repo, 'private_before_upload': True, 'private_after_upload': True,
+            'commit': commit.oid, 'epoch': epoch, 'checkpoint_sha256': checkpoint_hash,
+            'verified_at_utc': datetime.now(timezone.utc).isoformat(),
+            'files': expected_files}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--repo', required=True)
+    for flag in ['checkpoint', 'summary', 'evaluation', 'route-manifest', 'card']:
+        parser.add_argument('--' + flag, required=True, type=Path)
+    parser.add_argument('--extra', action='append', default=[], metavar='REMOTE=LOCAL')
+    parser.add_argument('--upload', action='store_true', help='Explicitly upload from Studio')
+    parser.add_argument('--create', action='store_true', help='Allow creation, private only')
+    parser.add_argument('--receipt', type=Path)
+    args = parser.parse_args()
+    checkpoint_hash, epoch, files = validate(args)
+    if not args.upload:
+        print(json.dumps({'validated': True, 'epoch': epoch, 'checkpoint_sha256': checkpoint_hash,
+                          'files': list(files)}, indent=2))
+        return
+    require(args.receipt is not None, '--upload requires a local --receipt')
+    receipt = publish(args, checkpoint_hash, epoch, files)
+    args.receipt.parent.mkdir(parents=True, exist_ok=True)
+    args.receipt.write_text(json.dumps(receipt, indent=2) + '\n')
+    print(json.dumps({'repo_id': args.repo, 'private': True, 'commit': receipt['commit']}))
+
+
+if __name__ == '__main__':
+    main()
