@@ -1,5 +1,21 @@
 # Active simulator navigation campaign
 
+## Accuracy comparisons after recovery epoch26 memory stop (2026-11-09)
+
+The recovery96-v2 learner completed25epochs, then hit its MPS memory cap during
+epoch26 backward. Preserve the failed run and all versions; do not restart it
+from old instructions. The best matched full60 DEVELOPMENT result is epoch10:
+5/20 navigation goals,40/40 recovery goals,9collisions and6timeouts,index48.55.
+The user now prioritizes accuracy: lower learning rates, changed example balance
+and targeted data, then approximately50additional epochs. Read
+RECOVERY96_ACCURACY_SWEEP_2026-11-09.md. Four five-epoch stateful forks share that
+parent and common validation. Use effectiveB2/micro1/T128 to fix peak activation
+memory without a throughput sweep. New full-history DAgger layouts are training
+and validation only; existing development and final namespaces remain protected.
+Review completed actual-flight comparisons before selecting a50epoch continuation
+(pilot5plus45). Actual processes, pinned checkouts and private runtime handoff
+remain authoritative. Never duplicate a live collector or learner.
+
 ## Authorized all20-family recovery v2 learner (2026-11-09)
 
 The user authorized correcting map96 regression, adding braking/reverse recovery

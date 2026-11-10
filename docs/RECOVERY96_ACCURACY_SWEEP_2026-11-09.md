@@ -27,15 +27,17 @@ optimizer/RNG/schedule resumes and once-per-epoch verified NAS versions.
 |---|---|
 | control | Parent learning rates; existing teaching mixture |
 | gentle_lr | Both learning rates multiplied by0.25 |
-| turn_finish_balance | Double importance of expert turns or nonzero near-goal corrections |
+| turn_finish_balance | 2:1 within-chunk weights for expert turns or nonzero near-goal corrections |
 | hardcase_data | Replace one baseline per family with a new full-history learner/expert flight |
 
 Run five epochs per arm, then compare actual full60 flight results. Report actual
 frames and updates: the new-data arm retains160flights but can have different
 flight lengths; equal epochs do not mean equal sample exposure. All arms use
 the same validation pool: existing validation plus the new held-out hardcases.
-Never train on development or reserved final layouts. No blind combination of
-winning factors: an untested combination is a new hypothesis.
+Never train on development or reserved final layouts. Weights are normalized by their sum within each logical chunk: this changes
+relative emphasis in mixed chunks; an all-critical chunk has the same scale as
+the control. No blind combination of winning factors: an untested combination
+is a new hypothesis.
 
 Continuation selection considers the unchanged original parent too. A clear
 candidate improves the registered index, reaches at least6/20 full routes,
