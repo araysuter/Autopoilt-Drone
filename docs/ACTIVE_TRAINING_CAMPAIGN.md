@@ -1,5 +1,19 @@
 # Active simulator navigation campaign
 
+## Targeted CPU example preparation during continuation (2026-11-10)
+
+The user requested failure-local data improvements while the current learner
+continues. Read RECOVERY96_FAILURE_DIAGNOSIS_2026-11-10.md and
+RECOVERY96_STOP_REPAIR_2026-11-10.md. Prepare a separate, versioned full-history
+premature-stop repair corpus on CPU using fresh train/validation layouts.
+These are scripted disturbances with expert labels, not model-driven DAgger.
+Do not replace the running dataset or compete for its GPU. Check actual
+processes and preparation manifests before resuming or duplicating collection.
+Private HF releases must include the exact checkpoint's twenty-scene learned
+and dashed/faded teacher reference plate; development references never enter
+training. The current branch's epoch-5 best remains selected until later
+complete flight evidence surpasses it.
+
 ## User-selected highest-index continuation (2026-11-10)
 
 All four accuracy pilots completed. Read RECOVERY96_SWEEP_RESULTS_2026-11-10.md.
