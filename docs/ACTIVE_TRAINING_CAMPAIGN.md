@@ -1,5 +1,19 @@
 # Active simulator navigation campaign
 
+## User-selected highest-index continuation (2026-11-10)
+
+All four accuracy pilots completed. Read RECOVERY96_SWEEP_RESULTS_2026-11-10.md.
+Turn/finish weighting scored60.25 (9/20navigation,38/40recovery), the highest
+registered index; quarterLR scored58.525 (8/20,40/40). The automatic supervisor
+stopped on a false competing-job detection of the Studio metrics collector; its
+original deadline has expired and must remain recorded. The user now explicitly
+authorizes continuing the60.25checkpoint for a new long run, overriding the old
+automatic40/40recovery gate for this chosen branch. Resume its exact pilot epoch5
+to epoch50 through the original immutable learner source, with a separately
+recorded launch/window, per-epoch NAS and every-five-epoch flight evaluation.
+Keep the cumulative eight-hour trainer cap and preserve all old supervisor/run
+evidence. Check the latest private handoff and live processes before acting.
+
 ## Accuracy comparisons after recovery epoch26 memory stop (2026-11-09)
 
 The recovery96-v2 learner completed25epochs, then hit its MPS memory cap during

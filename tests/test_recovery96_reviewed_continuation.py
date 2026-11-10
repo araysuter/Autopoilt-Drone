@@ -103,6 +103,35 @@ class ReviewedContinuationTests(unittest.TestCase):
         self.assertIn('best_flight_checkpoint=best',REVIEW.FINAL)
         self.assertIn('latest_checkpoint=dict(epoch=50',REVIEW.FINAL)
 
+    def test_metrics_collector_and_training_dashboard_do_not_block(self):
+        commands=(
+            '/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python /Users/generator/ai/metrics/studio-collector.py --home /Users/generator',
+            'python3.10 /frozen/scripts/slam96-training-dashboard.py --port 8765',
+            'python /unrelated/data-collector.py',
+            'python /gateway/server.py --note train-full-finetune.py',
+        )
+        for command in commands:
+            self.assertFalse(REVIEW.model_job(command),command)
+        inventory='\n'.join(f'{999100+i} {command}' for i,command in enumerate(commands))
+        with patch.object(REVIEW.subprocess,'check_output',return_value=inventory):
+            REVIEW.no_external_model_job()
+
+    def test_only_actual_python_entrypoint_is_classified(self):
+        for command in (
+            'python -c "print(\'python -m drone_nav.recovery96_training\')"',
+            'python -c "print(\'train-full-finetune.py\')"',
+            'python -m http.server --note drone_nav.recovery96_training',
+            'echo python -m drone_nav.recovery96_training',
+        ):
+            self.assertFalse(REVIEW.model_job(command),command)
+        for command in (
+            'python3.10 -u -X faulthandler -m drone_nav.recovery96_sweep_training --epochs 50',
+            'python -W ignore /frozen/scripts/train-full-finetune.py',
+            'python "/source with spaces/scripts/collect-dagger-round.py"',
+            'python /frozen/drone_nav/recovery96_evaluation.py',
+        ):
+            self.assertTrue(REVIEW.model_job(command),command)
+
     def test_rejected_review_writes_evidence_and_never_launches_a_learner(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp).resolve();nas=root/'nas';nas.mkdir();deadline=time.time()+100.

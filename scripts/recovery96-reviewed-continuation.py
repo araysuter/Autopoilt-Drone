@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import shlex
 from pathlib import Path
 import signal
 import subprocess
@@ -18,6 +19,20 @@ CONTRACT='recovery96-evidence-reviewed-pilot5-to50-original-deadline-v1'
 CRITERIA=dict(strictly_improve_parent_index=True,baseline_success_minimum=6,
     recovery_success_required=40,baseline_collision_maximum=9,
     tie_break=['higher_index','fewer_baseline_collisions','registered_arm_order'])
+
+# Positive inventory: generic filename matches also classify unrelated metrics
+# collectors and read-only training dashboards as GPU jobs.
+MODEL_SCRIPTS=frozenset((
+    'benchmark-batches.py','benchmark-planner.py','slam96-benchmark.py',
+    'cache-appearance-features.py','cache-current-policy-features.py',
+    'cache-recovery-features.py','cache-temporal-features.py',
+    'collect-dagger-round.py','evaluate-novel-scenes.py','edit-temporal-weights.py',
+    'prepare-corrective-round.py','smoke-corrective-training.py','train-full-finetune.py',
+    'levit-sweep-coordinator.py','recovery96-accuracy-sweep.py',
+    'recovery96-hardcases-prepare.py','recovery96-prepare.py',
+    'slam-continue.py','slam-map-only.py','slam-paired.py',
+    'slam96-prepare.py','slam96-run.py','velocity-overnight.py',
+))
 
 # Run verification in a cold interpreter rooted in the immutable pilot checkout.
 # No watcher checkout modules can contaminate the learner's original identity.
@@ -185,20 +200,31 @@ def verify_pilot_pin(args):
 
 
 def model_job(command):
-    # Our cold read-only verifier contains filenames and training command text;
-    # those literals do not represent an independent GPU workflow invocation.
-    if re.search(r'(?:^|\s)-c(?:\s|$)',command) and 'pilot_coordinator' in command and 'c.clean_pin' in command:
+    """Detect invoked project modules/scripts, not strings in arbitrary code.
+
+    Arbitrary inline Python GPU code is outside this positive inventory.
+    """
+    try: args=shlex.split(command)
+    except ValueError: return False
+    if not args or not re.fullmatch(r'python(?:\d+(?:\.\d+)*)?',Path(args[0]).name.lower()):
         return False
-    module=re.search(r'(?:^|\s)-m\s+drone_nav\.([a-zA-Z0-9_]+)(?:\s|$)',command)
-    if module and any(token in module.group(1) for token in ('training','evaluation','collection','hardcases')):
-        return True
-    script=re.search(r'(?:^|\s)([^\s]+\.py)(?:\s|$)',command)
-    if script:
-        name=Path(script.group(1)).name
-        if name in ('recovery96-hardcases-prepare.py','recovery96-prepare.py','slam96-prepare.py','slam96-run.py'):
-            return True
-        if any(token in name for token in ('train','evaluat','collect')) and 'test_' not in name:
-            return True
+    def module_job(name):
+        return name.startswith('drone_nav.') and any(
+            token in name.rsplit('.',1)[-1] for token in ('training','evaluation','collection','hardcases'))
+    index=1
+    while index<len(args):
+        argument=args[index]
+        if argument in ('-c','-'): return False
+        if argument=='-m': return index+1<len(args) and module_job(args[index+1])
+        if argument in ('-W','-X'): index+=2;continue
+        if argument=='--': index+=1;break
+        if argument.startswith('-'): index+=1;continue
+        break
+    if index<len(args):
+        script=Path(args[index])
+        return script.name in MODEL_SCRIPTS or (
+            script.suffix=='.py' and script.parent.name=='drone_nav'
+            and module_job('drone_nav.'+script.stem))
     return False
 
 
