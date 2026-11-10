@@ -21,9 +21,9 @@ from .recovery96_collection import (MODEL_CONTRACT,SHAPES as BASE_SHAPES,DTYPES 
 from .recovery96_env import RecoveryExpert
 from .velocity_control import world_to_heading,heading_to_world,normalized_velocity_action,segment_aabb_clearance
 
-SCHEMA='recovery96-fullhistory-scripted-wall-repair-v1'
+SCHEMA='recovery96-fullhistory-scripted-wall-repair-v2'
 SCENARIO='full-route-wall-drift-repair'
-TEACHER='clearance-and-momentum-aware-recovery-expert-v1'
+TEACHER='closing-clearance-and-momentum-aware-recovery-expert-v2'
 SCRIPTED='registered_toward_obstacle_velocity_pulse'
 SOURCE_FILES=tuple(sorted(set(BASE_SOURCES+('recovery96_wallrepair.py',))))
 SHAPES={**BASE_SHAPES,'behavior_scripted':()}
@@ -62,21 +62,24 @@ class WallRecoveryExpert(RecoveryExpert):
         env=self.env
         if np.linalg.norm(env.goal[:2]-env.raw[:2])<=1.2:
             return action,{**status,'velocity_teacher_contract':TEACHER,'wall_mode':'goal_capture'}
-        clearance,_,_=nearest_obstacle(env.scene,env.raw[:2])
+        clearance,nearest,_=nearest_obstacle(env.scene,env.raw[:2])
         desired=np.asarray(action[:2],dtype=float)*.55
         speed=float(np.linalg.norm(desired))
         velocity=world_to_heading(env.raw[10:12],env.raw[9])
         mode='nominal_route'
         if clearance<1.3 and speed>1e-9:
             direction=desired/speed
-            cap=float(np.clip(.25+.75*(clearance-.55),.25,.55))
+            closing=float(env.raw[10:12]@(nearest-env.raw[:2])/max(clearance,1e-9))
+            # Mere proximity while travelling parallel to a wall does not need
+            # a permanent speed penalty. Slow when momentum closes clearance.
+            cap=float(np.clip(.25+.75*(clearance-.55),.25,.55)) if closing>.08 else .55
             lateral=velocity-direction*float(velocity@direction)
             desired=direction*min(speed,cap)-.7*lateral
             mode='clearance_speed_and_lateral_damping'
             # Conservative short-horizon momentum diagnostic, teacher only.
             endpoint=env.raw[:2]+env.raw[10:12]*.6
             predicted=min(segment_aabb_clearance(env.raw[:2],endpoint,o) for o in env.scene.obstacles)
-            if predicted<.45 and np.linalg.norm(velocity)>.12:
+            if predicted<min(.45,clearance-.02) and np.linalg.norm(velocity)>.12:
                 desired=-.4*velocity
                 mode='predictive_momentum_brake'
             # While cancelling momentum, do not simultaneously demand a fast
@@ -165,7 +168,7 @@ def collect_episode(env,expert,deadline,clock=time.monotonic):
                  and info.get('distance',math.inf)<.22 and info.get('horizontal_speed',math.inf)<.08
                  and info.get('goal_hold_steps',0)>=20)
     eligible=bool(success and len(events)==2 and 4<=pulse<=MAX_PULSE_STEPS and repair>=20
-                  and counts['executed_repair_braking_frames']>=1 and counts['executed_repair_slow_frames']>=5)
+                  and counts['executed_repair_slow_frames']>=5)
     outcome={k:_json_value(info.get(k)) for k in ('success','collision','out_of_bounds','altitude_violation','distance','horizontal_speed','goal_hold_steps')}
     outcome.update(eligible_for_training=eligible,terminated=bool(terminated),truncated=bool(truncated),
                    wall_budget_reached=wall,error=error,frames=n,scripted_pulse_steps=pulse,
@@ -206,7 +209,7 @@ def check_episode(root,row,require_eligible=False):
             or o.get('full_history_from_launch') is not True or o.get('frames')!=n or o.get('student_steps')!=0
             or o.get('scripted_pulse_steps')!=len(indices) or o.get('expert_repair_steps')!=sum(l['phase']=='repair' for l in labels)
             or o.get('expert_repair_steps',0)<20 or any(o.get(k)!=v for k,v in counts.items())
-            or counts['executed_repair_braking_frames']<1 or counts['executed_repair_slow_frames']<5
+            or counts['executed_repair_slow_frames']<5
             or any(o.get(k) for k in ('collision','out_of_bounds','altitude_violation','truncated','error','wall_budget_reached'))
             or any(not isinstance(o.get(k),(int,float)) or not math.isfinite(o[k]) or o[k]<0 for k in ('distance','horizontal_speed','goal_hold_steps'))
             or o['distance']>=.22 or o['horizontal_speed']>=.08 or o['goal_hold_steps']<20):
@@ -293,7 +296,14 @@ def collect(output,split,wall_seconds=3600,max_episodes=None,resume=False):
         if not row['eligible_for_training']:
             value.update(status='needs_review',eligible_for_training=False);save_manifest(output,value);return value
     done=len(value['episodes'])==len(cases)
-    value.update(status='complete' if done else 'bounded_partial',eligible_for_training=done and all(r['eligible_for_training'] for r in value['episodes']))
+    brake_frames=sum(r['outcome']['executed_repair_braking_frames'] for r in value['episodes'])
+    brake_flights=sum(r['outcome']['executed_repair_braking_frames']>0 for r in value['episodes'])
+    corpus_qualified=brake_frames>=20 and brake_flights>=5
+    value.update(status=('complete' if corpus_qualified else 'needs_review') if done else 'bounded_partial',
+        eligible_for_training=done and corpus_qualified and all(r['eligible_for_training'] for r in value['episodes']),
+        executed_repair_braking_frames=brake_frames,executed_repair_braking_flights=brake_flights,
+        executed_repair_slow_frames=sum(r['outcome']['executed_repair_slow_frames'] for r in value['episodes']),
+        corpus_qualification=dict(minimum_braking_frames=20,minimum_braking_flights=5,minimum_slow_repair_frames_per_flight=5))
     save_manifest(output,value);return value
 
 

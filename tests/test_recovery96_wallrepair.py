@@ -10,10 +10,10 @@ from drone_nav.attitude_collection import atomic_json
 
 
 class Tests(unittest.TestCase):
-    def _teacher(self, yaw=0., phase='approach', velocity=.8):
+    def _teacher(self, yaw=0., phase='approach', velocity=.8, obstacle=None):
         raw=np.zeros(16);raw[2]=1.;raw[9]=yaw;raw[10]=velocity
         env=SimpleNamespace(raw=raw,goal=np.array([10.,0.,1.]),phase=phase,
-            scene=SimpleNamespace(obstacles=[SimpleNamespace(x=1.,y=0.,half_x=.2,half_y=1.)]))
+            scene=SimpleNamespace(obstacles=[obstacle or SimpleNamespace(x=1.,y=0.,half_x=.2,half_y=1.)]))
         expert=repair.WallRecoveryExpert.__new__(repair.WallRecoveryExpert);expert.env=env
         nominal=repair.normalized_velocity_action(np.r_[repair.world_to_heading([.55,0.],yaw),0.])
         with patch.object(repair.RecoveryExpert,'action',return_value=(nominal,dict(valid=True))):
@@ -35,10 +35,22 @@ class Tests(unittest.TestCase):
         np.testing.assert_allclose(repair.heading_to_world(a[:2]*.55,0.),
             repair.heading_to_world(b[:2]*.55,.9),atol=1e-6)
 
-    def test_nominal_nearwall_slows_without_inventing_brake(self):
+    def test_closing_nearwall_slows_without_inventing_brake(self):
         action,status=self._teacher(velocity=.1)
         self.assertEqual(status['wall_mode'],'clearance_speed_and_lateral_damping')
         self.assertGreater(action[0],0.);self.assertLess(action[0]*.55,.55)
+
+    def test_parallel_wall_keeps_nominal_speed_without_false_predictive_brake(self):
+        # A long surface beside the route, including clearance below the old
+        # .45 m predictive threshold: future clearance stays constant.
+        for clearance in (.4,.8):
+            for yaw in (0.,.9):
+                with self.subTest(clearance=clearance,yaw=yaw):
+                    obstacle=SimpleNamespace(x=0.,y=clearance+.2,half_x=10.,half_y=.2)
+                    action,status=self._teacher(velocity=.4,yaw=yaw,obstacle=obstacle)
+                    self.assertEqual(status['wall_mode'],'clearance_speed_and_lateral_damping')
+                    world=repair.heading_to_world(action[:2]*.55,yaw)
+                    np.testing.assert_allclose(world,[.55,0.],atol=1e-6)
 
     @staticmethod
     def fixture():
