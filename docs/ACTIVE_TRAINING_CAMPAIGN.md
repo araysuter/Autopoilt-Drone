@@ -1,5 +1,44 @@
 # Active simulator navigation campaign
 
+## Targeted recovery restart and asynchronous evaluation (2026-11-10)
+
+Latest authorization supersedes the older continuation below: stop the old
+learner after a saved epoch, add targeted finish and wall recoveries, restart
+from the verified highest-index checkpoint, and evaluate immutable snapshots
+every five epochs while learning continues. The old turn/finish branch was
+stopped cleanly at NAS-verified epoch41; its selected best remains epoch5,
+SHA b4c3840e7500985bb25192a425f9359c1c0d62ed967b674817cb81c15a3ff0ac,
+index60.25 on the consumed full60 development suite.
+
+Read RECOVERY96_TARGETED_ASYNC_TRAINING_2026-11-10.md and
+RECOVERY96_WALL_REPAIR_2026-11-10.md. Execution source is pinned at
+f5a351755b40d2b79c2d27d63eeece13c6af622d. The current runtime handoff is
+.runtime/recovery96-targeted-001/handoff.json. Inspect that handoff and actual
+Studio processes/status before launching, resuming or reporting completion.
+Do not restart an already running learner or change its pinned source.
+
+Qualified finish corpus is stoprepair-001; wall corpus is wallrepair-002,
+schema recovery96-fullhistory-scripted-wall-repair-v2. Old wall001/prototypes
+are archived failed/provisional experiments, never training inputs. All original
+160 training flights are retained; add20 finish and20 wall flights, with
+separate validation cohorts and strictly disjoint fresh layouts. Each manifest
+must be fully qualified and NAS-verified before launch. Private HF backup is
+asynchronous and does not gate compute.
+
+New run is targeted-001/learner, bounded by50 epochs or28800 cumulative seconds.
+It is an exact best5 model/AdamW/RNG fork with an explicit quarter-LR new recipe,
+not an exact continuation of the old data recipe. MPS remains mandatory.
+A source-matched real MPS concurrency probe passed with finite equivalent
+weights, zero new swap and separate simulator evaluation. Its tiny work sample
+showed39.94s serial versus38.59s concurrent; this is not a broad speed guarantee.
+
+Every epoch gets a verified immutable NAS checkpoint; one independent evaluator
+consumes every fifth snapshot, with at most two outstanding requests. Current
+training epoch and evaluating epoch are displayed separately. Only complete
+hash-verified full60 results can replace the parent. Strong repeated regression,
+swap, worker failure or a wall-budget limit stops for review. Queued/partial
+scores are not completed results. No app automation has been re-enabled.
+
 ## Targeted CPU example preparation during continuation (2026-11-10)
 
 The user requested failure-local data improvements while the current learner
