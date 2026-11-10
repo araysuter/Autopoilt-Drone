@@ -21,7 +21,7 @@ from .recovery96_collection import (MODEL_CONTRACT,SHAPES as BASE_SHAPES,DTYPES 
 from .recovery96_env import RecoveryExpert
 from .velocity_control import world_to_heading,heading_to_world,normalized_velocity_action,segment_aabb_clearance
 
-SCHEMA='recovery96-fullhistory-scripted-wall-repair-v2'
+SCHEMA='recovery96-fullhistory-scripted-wall-repair-v3'
 SCENARIO='full-route-wall-drift-repair'
 TEACHER='closing-clearance-and-momentum-aware-recovery-expert-v2'
 SCRIPTED='registered_toward_obstacle_velocity_pulse'
@@ -116,7 +116,9 @@ def coverage(raw):
     return dict(far_active_braking_frames=int((far&braking).sum()),
                 far_slow_target_frames=int((far&slow).sum()),
                 executed_repair_braking_frames=int((far&braking&repair).sum()),
-                executed_repair_slow_frames=int((far&slow&repair).sum()))
+                executed_repair_slow_frames=int((far&slow&repair).sum()),
+                scripted_correction_frames=int((raw['behavior_scripted']&
+                    (np.linalg.norm(raw['actions']-raw['executed_actions'],axis=1)>.15)).sum()))
 
 
 def collect_episode(env,expert,deadline,clock=time.monotonic):
@@ -168,7 +170,7 @@ def collect_episode(env,expert,deadline,clock=time.monotonic):
                  and info.get('distance',math.inf)<.22 and info.get('horizontal_speed',math.inf)<.08
                  and info.get('goal_hold_steps',0)>=20)
     eligible=bool(success and len(events)==2 and 4<=pulse<=MAX_PULSE_STEPS and repair>=20
-                  and counts['executed_repair_slow_frames']>=5)
+                  and counts['scripted_correction_frames']>=4)
     outcome={k:_json_value(info.get(k)) for k in ('success','collision','out_of_bounds','altitude_violation','distance','horizontal_speed','goal_hold_steps')}
     outcome.update(eligible_for_training=eligible,terminated=bool(terminated),truncated=bool(truncated),
                    wall_budget_reached=wall,error=error,frames=n,scripted_pulse_steps=pulse,
@@ -209,7 +211,7 @@ def check_episode(root,row,require_eligible=False):
             or o.get('full_history_from_launch') is not True or o.get('frames')!=n or o.get('student_steps')!=0
             or o.get('scripted_pulse_steps')!=len(indices) or o.get('expert_repair_steps')!=sum(l['phase']=='repair' for l in labels)
             or o.get('expert_repair_steps',0)<20 or any(o.get(k)!=v for k,v in counts.items())
-            or counts['executed_repair_slow_frames']<5
+            or counts['scripted_correction_frames']<4
             or any(o.get(k) for k in ('collision','out_of_bounds','altitude_violation','truncated','error','wall_budget_reached'))
             or any(not isinstance(o.get(k),(int,float)) or not math.isfinite(o[k]) or o[k]<0 for k in ('distance','horizontal_speed','goal_hold_steps'))
             or o['distance']>=.22 or o['horizontal_speed']>=.08 or o['goal_hold_steps']<20):
@@ -283,7 +285,8 @@ def collect(output,split,wall_seconds=3600,max_episodes=None,resume=False):
              goal_hold_steps=0,eligible_for_training=False,terminated=False,truncated=False,wall_budget_reached=time.monotonic()>=deadline,
              error=f'{type(exc).__name__}: {exc}',frames=0,scripted_pulse_steps=0,student_steps=0,expert_repair_steps=0,
              full_history_from_launch=True,far_active_braking_frames=0,far_slow_target_frames=0,
-             executed_repair_braking_frames=0,executed_repair_slow_frames=0,incomplete_buffers_unavailable=True)
+             executed_repair_braking_frames=0,executed_repair_slow_frames=0,scripted_correction_frames=0,
+             incomplete_buffers_unavailable=True)
         finally:
             if env is not None:env.close()
         row=_write_episode(output,item,raw,labels,events,outcome)
@@ -298,12 +301,14 @@ def collect(output,split,wall_seconds=3600,max_episodes=None,resume=False):
     done=len(value['episodes'])==len(cases)
     brake_frames=sum(r['outcome']['executed_repair_braking_frames'] for r in value['episodes'])
     brake_flights=sum(r['outcome']['executed_repair_braking_frames']>0 for r in value['episodes'])
-    corpus_qualified=brake_frames>=20 and brake_flights>=5
+    slow_frames=sum(r['outcome']['executed_repair_slow_frames'] for r in value['episodes'])
+    corpus_qualified=brake_frames>=20 and brake_flights>=5 and slow_frames>=100
     value.update(status=('complete' if corpus_qualified else 'needs_review') if done else 'bounded_partial',
         eligible_for_training=done and corpus_qualified and all(r['eligible_for_training'] for r in value['episodes']),
         executed_repair_braking_frames=brake_frames,executed_repair_braking_flights=brake_flights,
-        executed_repair_slow_frames=sum(r['outcome']['executed_repair_slow_frames'] for r in value['episodes']),
-        corpus_qualification=dict(minimum_braking_frames=20,minimum_braking_flights=5,minimum_slow_repair_frames_per_flight=5))
+        executed_repair_slow_frames=slow_frames,
+        corpus_qualification=dict(minimum_braking_frames=20,minimum_braking_flights=5,
+            minimum_slow_repair_frames=100,minimum_scripted_correction_frames_per_flight=4))
     save_manifest(output,value);return value
 
 

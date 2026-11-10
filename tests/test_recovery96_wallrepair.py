@@ -101,12 +101,24 @@ class Tests(unittest.TestCase):
                 row=repair._write_episode(root,repair.flight_plan('train')[0],raw,labels,events,outcome)
                 with self.assertRaises(ValueError):repair.check_episode(root,row,True)
 
-    def test_scripted_brake_only_payload_cannot_qualify(self):
+    def test_corrective_pulse_can_qualify_without_perflight_braking(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);raw,labels,events,outcome=self.fixture()
             raw['actions'][44:,0]=.7;raw['executed_actions'][44:,0]=.7
             for i in range(44,len(labels)):labels[i]['requested_behavior_action']=raw['executed_actions'][i].tolist()
             outcome.update(repair.coverage(raw))
+            self.assertEqual(outcome['executed_repair_braking_frames'],0)
+            self.assertEqual(outcome['executed_repair_slow_frames'],0)
+            row=repair._write_episode(root,repair.flight_plan('train')[0],raw,labels,events,outcome)
+            self.assertEqual(repair.check_episode(root,row,True),len(raw['actions']))
+
+    def test_no_corrective_labels_during_scripted_pulse_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);raw,labels,events,outcome=self.fixture()
+            raw['actions'][40:44]=raw['executed_actions'][40:44]
+            outcome.update(repair.coverage(raw))
+            self.assertEqual(outcome['scripted_correction_frames'],0)
+            self.assertGreater(outcome['executed_repair_braking_frames'],0)
             row=repair._write_episode(root,repair.flight_plan('train')[0],raw,labels,events,outcome)
             with self.assertRaises(ValueError):repair.check_episode(root,row,True)
 
