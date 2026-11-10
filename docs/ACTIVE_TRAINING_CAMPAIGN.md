@@ -12,8 +12,11 @@ RECOVERY96_ACCURACY_SWEEP_2026-11-09.md. Four five-epoch stateful forks share th
 parent and common validation. Use effectiveB2/micro1/T128 to fix peak activation
 memory without a throughput sweep. New full-history DAgger layouts are training
 and validation only; existing development and final namespaces remain protected.
-Review completed actual-flight comparisons before selecting a50epoch continuation
-(pilot5plus45). Actual processes, pinned checkouts and private runtime handoff
+Review completed actual-flight comparisons using the registered evidence gates
+before selecting a50epoch continuation (pilot5plus45). A separately pinned bounded
+supervisor may perform that reproducible review and exact continuation within the
+original campaign deadline; no qualifying arm means no automatic longer run.
+Actual processes, pinned checkouts and private runtime handoff
 remain authoritative. Never duplicate a live collector or learner.
 
 ## Authorized all20-family recovery v2 learner (2026-11-09)

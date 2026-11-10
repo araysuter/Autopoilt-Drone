@@ -41,9 +41,14 @@ is a new hypothesis.
 
 Continuation selection considers the unchanged original parent too. A clear
 candidate improves the registered index, reaches at least6/20 full routes,
-preserves40/40 recovery and has at most9baseline collisions. Review completed
-pilot evidence before continuing the selected arm toward50additional epochs
-(the selected five-epoch pilot counts toward that target). If every candidate
+preserves40/40 recovery and has at most9baseline collisions. A separately pinned,
+bounded supervisor reviews all four completed pilots against these registered
+criteria before continuing a selected arm toward50additional epochs (the selected
+five-epoch pilot counts toward that target). It rechecks source and checkpoint
+identity, local/NAS hashes, finite metrics, zero new swap and complete full60
+results. Rank eligible arms by index, then fewer baseline collisions, then fixed
+arm order. Record and mirror the complete decision before launching an exact
+within-arm resume under the original campaign deadline. If every candidate
 regresses, preserve the parent and diagnose instead of automatically choosing
 the least-bad new weights. This small fixed development set is screening evidence,
 not a generalization guarantee; reserve fresh confirmation for a stable candidate.
@@ -68,3 +73,20 @@ This correction reduces peak activation memory; it is not a throughput sweep.
 Serialize all GPU workloads on Studio MPS. Keep active source pinned, large data
 in excluded local storage, complete datasets/checkpoints on mounted NAS, and
 selective private HF publications within100GB. Uploads do not gate compute.
+
+## Qualified data and launch evidence
+
+The new corpus contains20training flights /16,785frames and20validation flights /
+16,404frames. All40 complete expert-assisted stopped-goal qualification. Total
+33,189new paired samples supplement the unchanged base corpus; each arm uses its
+registered subset and the same common validation pool. Complete NAS file hashes
+and private Hugging Face payload readback hashes passed. The HF supplement uses
+an immutable version and a distinct current pointer, without duplicating the base
+archives. Publication completed without stopping the learner.
+
+The implementation passed51focused CPU tests on Studio. A real MPS file-resume
+and accumulated-update probe passed with stable approximately7GB driver memory
+over three short evaluation/training cycles, with no new swap. This is a short
+mechanical qualification, not a guarantee of full-run memory stability or improved
+navigation. The initial control pilot started on Studio MPS; actual flight results
+remain pending and must not be inferred from command loss.
