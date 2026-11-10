@@ -34,6 +34,8 @@ def main():
     require(teacher['source_hashes']['recovery96_evaluation.py'] == raw['evaluation_source_sha256'],
             'Evaluation source mismatch')
     for name, fingerprint in teacher['source_hashes'].items():
+        if name == 'recovery96_evaluation.py':
+            continue
         require(raw['source_hashes'][name] == fingerprint, f'Source differs: {name}')
     learned = [r for r in raw['flights'] if r['scenario'] == 'baseline']
     refs = teacher['flights']
@@ -63,7 +65,8 @@ def main():
     import numpy as np
     plt.rcParams.update({'font.size': 9, 'axes.spines.top': False,
                          'axes.spines.right': False, 'figure.facecolor': 'white'})
-    fig, axes = plt.subplots(5, 4, figsize=(17, 18), layout='constrained')
+    fig, axes = plt.subplots(5, 4, figsize=(17, 18))
+    fig.subplots_adjust(left=.04, right=.99, top=.93, bottom=.11, hspace=.34, wspace=.2)
     colors = {'success': '#198574', 'collision': '#d64a45', 'timeout': '#d59c24',
               'exit': '#9e5db2', 'invalid': '#555555', 'wall-budget': '#555555'}
     short = {'success': 'S', 'collision': 'C', 'timeout': 'T', 'exit': 'E',
@@ -107,10 +110,10 @@ def main():
                Line2D([0], [0], color='#526a90', lw=2, ls='--', alpha=.52,
                       label='Privileged teacher (dashed/faded)'),
                Line2D([0], [0], color='#198574', marker='*', ls='', label='Goal')]
-    fig.legend(handles=handles, loc='outside lower center', ncol=3, frameon=False)
+    fig.legend(handles=handles, loc='lower center', bbox_to_anchor=(.5, .004), ncol=3, frameon=False)
     fig.supxlabel('Position in metres · same 20 consumed DEVELOPMENT baseline scenes · simulator only\n'
                   'Grey = obstacle footprint. Teacher uses privileged geometry; learned policy receives no teacher route.\n'
-                  'S = success; C = collision; T = timeout; E = exit. This plate is not an untouched generalization test.', fontsize=10)
+                  'S = success; C = collision; T = timeout; E = exit. This plate is not an untouched generalization test.', fontsize=10, y=.045)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(args.output, dpi=170, bbox_inches='tight')
     plt.close(fig)
