@@ -54,6 +54,7 @@ def validate(args):
     plot = args.route_manifest.parent / manifest['plot_file']
     require(plot.resolve().parent == args.route_manifest.parent.resolve(),
             'Plot must be alongside its manifest')
+    require(plot.name == f'routes-epoch-{epoch:03d}.png', 'Use the canonical route PNG filename')
     require(plot.suffix.lower() == '.png' and plot.read_bytes()[:8] == b'\x89PNG\r\n\x1a\n',
             'Route plate must be PNG')
     require(sha256(plot) == manifest.get('plot_sha256'), 'Route plate SHA256 mismatch')
@@ -68,6 +69,8 @@ def validate(args):
             'Matching dashed/faded privileged expert reference required')
     require(manifest.get('learned_style') == 'solid', 'Learned route must be solid')
     teacher_path = args.route_manifest.parent / teacher['file']
+    require(teacher_path.name == f'teacher-reference-epoch-{epoch:03d}.json',
+            'Use the canonical teacher reference filename')
     require(teacher_path.resolve().parent == args.route_manifest.parent.resolve(),
             'Teacher reference must be alongside its manifest')
     require(sha256(teacher_path) == teacher.get('sha256'), 'Teacher reference SHA256 mismatch')
