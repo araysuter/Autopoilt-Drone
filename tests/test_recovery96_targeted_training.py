@@ -42,7 +42,7 @@ def test_new_recipe_schedule_exact_resume_and_source_data_identity():
     new=TinyPolicy();newopt=base.optimizer_for(new)
     target.restore_checkpoint(saved,new,newopt,ident,mps=False)
     assert [group['lr'] for group in newopt.param_groups]==[2.5e-6,7.5e-5]
-    assert target.lr_factor(50)==pytest.approx(.1)
+    assert target.lr_factor(20)==pytest.approx(.1)
     with pytest.raises(ValueError):target.restore_checkpoint(saved,new,newopt,{**ident,'manifests':{'new':'different'}},mps=False)
     bad=copy.deepcopy(saved);bad['optimizer']['param_groups'][0]['lr']*=2
     with pytest.raises(ValueError):target.restore_checkpoint(bad,new,newopt,ident,mps=False)
