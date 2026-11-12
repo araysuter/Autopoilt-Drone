@@ -22,11 +22,11 @@ from .levit_training import atomic_json, digest, swapouts
 from .velocity_training import capture_checkpoint, strict_mps, verified_nas_path, mirror_file
 from .recovery96_async_evaluation import EvaluatorQueue, enqueue, verified_result, json_hash
 
-TRAINER_CONTRACT = 'recovery96-targeted-stateful-best5-finish-wall-async50-v1'
+TRAINER_CONTRACT = 'recovery96-policy-repair-stateful-best5-async20-v1'
 PARENT_SHA256 = 'b4c3840e7500985bb25192a425f9359c1c0d62ed967b674817cb81c15a3ff0ac'
 PARENT_SCORE = .6025
 SOURCE_FILES = tuple(sorted(set(sweep.SOURCE_FILES + DATA_SOURCE_FILES + ('recovery96_targeted_training.py',
-    'recovery96_async_evaluation.py', 'recovery96_stoprepair.py', 'recovery96_wallrepair.py'))))
+    'recovery96_async_evaluation.py', 'recovery96_stoprepair.py', 'recovery96_wallrepair.py', 'recovery96_policy_data.py', 'recovery96_policy_repair.py'))))
 REPAIR_MODULES = {'finish': 'recovery96_stoprepair', 'wall': 'recovery96_wallrepair'}
 
 
@@ -86,9 +86,9 @@ def regression_review(summaries):
 
 
 def lr_factor(epoch):
-    if type(epoch) is not int or not 1 <= epoch <= 50:
-        raise ValueError('Targeted epochs must be 1..50')
-    return 1. if epoch <= 5 else .1+.9*(1+math.cos(math.pi*(epoch-5)/45))/2
+    if type(epoch) is not int or not 1 <= epoch <= 20:
+        raise ValueError('Targeted epochs must be 1..20')
+    return 1. if epoch <= 5 else .1+.9*(1+math.cos(math.pi*(epoch-5)/15))/2
 
 
 def set_epoch_lr(optimizer, identity, epoch):
@@ -98,7 +98,7 @@ def set_epoch_lr(optimizer, identity, epoch):
 
 
 def schedule(epoch):
-    return dict(kind='best5-lr-scale-flat5-cosine-point1-at50', total_epochs=50, last_epoch=epoch)
+    return dict(kind='best5-lr-scale-flat5-cosine-point1-at20', total_epochs=20, last_epoch=epoch)
 
 
 def checkpoint(model, optimizer, identity, epoch, wall, *, mps=True):
@@ -110,7 +110,7 @@ def checkpoint(model, optimizer, identity, epoch, wall, *, mps=True):
 def restore_checkpoint(saved, model, optimizer, identity, *, mps=True):
     rates = sweep.validate_learning_state(saved, model, identity=identity)
     epoch = saved.get('epoch'); wall = saved.get('cumulative_wall_seconds')
-    if (type(epoch) is not int or not 1 <= epoch <= 50 or saved.get('schedule') != schedule(epoch)
+    if (type(epoch) is not int or not 1 <= epoch <= 20 or saved.get('schedule') != schedule(epoch)
             or saved.get('parameter_order') != sweep.parameter_order(model)
             or not isinstance(wall, (int, float)) or not math.isfinite(wall) or wall < 0):
         raise ValueError('Targeted checkpoint schedule/counters/order differ')
@@ -188,7 +188,10 @@ def load_episode(record, guard=lambda: None):
     guard()
     if digest(record['path']) != record['sha256']: raise ValueError('Episode payload changed before full-history read')
     with np.load(record['path'], allow_pickle=False) as archive: raw = {key: archive[key].copy() for key in archive.files}
-    if record['corpus'] in REPAIR_MODULES:
+    if record['corpus']=='policy':
+        from .recovery96_policy_repair import validate
+        validate(raw,record['takeover_step'])
+    elif record['corpus'] in REPAIR_MODULES:
         importlib.import_module('.'+REPAIR_MODULES[record['corpus']], __package__).validate_arrays(raw)
     elif record['corpus'] == 'hard':
         from .recovery96_hardcases import validate_episode_arrays
@@ -233,14 +236,15 @@ def resume_preflight(model, optimizer, episodes, path, identity, *, guard=lambda
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ('data','hard-data','finish-data','wall-data','parent','output','nas'): parser.add_argument('--'+name,type=Path,required=True)
+    parser.add_argument('--policy-data',type=Path,required=True)
     parser.add_argument('--parent-sha256', required=True); parser.add_argument('--parent-evaluation',type=Path,required=True); parser.add_argument('--concurrency-qualification',type=Path,required=True); parser.add_argument('--resume',type=Path)
-    parser.add_argument('--epochs',type=int,default=50); parser.add_argument('--wall-seconds',type=float,default=28800.)
+    parser.add_argument('--epochs',type=int,default=20); parser.add_argument('--wall-seconds',type=float,default=28800.)
     parser.add_argument('--lr-scale',type=float,choices=(1.,.25),default=.25)
     parser.add_argument('--seed',type=int,default=20261110)
     parser.add_argument('--max-pending-evaluations',type=int,choices=(1,2),default=2)
     args=parser.parse_args(argv)
     if args.parent_sha256 != PARENT_SHA256 or digest(args.parent) != PARENT_SHA256: raise ValueError('Exact selected best5 parent SHA required')
-    if not 1 <= args.epochs <= 50 or not math.isfinite(args.wall_seconds) or not 1 <= args.wall_seconds <= 28800: raise ValueError('Bounded fifty epoch/eight hour cap required')
+    if not 1 <= args.epochs <= 20 or not math.isfinite(args.wall_seconds) or not 1 <= args.wall_seconds <= 28800: raise ValueError('Bounded twenty epoch/eight hour cap required')
     strict_mps(); torch.mps.set_per_process_memory_fraction(.35); torch.set_num_threads(4)
     args.nas=verified_nas_path(args.nas); args.output=args.output.resolve()
     if args.output.is_relative_to(Path('/Volumes')): raise ValueError('Active work must remain local')
@@ -270,7 +274,11 @@ def main(argv=None):
     try:
         status(stage='preparing')
         cohorts,manifest_hashes,roots=dataset_records(args.data,args.hard_data,args.finish_data,args.wall_data,guard)
-        train_records=sum((cohorts[name+'_train'] for name in ('base','finish','wall')),[])
+        from .recovery96_policy_data import records as policy_records
+        seen={r['seed'] for rows in cohorts.values() for r in rows}
+        cohorts['policy_train']=policy_records(args.policy_data/'manifest.json',seen,guard)
+        manifest_hashes['policy_train']=digest(args.policy_data/'manifest.json')
+        train_records=sum((cohorts[name+'_train'] for name in ('base','finish','wall')),[])+cohorts['policy_train']
         ram=base.cache_plan({'train':train_records},20.)
         ram['estimated_bytes']+=sum(row['frames'] for row in train_records)*4
         if ram['estimated_bytes']>20*2**30: raise RuntimeError('Training cache exceeds twenty GiB')
@@ -278,6 +286,9 @@ def main(argv=None):
                    cohorts={name:dict(flights=len(rows),frames=sum(row['frames'] for row in rows)) for name,rows in cohorts.items()})
         atomic_json(args.output/'ram-plan.json',ram)
         cache=[load_episode(row,guard) for row in train_records]
+        # Four exposures share the same immutable CPU tensors: ~12% of training frames.
+        policy_cache=[row for row in cache if row['corpus']=='policy']
+        training_cache=cache+policy_cache*3
         sources=source_identity()
         validate_concurrency_qualification(args.concurrency_qualification,sources)
         from .recovery96_evaluation import summary as flight_summary
@@ -295,13 +306,13 @@ def main(argv=None):
             dataset_source_hashes=dataset_sources(),manifests=manifest_hashes,parent_checkpoint_sha256=PARENT_SHA256,
             parent_evaluation_sha256=digest(args.parent_evaluation),concurrency_qualification_sha256=digest(args.concurrency_qualification),
             data_student_sha256=DATA_STUDENT_SHA256,lr_scale=args.lr_scale,seed=args.seed,batch_size=2,microbatch_size=1,chunk_size=128,
-            total_epochs=50,evaluation_every=5,evaluation_suite='full60',sensor_profile='low-drift',
+            total_epochs=20,evaluation_every=5,evaluation_suite='full60',sensor_profile='low-drift',
             exposure={name:[dict(episode_id=row['episode_id'],sha256=row['sha256'],frames=row['frames'],corpus=row['corpus'],seed=row['seed']) for row in rows] for name,rows in cohorts.items()},
             recipe=dict(all_weights_trainable=True,batchnorm_running_statistics='frozen',optimizer='AdamW',clip_norm=1.,
-                train_order='each qualified full-history flight once, length-bucket shuffled logical B2',
-                train_weight='preserved turn_finish frame weights; additive finish20/wall20; no hard replacement',
+                train_order='original 200 flights once plus each of 3 actual-policy repairs four times; full-history length-bucket shuffled B2',
+                train_weight='preserved turn_finish weights; policy repair 4x replay; original successful corpus retained',
                 validation='separate unweighted base80,hard20,finish20,wall20; streamed complete flights',
-                schedule='selected parent LR times explicit scale flat5 then cosine to point1 at50',
+                schedule='selected parent LR times explicit scale flat5 then cosine to point1 at20',
                 regression_stop='two consecutive complete5epoch blocks score<parent-.10 normalized and navigation<=5/20',
                 async_evaluation=dict(max_workers=1,max_pending=args.max_pending_evaluations,overall_budget_includes_final_drain=True)))
         model=RecoveryPolicy().to('mps');optimizer=base.optimizer_for(model)
@@ -326,7 +337,7 @@ def main(argv=None):
             if source_identity()!=sources: raise RuntimeError('Pinned targeted source changed')
             for key,checksum in manifest_hashes.items():
                 kind,split=key.rsplit('_',1)
-                if digest(roots[kind]/split/'manifest.json')!=checksum: raise RuntimeError('Immutable corpus manifest changed')
+                if digest(args.policy_data/'manifest.json' if kind=='policy' else roots[kind]/split/'manifest.json')!=checksum: raise RuntimeError('Immutable corpus manifest changed')
         evaluated={}
         def collect_results():
             for request,state in queue.inventory():
@@ -349,11 +360,11 @@ def main(argv=None):
         mirror_file(reference_path,args.nas)
         best=args.output/'best-flight.json'
         if not best.exists(): atomic_json(best,parent_reference)
-        preflight=resume_preflight(model,optimizer,cache[:2],args.output/'resume-preflight.pt',identity,guard=guard)
+        preflight=resume_preflight(model,optimizer,[cache[0],policy_cache[0]],args.output/'resume-preflight.pt',identity,guard=guard)
         preflight_path=args.output/f'preflight-{epoch_done:03d}-{time.time_ns()}.json';atomic_json(preflight_path,preflight);mirror_file(preflight_path,args.nas)
         for epoch in range(epoch_done+1,args.epochs+1):
             audit();collect_results();set_epoch_lr(optimizer,identity,epoch);metrics={};model.train()
-            order=base.length_bucket_order(cache,2,args.seed+epoch);totals=base.empty_totals();split_started=time.monotonic()
+            order=base.length_bucket_order(training_cache,2,args.seed+epoch);totals=base.empty_totals();split_started=time.monotonic()
             for offset in range(0,len(order),2):
                 value=base.train_batch(model,optimizer,order[offset:offset+2],chunk_size=128,training=True,microbatch_size=1,loss_weight_key='sweep_weight',guard=guard)
                 for key in totals:totals[key]+=value[key]
