@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 
 import numpy as np
 import torch
@@ -42,17 +43,66 @@ def load_episode(record):
             (('images', frames), ('state', states), ('maps', maps), ('actions', actions))}
 
 
+def verify_replay_qa(record):
+    """Cross-check mapper evidence without sending diagnostic pose to the learner."""
+    from .catalog_collection import tracking_quality
+
+    with np.load(record['path'], allow_pickle=False) as data:
+        stamps = data['timestamps']
+        statuses = data['slam_status'].tolist()
+        packed = data['slam_frame_jpeg_bytes']
+        offsets = data['slam_frame_jpeg_offsets']
+    n = record['n']
+    tracked = np.asarray(statuses) == 'tracked'
+    with np.load(record['qa_path'], allow_pickle=False) as qa:
+        measures = qa['slam_metrics']
+        pose, rotation = qa['slam_camera_position'], qa['slam_camera_rotation']
+        lineage, cadence = qa['slam_map_lineage'], qa['slam_live_cadence_ms']
+        if not np.array_equal(qa['timestamps'], stamps):
+            raise ValueError('Replay QA timestamps differ from policy inputs')
+    if (packed.ndim != 1 or packed.dtype != np.uint8 or offsets.shape != (n + 1,)
+            or offsets.dtype != np.int64 or offsets[0] != 0 or offsets[-1] != len(packed)
+            or np.any(np.diff(offsets) <= 0) or signature(record['path']) != record['signature'] or signature(record['qa_path']) != record['qa_signature']
+            or measures.shape != (n, 3) or not np.isfinite(measures).all() or np.any(measures < 0)
+            or pose.shape != (n, 3) or rotation.shape != (n, 3, 3)
+            or not np.isfinite(pose[tracked]).all() or not np.isfinite(rotation[tracked]).all()
+            or not np.isnan(pose[~tracked]).all() or not np.isnan(rotation[~tracked]).all()
+            or lineage.shape != (n,) or lineage.dtype != np.int32 or np.any(lineage[~tracked] != -1)
+            or np.any(lineage[tracked] < 0) or np.any(np.diff(lineage[tracked]) < 0)
+            or cadence.shape != (n, 2) or cadence.dtype != np.float64 or not np.isfinite(cadence).all()
+            or np.any(cadence[:, 1] < cadence[:, 0])):
+        raise ValueError(f'Invalid causal replay QA: {record["route_id"]}')
+    expected_ms = 1000 / 20
+    elapsed = stamps[-1] + cadence[-1, 1] / 1000
+    receipt = record['cadence']
+    if (elapsed <= 0 or receipt['target_fps'] != 20
+            or not np.isclose(receipt['wall_elapsed_s'], elapsed) or not np.isclose(receipt['achieved_fps'], n / elapsed)
+            or receipt['deadline_misses'] != int(np.count_nonzero(cadence[:, 1] > expected_ms))
+            or not np.allclose(receipt['submission_lag_ms_p50_p95'], np.percentile(cadence[:, 0], [50, 95]))
+            or not np.allclose(receipt['completion_lag_ms_p50_p95'], np.percentile(cadence[:, 1], [50, 95]))):
+        raise ValueError(f'Replay cadence receipt differs: {record["route_id"]}')
+    quality, reason = tracking_quality(statuses, measures, record['path_length_m'], record['scenario'], n)
+    if (any(record.get(key) != value for key, value in quality.items() if key != 'slam_latency_ms_p50_p95')
+            or not np.allclose(record['slam_latency_ms_p50_p95'], quality['slam_latency_ms_p50_p95'])
+            or record['tracking_failure'] != reason or record['tracking_degraded'] is not (reason is not None)):
+        raise ValueError(f'Replay tracking evidence differs: {record["route_id"]}')
+    return int(np.count_nonzero(np.diff(lineage[tracked])))
+
+
 def signature(path):
     stat = path.stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def manifest_records(path, split, routes, catalog_hash, stella, camera, guard):
+def manifest_records(path, split, routes, catalog_hash, stella, camera, mapper_config, guard):
     from .catalog_collection import STATE_FIELDS, TRACKING_GATE, plan_record
+    from .catalog_replay import REPLAY_VERSION, coverage
     manifest = json.loads(path.read_text())
     if (split not in ('train', 'validation', 'development') or manifest.get('schema') != DATA_CONTRACT
             or manifest.get('split') != split or manifest.get('catalog_sha256') != catalog_hash
             or manifest.get('status') != 'complete' or manifest.get('physics_only') is not False
+            or manifest.get('capture_only') is not False or manifest.get('replay_realtime') is not True
+            or manifest.get('replay_version') != REPLAY_VERSION or manifest.get('mapper_config') != mapper_config
             or manifest.get('stella') != stella or manifest.get('camera') != camera
             or manifest.get('state_fields') != list(STATE_FIELDS) or manifest.get('tracking_gate') != TRACKING_GATE):
         raise ValueError(f'Wrong data contract, split, or catalogue: {path}')
@@ -62,7 +112,7 @@ def manifest_records(path, split, routes, catalog_hash, stella, camera, guard):
     expected = {row['route_id']: row for row in plan}
     source_hashes = manifest.get('source_hashes', {})
     module_dir = Path(__file__).parent
-    names = ('catalog_collection.py', 'planner_sim.py', 'attitude_sim.py', 'velocity_control.py',
+    names = ('catalog_collection.py', 'catalog_replay.py', 'planner_sim.py', 'attitude_sim.py', 'velocity_control.py',
              'sim.py', 'scene_suite.py', 'scenes.py', 'visual_slam.py')
     if any(source_hashes.get(name) != digest(module_dir / name) for name in names):
         raise ValueError(f'Collection source hashes differ: {path}')
@@ -83,27 +133,29 @@ def manifest_records(path, split, routes, catalog_hash, stella, camera, guard):
         tracked = row['tracked_frames']
         if type(n) is not int or not 1 <= n <= manifest['max_steps'] <= 3000:
             raise ValueError(f'Invalid flight length: {row["route_id"]}')
-        if (type(tracked) is not int or not 0 <= tracked <= n or row['tracked_fraction'] != tracked / n
+        if (row.get('physics_qualified') is not True or type(tracked) is not int
+                or not 0 <= tracked <= n or row['tracked_fraction'] != tracked / n
                 or row.get('collision') is not False or row.get('out_of_bounds') is not False
                 or row.get('truncated') is not False or not row['goal_distance_m'] < row['goal_radius_m']
-                or not row['physics_clearance_m'] >= row['required_clearance_m']):
+                or not row['physics_clearance_m'] >= row['required_clearance_m']
+                or not .5 <= min(row['altitude_range_m']) <= max(row['altitude_range_m']) <= 1.5):
             raise ValueError(f'Flight quality differs: {row["route_id"]}')
-        qualified = (tracked >= TRACKING_GATE['min_tracked_frames']
-                     and row['tracked_fraction'] >= TRACKING_GATE['min_tracked_fraction']
-                     and row['longest_consecutive_tracking_loss_s'] <= TRACKING_GATE['max_consecutive_loss_s_after_initialization'])
-        cold_gate = TRACKING_GATE['short_cold_start']
-        cold = (not qualified and row['scenario'] in cold_gate['scenarios']
-                and 0 < row['path_length_m'] <= cold_gate['max_path_length_m']
-                and n <= cold_gate['max_controls'])
-        if not (qualified or cold) or row.get('slam_qualified') is not qualified or row.get('cold_start_sample') is not cold:
-            raise ValueError(f'Stella tracking qualification differs: {row["route_id"]}')
+        capture = row['raw_capture']
+        hashes = (capture.get('manifest_sha256'), capture.get('data_sha256'), capture.get('qa_sha256'))
+        if not all(isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) for value in hashes):
+            raise ValueError(f'Missing raw capture lineage: {row["route_id"]}')
         source = (root / row['directory'] / 'data.npz').resolve()
-        if row['directory'] != row['route_id'] or not source.is_relative_to(root):
-            raise ValueError(f'Invalid flight path or length: {row["route_id"]}')
-        before = signature(source)
-        if digest(source) != row['sha256'] or signature(source) != before:
-            raise ValueError(f'Flight file hash differs: {source}')
-        records.append({**row, 'path': source, 'signature': before})
+        qa = (root / row['directory'] / 'qa.npz').resolve()
+        if row['directory'] != row['route_id'] or not source.is_relative_to(root) or not qa.is_relative_to(root):
+            raise ValueError(f'Invalid flight or QA path: {row["route_id"]}')
+        before, qa_before = signature(source), signature(qa)
+        if (digest(source) != row['sha256'] or digest(qa) != row['qa_sha256']
+                or signature(source) != before or signature(qa) != qa_before):
+            raise ValueError(f'Flight or replay QA checksum differs: {source}')
+        records.append({**row, 'path': source, 'signature': before, 'qa_path': qa, 'qa_signature': qa_before})
     if not records or len({record['path'] for record in records}) != len(records):
         raise ValueError(f'Missing flight arrays or shared paths: {path}')
-    return records
+    measured = coverage(accepted)
+    if manifest.get('coverage') != measured:
+        raise ValueError(f'Replay tracking coverage differs: {path}')
+    return records, measured

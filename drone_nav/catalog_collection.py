@@ -445,7 +445,31 @@ class RouteDeadline(Exception):
     """Pause without classifying an unfinished route as a flight failure."""
 
 
-def fly_route(env, route, bridge, vocabulary, *, physics_only, deadline):
+def tracking_quality(status_rows, slam_metrics, path_length, scenario, n):
+    tracked = sum(status == 'tracked' for status in status_rows)
+    first_tracked = status_rows.index('tracked') if tracked else None
+    lost_run = longest_loss = 0
+    for status in status_rows[first_tracked:] if first_tracked is not None else []:
+        lost_run = 0 if status == 'tracked' else lost_run+1
+        longest_loss = max(longest_loss, lost_run)
+    tracked_fraction = tracked/len(status_rows) if status_rows else None
+    latency = np.percentile(np.asarray(slam_metrics)[:, 2], [50, 95]).tolist() if len(slam_metrics) else None
+    qualified = (tracked >= TRACKING_GATE['min_tracked_frames']
+                 and tracked_fraction >= TRACKING_GATE['min_tracked_fraction']
+                 and longest_loss/20 <= TRACKING_GATE['max_consecutive_loss_s_after_initialization'])
+    gate = TRACKING_GATE['short_cold_start']
+    cold_start = (bool(status_rows) and not qualified and scenario in gate['scenarios']
+                  and path_length <= gate['max_path_length_m'] and n <= gate['max_controls'])
+    reason = None
+    if status_rows and not (qualified or cold_start):
+        reason = 'slam_tracking_below_gate' if tracked else 'slam_never_tracked'
+    return dict(tracked_frames=tracked, tracked_fraction=tracked_fraction, first_tracked_frame=first_tracked,
+                slam_qualified=qualified, cold_start_sample=cold_start,
+                longest_consecutive_tracking_loss_s=longest_loss/20 if tracked else None,
+                slam_latency_ms_p50_p95=latency), reason
+
+
+def fly_route(env, route, bridge, vocabulary, *, physics_only, deadline, capture_only=False):
     scene = reviewed_geometry(route)
     path = smooth_route(route, scene)
     obs = env.reset_route(route)
@@ -456,7 +480,7 @@ def fly_route(env, route, bridge, vocabulary, *, physics_only, deadline):
     image_rows, raster_rows, status_rows, state_rows, actions, timestamps, slam_metrics = ([] for _ in range(7))
     jpeg_stream, jpeg_offsets = bytearray(), [0]
     slam_positions, slam_rotations = [], []
-    slam = None if physics_only else make_slam(env, bridge=bridge, vocabulary=vocabulary)
+    slam = None if physics_only or capture_only else make_slam(env, bridge=bridge, vocabulary=vocabulary)
     try:
         while True:
             if time.monotonic() >= deadline:
@@ -466,14 +490,15 @@ def fly_route(env, route, bridge, vocabulary, *, physics_only, deadline):
             if not physics_only:
                 if obs['frame_timestamp'] != stamp or not np.isclose(stamp, len(timestamps)/20, atol=1e-9):
                     raise ValueError('Camera/physics clocks differ')
-                output = slam.update(env.slam_frame, stamp)
                 image_rows.append(obs['frame'].copy())
                 jpeg_stream.extend(env.slam_frame_jpeg)
                 jpeg_offsets.append(len(jpeg_stream))
-                raster_rows.append(output.raster.copy())
-                status_rows.append(output.status)
                 state_rows.append(sensor.update(obs))
                 timestamps.append(stamp)
+            if slam is not None:
+                output = slam.update(env.slam_frame, stamp)
+                raster_rows.append(output.raster.copy())
+                status_rows.append(output.status)
                 slam_metrics.append([output.inliers, output.landmarks, output.processing_ms])
                 slam_positions.append(output.position if output.position is not None else np.full(3, np.nan))
                 slam_rotations.append(output.rotation if output.rotation is not None else np.full((3, 3), np.nan))
@@ -503,55 +528,39 @@ def fly_route(env, route, bridge, vocabulary, *, physics_only, deadline):
         reasons.append('outside_flight_envelope')
     if clearance < route['radius']:
         reasons.append('insufficient_physics_clearance')
-    tracked = sum(status == 'tracked' for status in status_rows)
-    first_tracked = status_rows.index('tracked') if tracked else None
-    lost_run = longest_loss = 0
-    for status in status_rows[first_tracked:] if first_tracked is not None else []:
-        lost_run = 0 if status == 'tracked' else lost_run+1
-        longest_loss = max(longest_loss, lost_run)
-    tracked_fraction = tracked/len(status_rows) if status_rows else None
-    latency = np.percentile(np.asarray(slam_metrics)[:, 2], [50, 95]).tolist() if slam_metrics else None
+    physics_qualified = not reasons
     path_length = float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum())
-    slam_qualified = (not physics_only and tracked >= TRACKING_GATE['min_tracked_frames']
-                      and tracked_fraction >= TRACKING_GATE['min_tracked_fraction']
-                      and longest_loss/20 <= TRACKING_GATE['max_consecutive_loss_s_after_initialization'])
-    cold_gate = TRACKING_GATE['short_cold_start']
-    cold_start_sample = (not physics_only and not slam_qualified
-                         and route.get('scenario') in cold_gate['scenarios']
-                         and path_length <= cold_gate['max_path_length_m']
-                         and len(actions) <= cold_gate['max_controls'])
+    tracking, tracking_reason = tracking_quality(status_rows, slam_metrics, path_length,
+                                                route.get('scenario'), len(actions))
+    if capture_only and physics_qualified:
+        tracking_reason = 'awaiting_slam_replay'
+    if tracking_reason:
+        reasons.append(tracking_reason)
     metrics = dict(n=len(actions), simulation_time_s=info['simulation_time'],
                    goal_distance_m=info['distance'], goal_radius_m=goal_radius, collision=info['collision'],
                    out_of_bounds=info['out_of_bounds'], truncated=bool(truncated),
                    physics_clearance_m=clearance, required_clearance_m=route['radius'],
                    altitude_range_m=[min_alt, max_alt], maximum_abs_roll_rad=float(np.abs(trace[:, 7]).max()),
-                   maximum_abs_pitch_rad=float(np.abs(trace[:, 8]).max()), tracked_frames=tracked,
-                   tracked_fraction=tracked_fraction, first_tracked_frame=first_tracked, path_length_m=path_length,
-                   slam_qualified=slam_qualified, cold_start_sample=cold_start_sample,
-                   longest_consecutive_tracking_loss_s=longest_loss/20 if tracked else None,
-                   slam_latency_ms_p50_p95=latency)
-    if not physics_only and not (slam_qualified or cold_start_sample):
-        if not tracked:
-            reasons.append('slam_never_tracked')
-        else:
-            reasons.append('slam_tracking_below_gate')
+                   maximum_abs_pitch_rad=float(np.abs(trace[:, 8]).max()), path_length_m=path_length,
+                   physics_qualified=physics_qualified, tracking_failure=tracking_reason, **tracking)
     qa = {'physics_state': trace, 'smoothed_xy': path,
           'attitude_setpoints': np.asarray(actuator, dtype=np.float32), 'slam_metrics': np.asarray(slam_metrics),
           'slam_camera_position': np.asarray(slam_positions, dtype=np.float32).reshape(-1, 3),
           'slam_camera_rotation': np.asarray(slam_rotations, dtype=np.float32).reshape(-1, 3, 3),
           'timestamps': np.asarray(timestamps, dtype=np.float64)}
-    data = {} if physics_only or reasons else {
-        'frames': np.stack(image_rows), 'slam_raster': np.stack(raster_rows),
-        'slam_status': np.asarray(status_rows, dtype='U12'), 'state': np.stack(state_rows),
+    data = {} if physics_only or not physics_qualified else {
+        'frames': np.stack(image_rows), 'state': np.stack(state_rows),
         'timestamps': np.asarray(timestamps, dtype=np.float64),
         'actions': np.asarray(actions, dtype=np.float32),
         'slam_frame_jpeg_bytes': np.frombuffer(jpeg_stream, dtype=np.uint8),
         'slam_frame_jpeg_offsets': np.asarray(jpeg_offsets, dtype=np.int64),
     }
+    if data and not capture_only:
+        data.update(slam_raster=np.stack(raster_rows), slam_status=np.asarray(status_rows, dtype='U12'))
     return metrics, reasons, data, qa
 
 
-def collect(catalog, output, split, *, bridge=None, vocabulary=None, physics_only=False,
+def collect(catalog, output, split, *, bridge=None, vocabulary=None, physics_only=False, capture_only=False,
             max_routes=1, max_wall_seconds=300., max_steps=1800, resume=False, route_ids=None,
             slam_size=SLAM_IMAGE_SIZE):
     catalog_sha, routes = load_catalog(catalog)
@@ -569,20 +578,23 @@ def collect(catalog, output, split, *, bridge=None, vocabulary=None, physics_onl
         mounted_nas(ancestor)
     if resume != output.exists():
         raise ValueError('Choose a fresh output or explicitly resume')
-    if not physics_only:
+    if physics_only and capture_only:
+        raise ValueError('Capture-only and physics-only are independent modes')
+    if not physics_only and not capture_only:
         import os
         bridge = bridge or os.environ.get('STELLA_SLAM_BRIDGE')
         vocabulary = vocabulary or os.environ.get('STELLA_SLAM_VOCABULARY')
         if not bridge or not vocabulary or not os.access(bridge, os.X_OK) or not Path(vocabulary).is_file():
             raise ValueError('Set the Stella bridge executable and vocabulary before collection')
     config = {'schema': SCHEMA, 'catalog_sha256': catalog_sha, 'split': split,
-              'physics_only': physics_only, 'plan': [plan_record(route) for route in routes],
+              'physics_only': physics_only, 'capture_only': capture_only,
+              'plan': [plan_record(route) for route in routes],
               'camera': camera_metadata(slam_size), 'tracking_gate': TRACKING_GATE,
               'source_hashes': {name: file_hash(Path(__file__).with_name(name)) for name in (
                   'catalog_collection.py', 'planner_sim.py', 'attitude_sim.py', 'velocity_control.py',
                   'sim.py', 'scene_suite.py', 'scenes.py', *(() if physics_only else ('visual_slam.py',)))},
               'max_steps': max_steps, 'state_fields': list(STATE_FIELDS)}
-    if not physics_only:
+    if not physics_only and not capture_only:
         config['stella'] = {'bridge_sha256': file_hash(bridge), 'vocabulary_sha256': file_hash(vocabulary)}
     output.mkdir(parents=True, exist_ok=resume)
     manifest_path = output/'manifest.json'
@@ -614,7 +626,8 @@ def collect(catalog, output, split, *, bridge=None, vocabulary=None, physics_onl
                 record = plan_record(route)
                 try:
                     metrics, reasons, data, qa = fly_route(env, route, bridge, vocabulary,
-                                                           physics_only=physics_only, deadline=deadline)
+                                                           physics_only=physics_only, deadline=deadline,
+                                                           capture_only=capture_only)
                 except RouteDeadline:
                     break
                 except (ValueError, RuntimeError) as exc:
@@ -657,6 +670,8 @@ def main():
     parser.add_argument('--bridge')
     parser.add_argument('--vocabulary')
     parser.add_argument('--physics-only', action='store_true')
+    parser.add_argument('--capture-only', action='store_true',
+                        help='Save physically qualified real camera flights pending offline SLAM replay')
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--route-id', dest='route_ids', action='append',
                         help='Attempt only the selected pending catalog route, repeatable')

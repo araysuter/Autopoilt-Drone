@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from .levit_training import atomic_json, digest, swapouts
-from .real_slam_data import load_episode, manifest_records
+from .real_slam_data import load_episode, manifest_records, verify_replay_qa
 from .real_slam_model import MODEL_CONTRACT, PARENT_SHA256, RealSlamPolicy, load_warmstart
 from .slam96_training import (checkpoint, critical_mask, optimizer_for, restore_checkpoint,
                               resume_preflight, set_epoch_lr, summarize, train_batch)
@@ -23,7 +23,7 @@ from .velocity_training import mirror_file, strict_mps, verified_nas_path
 TRAINER_CONTRACT = 'catalog-stella-recovery96-weight-fork-tbptt-warmcos50-v1'
 SOURCE_FILES = (
     'real_slam_training.py', 'real_slam_data.py', 'real_slam_model.py', 'real_slam_evaluation.py',
-    'catalog_collection.py', 'visual_slam.py', 'slam96_training.py', 'slam_training.py',
+    'catalog_collection.py', 'catalog_replay.py', 'visual_slam.py', 'slam96_training.py', 'slam_training.py',
     'recovery96_model.py', 'recovery96_evaluation.py', 'recovery96_env.py', 'recovery96_collection.py',
     'slam96_model.py', 'slam_model.py', 'velocity_model.py', 'velocity_training.py',
     'velocity_control.py', 'planner_sim.py', 'attitude_sim.py', 'scene_suite.py',
@@ -32,28 +32,35 @@ SOURCE_FILES = (
 
 
 
-def prepare(args, routes, catalog_sha, stella, camera, guard):
-    records, manifests = {}, {}
+def prepare(args, routes, catalog_sha, stella, camera, mapper_config, guard):
+    records, manifests, coverage = {}, {}, {}
     critical = total = 0
     for split in ('train', 'validation', 'development'):
         manifest = args.data / split / 'manifest.json'
         manifests[split] = digest(manifest)
-        split_records = manifest_records(manifest, split, routes, catalog_sha, stella, camera, guard)
+        split_records, measured = manifest_records(manifest, split, routes, catalog_sha, stella,
+                                                    camera, mapper_config, guard)
         if split != 'development':
             records[split] = split_records
-        for record in records.get(split, ()):
+        lineage_changes = nonzero_maps = 0
+        for record in split_records:
             guard()
             episode = load_episode(record)
+            lineage_changes += verify_replay_qa(record)
+            nonzero_maps += int(episode['maps'].flatten(1).any(dim=1).sum())
             if split == 'train':
                 labels = critical_mask(episode['actions'], record['scenario'] != 'baseline')
                 critical += int(labels.sum())
                 total += len(labels)
+        coverage[split] = dict(by_scenario=measured, lineage_changes=lineage_changes,
+                               nonzero_map_controls=nonzero_maps,
+                               blank_map_controls=measured['all']['controls'] - nonzero_maps)
         if digest(manifest) != manifests[split]:
             raise ValueError(f'{split} manifest changed during preparation')
     probability = critical / total
     if not 0 < probability < 1:
         raise ValueError('Need both ordinary and critical training targets')
-    return records, manifests, probability
+    return records, manifests, probability, coverage
 
 
 def episode_batch(records):
@@ -82,7 +89,8 @@ def batches(records, size, *, seed=None):
 
 
 def run(args):
-    from .catalog_collection import camera_metadata, load_catalog, make_slam
+    from .catalog_collection import camera_metadata, load_catalog
+    from .catalog_replay import LOSS_RECOVERY_CONFIG, make_replay_slam
     from .real_slam_evaluation import evaluate
 
     strict_mps()
@@ -161,10 +169,11 @@ def run(args):
             attempt += 1
             artifact = args.output / f'{stem}-retry-{attempt:03d}.json'
         if result is None:
-            factory = partial(make_slam, bridge=args.bridge, vocabulary=args.vocabulary)
+            factory = partial(make_replay_slam, bridge=args.bridge, vocabulary=args.vocabulary,
+                              mapper_config=mapper_config)
             try:
                 result = evaluate(model, routes, artifact, sha, epoch, slam_factory=factory,
-                                  slam_size=slam_size, guard=guard)
+                                  slam_size=slam_size, mapper_config=mapper_config, guard=guard)
             finally:
                 if artifact.exists():
                     mirror(artifact)
@@ -195,13 +204,19 @@ def run(args):
         if type(slam_size) is not int or not 224 <= slam_size <= 640:
             raise ValueError('Invalid Stella camera width')
         camera = camera_metadata(slam_size)
-        records, manifests, probability = prepare(args, routes, catalog_sha, stella, camera, guard)
+        mapper_config = train_manifest['mapper_config']
+        if mapper_config != LOSS_RECOVERY_CONFIG:
+            raise ValueError('Training requires the fixed-seed loss-recovery Stella configuration')
+        records, manifests, probability, coverage = prepare(
+            args, routes, catalog_sha, stella, camera, mapper_config, guard)
+        atomic_json(args.output / 'dataset-coverage.json', coverage)
+        mirror(args.output / 'dataset-coverage.json')
         module_dir = Path(__file__).resolve().parent
         identity = dict(trainer_contract=TRAINER_CONTRACT, model_contract=MODEL_CONTRACT,
                         source_sha256={name: digest(module_dir / name) for name in SOURCE_FILES},
                         manifests=manifests, catalog_sha256=catalog_sha, parent_sha256=PARENT_SHA256,
                         parent_weight_transfer='all learned tensors; updated IMU scale buffer; fresh AdamW and seeded RNG',
-                        stella=stella, camera=camera,
+                        stella=stella, camera=camera, mapper_config=mapper_config, dataset_coverage=coverage,
                         seed=args.seed, batch_size=args.batch_size, chunk_size=args.chunk_size,
                         critical_probability=probability, total_epochs=50, evaluation_every=5,
                         nas_mirror_requested=args.nas is not None)

@@ -7,6 +7,7 @@ local authentication and are not written to this dataset.
 """
 from __future__ import annotations
 import argparse
+import io
 import importlib.util
 import json
 import os
@@ -46,7 +47,7 @@ def check_public_metadata(value):
         require(not re.search(r'\bhf_[A-Za-z0-9]{20,}\b', value), 'Credential-like value forbidden')
 
 
-def validate(catalog, roots):
+def validate(catalog, roots, native_runtime=None):
     catalog = Path(catalog).resolve(strict=True)
     catalog_hash = base.digest(catalog)
     approved = base.read_object(catalog)
@@ -56,21 +57,30 @@ def validate(catalog, roots):
     require(len(routes) == 363 and len({r['id'] for r in routes}) == 363, 'Catalog must contain 363 distinct routes')
     by_id = {r['id']: r for r in routes}
     result, seen = {}, set()
+    receipt = None
+    if native_runtime is not None:
+        receipt = base.read_object(Path(native_runtime))
+        check_public_metadata(receipt)
+        require(receipt.get('schema') == 'stella-native-runtime-sha256-v1' and receipt.get('architecture') == 'arm64', 'Invalid native runtime receipt')
+        libraries = receipt.get('libraries')
+        require(isinstance(libraries, dict) and libraries and all(isinstance(k,str) and Path(k).name == k and re.fullmatch(r'[0-9a-f]{64}', v or '') for k,v in libraries.items()), 'Invalid native runtime libraries')
     for split, count in COUNTS.items():
         root, marker = base.manifest_location(roots[split])
         manifest = base.read_object(marker)
         check_public_metadata(manifest)
         require(manifest.get('schema') == CONTRACT or manifest.get('schema_version') == CONTRACT or manifest.get('contract') == CONTRACT, 'Wrong collection contract')
-        require(manifest.get('status') == 'complete' and manifest.get('split') == split and manifest.get('physics_only') is False, 'Incomplete, physics-only, or wrong split')
+        require(manifest.get('status') == 'complete' and manifest.get('split') == split and manifest.get('physics_only') is False and manifest.get('replay_version') == 'causal-camera-replay-v1' and manifest.get('replay_realtime') is True, 'Incomplete, physics-only, or wrong split')
         require(isinstance(manifest.get('stella'), dict) and all(re.fullmatch(r'[0-9a-f]{64}', manifest['stella'].get(k, '')) for k in ('bridge_sha256', 'vocabulary_sha256')), 'Missing Stella engine provenance')
+        require(manifest.get('mapper_config') == {'reset_after_tracking_loss_seconds': 1., 'tracking_confirmation_frames': 3, 'fixed_initializer_seed': True} and manifest.get('camera', {}).get('initialization_anchor_seconds') == 2., 'Replay mapper configuration differs')
         require(manifest.get('catalog_sha256') == catalog_hash, 'Catalog hash differs')
+        if receipt is not None: require(all(receipt.get(k) == manifest['stella'][k] for k in ('bridge_sha256', 'vocabulary_sha256')), 'Native receipt differs from replay engine')
         require(not manifest.get('failures'), 'Failed attempts cannot be published as completed flights')
         episodes, plan = manifest.get('episodes', []), manifest.get('plan', [])
         require(len(episodes) == count and len(plan) == count, 'Split count differs')
         plan_by_id = {x['route_id']: x for x in plan}
         require(len(plan_by_id) == count, 'Duplicate route in plan')
         files = [base.source_record(root, 'manifest.json')]
-        coverage = {'slam_qualified': 0, 'cold_start_sample': 0, 'tracked_frames': 0, 'total_frames': 0}
+        coverage = {'slam_qualified': 0, 'cold_start_sample': 0, 'tracked_frames': 0, 'total_frames': 0, 'tracking_degraded': 0}
         for episode in episodes:
             route_id = episode['route_id']
             require(route_id not in seen and route_id in plan_by_id and route_id in by_id, 'Duplicate or unknown route')
@@ -109,7 +119,10 @@ def validate(catalog, roots):
                 require(episode.get('longest_consecutive_tracking_loss_s') == (longest / 20 if tracked else None), 'Tracking loss differs')
                 require(episode.get('slam_qualified') is qualified, 'SLAM qualification differs')
                 cold = not qualified and episode['scenario'] in ('cross-track-late-correction', 'near-goal-overshoot') and episode.get('path_length_m', float('inf')) <= 1.15 and n <= 80
-                require(episode.get('cold_start_sample') is cold and (qualified or cold), 'Unqualified non-cold flight')
+                require(episode.get('cold_start_sample') is cold, 'Cold-start qualification differs')
+                require(episode.get('physics_qualified') is True and episode.get('tracking_degraded') is (not (qualified or cold)), 'Physical or degraded qualification differs')
+                require(all(re.fullmatch(r'[0-9a-f]{64}', episode.get('raw_capture', {}).get(k, '')) for k in ('manifest_sha256','data_sha256','qa_sha256')), 'Raw capture provenance missing')
+                coverage['tracking_degraded'] += int(episode['tracking_degraded'])
                 coverage['slam_qualified'] += int(qualified)
                 coverage['cold_start_sample'] += int(cold)
                 coverage['tracked_frames'] += tracked
@@ -117,11 +130,19 @@ def validate(catalog, roots):
                 jpeg = data['slam_frame_jpeg_bytes']
                 offsets = data['slam_frame_jpeg_offsets']
                 require(jpeg.ndim == 1 and jpeg.dtype == np.uint8 and offsets.dtype == np.int64 and offsets[0] == 0 and offsets[-1] == len(jpeg) and (np.diff(offsets) > 4).all(), 'Invalid packed native JPEGs')
+                from PIL import Image
+                for index in sorted({0, n//2, n-1}):
+                    a,b = int(offsets[index]), int(offsets[index+1])
+                    with Image.open(io.BytesIO(jpeg[a:b].tobytes())) as image:
+                        require(image.mode == 'RGB' and image.size == (manifest['camera']['width'], manifest['camera']['height']), 'JPEG camera calibration differs')
+                        decoded = np.asarray(image.resize((224,224), Image.Resampling.LANCZOS), dtype=np.uint8)
+                    require(np.array_equal(decoded, data['frames'][index]), 'Policy RGB differs from native JPEG')
                 require(all(jpeg[a] == 255 and jpeg[a+1] == 216 and jpeg[b-2] == 255 and jpeg[b-1] == 217 for a,b in zip(offsets[:-1],offsets[1:])), 'Invalid JPEG boundaries')
                 require(not any(np.any(frame) for frame, status in zip(data['slam_raster'], data['slam_status']) if status != 'tracked'), 'Stale raster on untracked frame')
             with np.load(files[-1]['_source'], allow_pickle=False) as qa:
-                require(set(qa.files) == {'physics_state', 'smoothed_xy', 'attitude_setpoints', 'slam_metrics', 'slam_camera_position', 'slam_camera_rotation', 'timestamps'}, 'Unexpected QA arrays')
+                require(set(qa.files) == {'physics_state', 'smoothed_xy', 'attitude_setpoints', 'slam_metrics', 'slam_camera_position', 'slam_camera_rotation', 'timestamps', 'slam_map_lineage', 'slam_live_cadence_ms'}, 'Unexpected QA arrays')
                 require(qa['slam_camera_position'].shape == (n, 3) and qa['slam_camera_rotation'].shape == (n, 3, 3) and qa['slam_metrics'].shape == (n, 3) and np.allclose(qa['timestamps'], np.arange(n)/20, rtol=0, atol=1e-7), 'Misaligned camera QA')
+                require(qa['slam_map_lineage'].shape == (n,) and qa['slam_map_lineage'].dtype == np.int32 and qa['slam_live_cadence_ms'].shape == (n,2) and qa['slam_live_cadence_ms'].dtype == np.float64 and np.isfinite(qa['slam_live_cadence_ms']).all(), 'Invalid causal replay QA')
                 for key in qa.files: require(not qa[key].dtype.hasobject, 'Object QA array forbidden')
                 path = qa['smoothed_xy']
                 require(path.ndim == 2 and path.shape[1] == 2 and len(path) >= 2 and np.isfinite(path).all() and np.isclose(np.linalg.norm(np.diff(path, axis=0), axis=1).sum(), episode['path_length_m']), 'QA path length differs')
@@ -130,13 +151,14 @@ def validate(catalog, roots):
     return result, catalog_hash
 
 
-def prepare(splits, catalog, catalog_hash, staging):
+def prepare(splits, catalog, catalog_hash, staging, native_runtime=None):
     staging = Path(staging).expanduser()
     require(not staging.is_symlink(), 'Symlinked staging forbidden')
     staging = staging.resolve()
     require(all(not staging.is_relative_to(v['root']) and not v['root'].is_relative_to(staging) for v in splits.values()), 'Staging overlaps source')
     staging.mkdir(parents=True, exist_ok=True)
     identity = {'suite':SUITE, 'catalog_sha256':catalog_hash, 'splits':{k:{'episodes':v['episodes'], 'coverage':v['coverage'], 'manifest_sha256':base.digest(v['root']/'manifest.json')} for k,v in splits.items()}}
+    if native_runtime is not None: identity['native_runtime_sha256'] = base.digest(native_runtime)
     plan = staging/'dataset-plan.json'
     if plan.exists(): require(not plan.is_symlink() and base.read_object(plan) == identity, 'Staging identity differs')
     else:
@@ -145,6 +167,7 @@ def prepare(splits, catalog, catalog_hash, staging):
     sources = [('approved-routes.json', Path(catalog), catalog_hash)]
     for split, value in splits.items():
         sources.extend((split+'/'+r['path'],r['_source'],r['sha256']) for r in value['files'])
+    if native_runtime is not None: sources.append(('native-runtime-sha256.json', Path(native_runtime), identity['native_runtime_sha256']))
     sources.append(('README.md', Path(__file__).resolve().parents[1]/'docs/APPROVED_SLAM_DATASET_CARD.md', None))
     rows=[]
     for name, source, expected in sources:
@@ -201,10 +224,27 @@ def upload(staging,prefix,manifest):
         if marker_path not in actual:
             api.create_commit(repo_id=REPO, repo_type='dataset', commit_message='Complete simulator dataset archive',
                 operations=[CommitOperationAdd(path_in_repo=marker_path, path_or_fileobj=str(marker))])
-        restored=hf_hub_download(repo_id=REPO,repo_type='dataset',filename=marker_path,local_dir=tmp,force_download=True)
-        require(base.digest(restored)==base.digest(marker), 'Remote completion marker checksum differs')
+        info=api.repo_info(REPO,repo_type='dataset')
+        require(info.private is True and re.fullmatch(r'[0-9a-f]{40}', info.sha or ''), 'Private immutable revision unavailable')
+        revision=info.sha
+        restored=hf_hub_download(repo_id=REPO,repo_type='dataset',filename=marker_path,revision=revision,local_dir=tmp,force_download=True)
+        require(base.digest(restored)==base.digest(marker), 'Remote completion marker checksum differs at immutable revision')
+        # Reverify every object at the pinned revision, not the moving branch.
+        for row in manifest['files']:
+            restored=hf_hub_download(repo_id=REPO,repo_type='dataset',filename=prefix+'/'+row['path'],revision=revision,local_dir=tmp,force_download=True)
+            require(Path(restored).stat().st_size==row['bytes'] and base.digest(restored)==row['sha256'], 'Pinned revision payload checksum differs')
+            Path(restored).unlink()
+        version_url=f'https://huggingface.co/datasets/{REPO}/tree/{revision}/{prefix}'
+        # Preserve any existing homepage verbatim, including user-authored cards.
+        homepage='existing_preserved'
+        if 'README.md' not in api.list_repo_files(REPO,repo_type='dataset',revision=revision):
+            card=(Path(__file__).resolve().parents[1]/'docs/APPROVED_SLAM_DATASET_CARD.md').read_text()
+            card += f'\n\n[Browse the verified immutable dataset version]({version_url})\n'
+            api.create_commit(repo_id=REPO,repo_type='dataset',commit_message='Add dataset homepage',parent_commit=revision,
+                operations=[CommitOperationAdd(path_in_repo='README.md',path_or_fileobj=card.encode())])
+            homepage='created'
     require(api.repo_info(REPO,repo_type='dataset').private is True, 'Repository privacy changed after publication')
-    return {'status':'complete_restore_verified','repo':REPO,'prefix':prefix}
+    return {'status':'complete_restore_verified','repo':REPO,'prefix':prefix,'revision':revision,'version_url':version_url,'homepage':homepage}
 
 
 def main():
@@ -212,16 +252,17 @@ def main():
     p.add_argument('--catalog',type=Path,required=True)
     for split in COUNTS: p.add_argument('--'+split,type=Path,required=True)
     p.add_argument('--staging',type=Path)
+    p.add_argument('--native-runtime',type=Path,help='Verified native runtime SHA256 receipt to preserve')
     p.add_argument('--prepare',action='store_true')
     p.add_argument('--publish-nas',action='store_true')
     p.add_argument('--upload',action='store_true')
     a=p.parse_args()
     if (a.prepare or a.publish_nas or a.upload) and not a.staging: p.error('Publication requires --staging')
     try:
-        splits,h=validate(a.catalog,{k:getattr(a,k) for k in COUNTS})
+        splits,h=validate(a.catalog,{k:getattr(a,k) for k in COUNTS},a.native_runtime)
         result={'action':'validated','episodes':COUNTS,'coverage':{k:v['coverage'] for k,v in splits.items()},'catalog_sha256':h}
         if a.prepare or a.publish_nas or a.upload:
-            prefix,manifest=prepare(splits,a.catalog,h,a.staging)
+            prefix,manifest=prepare(splits,a.catalog,h,a.staging,a.native_runtime)
             result.update(action='prepared',prefix=prefix,bytes=manifest['upload_bytes'])
             if a.publish_nas:
                 require(os.path.ismount('/Volumes/ML_Checkpoints'), 'Expected NAS volume is not mounted')

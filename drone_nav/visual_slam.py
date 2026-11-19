@@ -17,7 +17,8 @@ MAP_CONTRACT = "stella-rgb-mono-egocentric-sparse224-v1"
 STELLA_REVISION = "e445b5452535e781fdf6777ec33a06f5f8f5e416"
 _MAX_POINTS = 200_000
 _STATUS = ("initializing", "tracked", "lost")
-_HEADER = struct.Struct("<4I")
+_HEADER_V1 = struct.Struct("<4I")
+_HEADER_V2 = struct.Struct("<5I")
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class VisualSlamFrame:
     inliers: int
     landmarks: int
     processing_ms: float
+    map_lineage: int = 0
 
 
 def _rasterize(position, rotation, points, units_per_cell, horizontal_forward):
@@ -65,7 +67,8 @@ class StellaVisualSlam:
     def __init__(self, camera_matrix, *, bridge=None, vocabulary=None,
                  image_size=(224, 224), fps=20, distortion=(0, 0, 0, 0, 0),
                  units_per_cell=0.04, io_timeout=30.0, camera_pitch_deg=0.0,
-                 initialization_anchor_seconds=0.0):
+                 initialization_anchor_seconds=0.0, reset_after_tracking_loss_seconds=0.0,
+                 tracking_confirmation_frames=1, fixed_initializer_seed=False):
         matrix = np.asarray(camera_matrix, dtype=np.float64)
         distortion = np.asarray(distortion, dtype=np.float64)
         if (matrix.shape != (3, 3) or not np.isfinite(matrix).all()
@@ -82,6 +85,10 @@ class StellaVisualSlam:
             raise ValueError("Camera mount pitch must be finite and between -90 and 90 degrees")
         if not np.isfinite(initialization_anchor_seconds) or initialization_anchor_seconds < 0:
             raise ValueError("Initialization anchor timeout must be finite and nonnegative")
+        if not np.isfinite(reset_after_tracking_loss_seconds) or reset_after_tracking_loss_seconds < 0:
+            raise ValueError("Tracking loss reset interval must be finite and nonnegative")
+        if type(tracking_confirmation_frames) is not int or not 1 <= tracking_confirmation_frames <= 1000:
+            raise ValueError("Tracking confirmation requires 1–1000 consecutive frames")
         if not np.little_endian:
             raise RuntimeError("The Stella bridge protocol requires a little-endian host")
         bridge = bridge or os.getenv("STELLA_SLAM_BRIDGE")
@@ -95,6 +102,7 @@ class StellaVisualSlam:
         self.io_timeout = float(io_timeout)
         self.last_timestamp = -np.inf
         self.ever_tracked = False
+        self._lineage = 0
         self._temp = TemporaryDirectory(prefix="drone-stella-")
         self._process = None
         height, width = self.image_size
@@ -125,10 +133,14 @@ Feature:
   num_levels: 8
   ini_fast_threshold: 20
   min_fast_threshold: 7
+Initializer:
+  use_fixed_seed: {str(bool(fixed_initializer_seed)).lower()}
 Tracking:
   init_retry_threshold_time: 0.0
 DroneBridge:
   initialization_anchor_seconds: {float(initialization_anchor_seconds)}
+  reset_after_tracking_loss_seconds: {float(reset_after_tracking_loss_seconds)}
+  tracking_confirmation_frames: {tracking_confirmation_frames}
 """, encoding="utf-8")
             self._process = subprocess.Popen(
                 [str(Path(bridge).expanduser().resolve()), str(config),
@@ -137,7 +149,14 @@ DroneBridge:
             )
             os.set_blocking(self._process.stdin.fileno(), False)
             os.set_blocking(self._process.stdout.fileno(), False)
-            if self._read(8, monotonic() + self.io_timeout) != b"STELLA01":
+            handshake = self._read(8, monotonic() + self.io_timeout)
+            if handshake == b"STELLA02":
+                self._header = _HEADER_V2
+            elif handshake == b"STELLA01":
+                if reset_after_tracking_loss_seconds or tracking_confirmation_frames != 1:
+                    raise RuntimeError("Stella map recovery requires bridge protocol 2")
+                self._header = _HEADER_V1
+            else:
                 raise RuntimeError("Unexpected Stella bridge protocol")
         except BaseException:
             self.close()
@@ -177,7 +196,11 @@ DroneBridge:
         deadline = start + self.io_timeout
         try:
             self._write(struct.pack("<d", timestamp) + rgb.tobytes(), deadline)
-            state, landmarks, observed, keyframes = _HEADER.unpack(self._read(_HEADER.size, deadline))
+            state, landmarks, observed, keyframes, *generation = self._header.unpack(
+                self._read(self._header.size, deadline))
+            lineage = generation[0] if generation else 0
+            if lineage not in (self._lineage, self._lineage + 1) or (lineage != self._lineage and state == 1):
+                raise RuntimeError("Invalid Stella VSLAM map lineage")
             counts = (landmarks, observed, keyframes)
             if (state >= len(_STATUS) or max(counts) > _MAX_POINTS
                     or (state != 1 and sum(counts))):
@@ -190,6 +213,7 @@ DroneBridge:
             self.close()
             raise
         self.last_timestamp = timestamp
+        self._lineage = lineage
         if state == 1:
             position, rotation = matrix[:, 3].copy(), matrix[:, :3].copy()
             past = xyz[landmarks + observed:]
@@ -202,7 +226,7 @@ DroneBridge:
             raster = np.zeros(MAP_SHAPE, dtype=np.uint8)
         status = "lost" if state == 0 and self.ever_tracked else _STATUS[state]
         return VisualSlamFrame(raster, position, rotation, status, observed, landmarks,
-                               1000 * (monotonic() - start))
+                               1000 * (monotonic() - start), lineage)
 
     def close(self):
         process, self._process = self._process, None

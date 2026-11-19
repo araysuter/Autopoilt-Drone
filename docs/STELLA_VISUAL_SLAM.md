@@ -17,9 +17,15 @@ export STELLA_SLAM_VOCABULARY=/path/to/orb_vocab.fbow
 
 Feed each RGB frame once through `drone_nav.visual_slam.StellaVisualSlam.update` before consuming its result. Start a fresh instance per flight or clip. The result carries an explicit tracking status, count of associated landmarks and end-to-end bridge-plus-raster processing time. Initialize by giving the camera a textured view and sufficient translation to triangulate. Campaign collection gives Stella a fresh initialization anchor every two seconds until the first valid map, while retaining its upstream matching and triangulation thresholds. After initialization, Stella can attempt relocalization in the existing map. Loss yields a zero raster and absent pose. A startup error or timed-out bridge raises an exception.
 
+## Recovery profiles
+
+The bridge can allow Stella to attempt relocalization in the current map for a bounded interval after tracking loss. If enabled, after that interval it clears the old map and increments `VisualSlamFrame.map_lineage`. While lost or rebuilding, it returns an empty raster and no pose. A run of consecutive valid native tracking frames can be required before the bridge publishes a pose or raster. Consumers that store world coordinates must not combine poses across lineages because a rebuilt monocular map has an independent origin, orientation and scale.
+
+Bridge protocol 2 carries the lineage and supports loss resets and confirmation. The Python adapter can also read protocol 1 when these recovery options are off. For replay experiments, record the exact bridge and vocabulary hashes, initialization anchor interval, loss timeout, confirmation frame count and upstream fixed-seed option. Fixed initialization seeds can reduce variance on a given stream and have different results across streams.
+
 ## Raster contract
 
-The output is a binary `uint8[3,224,224]` raster. The camera occupies cell `(112,112)`, projected forward points appear above the center, and right is to the right. Its plane is defined by the initialization anchor camera frame and fixed mount pitch. The projection assumes an approximately level vehicle at that anchor. Its fixed cell width of 0.04 is in Stella's monocular map units, whose scale depends on visual initialization. Channel order is:
+The output is a binary `uint8[3,224,224]` raster. The camera occupies cell `(112,112)`, projected forward points appear above the center, and right is to the right. Its plane is defined by the current map’s initialization-anchor camera frame and fixed mount pitch. The projection approximates horizontal when the vehicle is level at that anchor. Reinitializing during a bank or climb can tilt the new map plane. Its fixed cell width of 0.04 is in Stella's monocular map units, whose scale depends on visual initialization. Channel order is:
 
 1. Projected sparse landmarks in the current spanning map.
 2. Projected keyframe poses in that map plus the current camera position.

@@ -5,6 +5,7 @@ from collections import Counter
 import json
 from pathlib import Path
 import random
+import time
 
 import numpy as np
 import torch
@@ -49,6 +50,7 @@ def fly(case, act, *, env, slam_factory, guard):
     trace = []
     outcome = 'timeout'
     with slam_factory(env) as slam:
+        start = time.monotonic()
         for step in range(env.max_steps):
             guard()
             stamp = float(obs['timestamp'])
@@ -57,7 +59,13 @@ def fly(case, act, *, env, slam_factory, guard):
             frame = obs['frame']
             if not np.isclose(float(obs['frame_timestamp']), stamp, rtol=0, atol=1e-7):
                 raise ValueError('Development flight camera timestamp differs from policy time')
+            scheduled = start + stamp
+            delay = scheduled - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            submitted = time.monotonic()
             vision = slam.update(env.slam_frame, stamp)
+            mapper_completed = time.monotonic()
             if vision.raster.shape != MAP_SHAPE or vision.raster.dtype != np.uint8:
                 raise ValueError('Development Stella raster contract differs')
             state = inertial.update(obs)
@@ -69,6 +77,9 @@ def fly(case, act, *, env, slam_factory, guard):
             if not np.isfinite(position).all():
                 raise ValueError('Invalid diagnostic position')
             trace.append(dict(step=step, timestamp=stamp, tracking_status=vision.status,
+                              map_lineage=vision.map_lineage,
+                              slam_submission_lag_ms=1000 * (submitted - scheduled),
+                              slam_completion_lag_ms=1000 * (mapper_completed - scheduled),
                               action=action.tolist(), post_action_privileged_diagnostic=dict(
                                   timestamp=float(obs['timestamp']), world_position=position.tolist(),
                                   success=bool(info['success']), collision=bool(info['collision']),
@@ -84,7 +95,7 @@ def fly(case, act, *, env, slam_factory, guard):
     return {**case, 'status': outcome, 'trace': trace}
 
 
-def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, slam_size, guard):
+def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, slam_size, mapper_config, guard):
     dev = {(route['seed'], route['family']): route for route in routes if route['split'] == 'development'}
     plan = evaluation_plan('full')
     layouts = {(row['seed'], row['family']) for row in plan}
@@ -100,7 +111,8 @@ def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, s
               'simulator_only': True, 'registration': REGISTRATION, 'suite': 'full',
               'registered_plan': plan, 'route_ids': [route['id'] for route in dev.values()],
               'comparison': 'Historical full60 physical task and index, with textured RGB, Stella and IMU observations',
-              'historical_reference_percent': 60.25,
+              'historical_reference_percent': 60.25, 'mapper_config': mapper_config,
+              'mapper_realtime_target_fps': 20,
               'flights': [], 'complete': False, 'score': None,
               'score_definition': '0.7 baseline + 0.15 overshoot + 0.15 cross-track outcome index',
               'outcome_points': OUTCOME_POINTS}
