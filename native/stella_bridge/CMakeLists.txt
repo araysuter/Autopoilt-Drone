@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(drone_stella_bridge LANGUAGES CXX)
+find_package(stella_vslam 0.7 CONFIG REQUIRED)
+add_executable(drone-stella-bridge main.cpp)
+target_compile_features(drone-stella-bridge PRIVATE cxx_std_17)
+target_link_libraries(drone-stella-bridge PRIVATE stella_vslam::stella_vslam)

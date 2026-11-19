@@ -1,0 +1,13 @@
+diff --git a/src/stella_vslam/CMakeLists.txt b/src/stella_vslam/CMakeLists.txt
+index a3f348b..94a2dae 100644
+--- a/src/stella_vslam/CMakeLists.txt
++++ b/src/stella_vslam/CMakeLists.txt
+@@ -231,7 +231,7 @@ target_link_libraries(${PROJECT_NAME}
+                       Threads::Threads
+                       OpenMP::OpenMP_CXX
+                       Eigen3::Eigen
+-                      yaml-cpp
++                      yaml-cpp::yaml-cpp
+                       ${SQLite3_LIBRARIES}
+                       opencv_core
+                       opencv_features2d
