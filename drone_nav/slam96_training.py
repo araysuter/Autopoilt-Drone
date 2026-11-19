@@ -66,7 +66,7 @@ def balance_weights(critical, p):
 
 
 def train_batch(model, opt, episodes, *, chunk_size=128, critical_probability,
-                training, device='mps', guard=lambda:None):
+                training, device='mps', guard=lambda:None, map_dtype=torch.float32):
     """Chronological TBPTT on independent flights; padded tails carry no loss.
 
     ``critical`` is a bool target mask, never forwarded to the model. CPU images
@@ -92,7 +92,7 @@ def train_batch(model, opt, episodes, *, chunk_size=128, critical_probability,
             for index,(episode,n) in enumerate(zip(episodes,lengths_here)):
                 if n: target[index,:n].copy_(episode[key][offset:offset+n])
             tensors[key] = target.to(device)
-        tensors['maps'] = tensors['maps'].float()
+        tensors['maps'] = tensors['maps'].to(dtype=map_dtype)
         mask = torch.arange(steps,device=device)[None] < torch.tensor(lengths_here,device=device)[:,None]
         critical = tensors.pop('critical') & mask
         weights = balance_weights(critical,critical_probability) if training else torch.ones_like(mask,dtype=torch.float32)
@@ -140,7 +140,7 @@ def set_epoch_lr(optimizer, epoch):
 
 
 def restore_checkpoint(saved, model, optimizer, identity, *, mps=True):
-    if saved.get('identity')!=identity or saved.get('metadata',{}).get('model_contract')!=MODEL_CONTRACT:
+    if saved.get('identity')!=identity or saved.get('metadata',{}).get('model_contract')!=model.metadata()['model_contract']:
         raise ValueError('Map96 resume identity/contract mismatch')
     epoch=saved.get('epoch')
     wall=saved.get('cumulative_wall_seconds',float('nan'))
@@ -162,7 +162,7 @@ def checkpoint(model,optimizer,identity,epoch,wall,*,mps=True):
 
 
 def resume_preflight(model, optimizer, episodes, path, identity, *, critical_probability,
-                     device='mps', chunk_size=128, guard=lambda:None):
+                     device='mps', chunk_size=128, guard=lambda:None, map_dtype=torch.float32):
     """Serialize/restore a real balanced update; restore all original learning state."""
     from .slam_training import assert_tree_close
     mps=device=='mps'
@@ -173,7 +173,7 @@ def resume_preflight(model, optimizer, episodes, path, identity, *, critical_pro
     if path.exists():raise ValueError('Preserve previous preflight artifact')
     def update():
         return train_batch(model,optimizer,probe,chunk_size=chunk_size,
-            critical_probability=critical_probability,training=True,device=device,guard=guard)
+            critical_probability=critical_probability,training=True,device=device,guard=guard,map_dtype=map_dtype)
     try:
         model.train();update()
         changed=[name for name,value in model.state_dict().items() if not torch.equal(original['model'][name],value.detach().cpu())]

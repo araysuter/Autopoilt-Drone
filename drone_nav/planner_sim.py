@@ -118,15 +118,19 @@ class PlannerEnv(OutdoorDroneEnv):
 
     def _reset_suite(self, seed, family):
         from .scenes import plan_route
-        self.scene = generate_suite_scene(seed, family, self.suite, self.scene_perturbation)
-        self.family = self.scene.family
-        self.route = np.asarray(plan_route(self.scene, clearance=.4), dtype=float)
-        self.goal = np.array([*self.scene.goal, 1.])
+        scene = generate_suite_scene(seed, family, self.suite, self.scene_perturbation)
+        self.route = np.asarray(plan_route(scene, clearance=.4), dtype=float)
         rng = np.random.default_rng(seed)
         offset = rng.uniform(-self.initial_position_jitter, self.initial_position_jitter, 3)
         offset[2] = np.clip(offset[2], -.1, .1)
         yaw = float(rng.uniform(-self.initial_yaw_jitter, self.initial_yaw_jitter))
-        self.aviary.INIT_XYZS = np.array([[*self.scene.start, 1.]])+offset
+        self._load_suite_scene(seed, scene, np.array([*scene.start, 1.])+offset, yaw)
+
+    def _load_suite_scene(self, seed, scene, position, yaw):
+        self.scene = scene
+        self.family = scene.family
+        self.goal = np.array([*scene.goal, 1.])
+        self.aviary.INIT_XYZS = np.asarray(position, dtype=float).reshape(1, 3)
         self.aviary.INIT_RPYS = np.array([[0., 0., yaw]])
         raw, _ = self.aviary.reset(seed=seed)
         self.raw = np.asarray(raw[0], dtype=np.float64)
@@ -135,7 +139,7 @@ class PlannerEnv(OutdoorDroneEnv):
         self._yaw_target = yaw
         self._done, self._ready = False, True
         self.obstacle_ids = []
-        p, appearance = self.p, scene_appearance(seed, family)
+        p, appearance = self.p, scene_appearance(seed, self.family)
         self.appearance = appearance
         # BaseAviary owns the existing ground collision plane. Recolor it in
         # place, without adding a raised floor that would change the dynamics.
@@ -161,7 +165,11 @@ class PlannerEnv(OutdoorDroneEnv):
                         baseVisualShapeIndex=canopy, basePosition=[obj.x, obj.y, obj.height+.5], physicsClientId=self.client))
             self.obstacle_ids.append(ident)
         self._box([*self.scene.goal, .025], [.25, .25, .025], appearance['goal_rgba'], collision=False)
+        self._prepare_suite_camera()
         self._camera()
+
+    def _prepare_suite_camera(self):
+        """Allow a suite consumer to finish visual setup before the first frame."""
 
     def _observation(self):
         state = np.concatenate((self.goal - self.raw[:3], self.raw[10:13],

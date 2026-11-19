@@ -6,6 +6,7 @@ __pycache__/
 .DS_Store
 
 # Training data and generated results stay on Studio/NAS, not in Git
+campaign/approved-routes.json
 artifacts/
 data/
 runs/
