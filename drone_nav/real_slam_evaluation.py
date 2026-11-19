@@ -2,9 +2,15 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
+import hashlib
 import json
+import multiprocessing
+import os
 from pathlib import Path
 import random
+import tempfile
 import time
 
 import numpy as np
@@ -13,7 +19,7 @@ import torch
 from .attitude_collection import atomic_json
 from .catalog_collection import CatalogVelocityEnv, PolicyInertialState, reviewed_geometry
 from .planner_sim import PlannerEnv
-from .real_slam_model import MAP_SHAPE, policy_raster
+from .real_slam_model import MAP_SHAPE, RealSlamPolicy, policy_raster
 from .recovery96_env import RecoveryEnv, recovery_scenario
 from .recovery96_evaluation import OUTCOME_POINTS, SCENARIOS, evaluation_plan
 
@@ -95,7 +101,152 @@ def fly(case, act, *, env, slam_factory, guard, map_size=224):
     return {**case, 'status': outcome, 'trace': trace}
 
 
-def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, slam_size, mapper_config, guard):
+def full60_worker_count():
+    value = os.environ.get('DRONE_FULL60_WORKERS', '1')
+    if value not in ('1', '2', '3', '4'):
+        raise ValueError('DRONE_FULL60_WORKERS must be an integer from 1 through 4')
+    return int(value)
+
+
+def policy_flight(model, case, *, slam_factory, slam_size, guard):
+    device = next(model.parameters()).device
+    hidden = model.initial_state(1)
+
+    @torch.inference_mode()
+    def act(frame, state, raster):
+        nonlocal hidden
+        action, hidden = model(torch.from_numpy(frame[None]).to(device),
+                               torch.from_numpy(state[None]).to(device),
+                               torch.from_numpy(raster[None]).to(device), hidden)
+        return action[0].cpu().numpy()
+
+    env = Full60Env(slam_size=slam_size, max_steps=1200 if case['scenario'] == 'baseline' else 400)
+    try:
+        return fly(case, act, env=env, slam_factory=slam_factory, guard=guard, map_size=model.map_size)
+    finally:
+        env.close()
+
+
+_worker_policy = None
+_worker_settings = None
+
+
+def _initialize_worker(snapshot, device, slam_factory, slam_size, map_size):
+    global _worker_policy, _worker_settings
+    torch.set_num_threads(1)
+    torch.mps.set_per_process_memory_fraction(.20)
+    _worker_policy = RealSlamPolicy(map_size=map_size)
+    _worker_policy.load_state_dict(torch.load(snapshot, map_location='cpu', weights_only=True), strict=True)
+    _worker_policy.to(device).eval()
+    _worker_settings = dict(slam_factory=slam_factory, slam_size=slam_size)
+
+
+def _worker_flight(case):
+    # The parent calls the campaign guard while this isolated flight runs.
+    return policy_flight(_worker_policy, case, guard=lambda: None, **_worker_settings)
+
+
+def _parallel_flights(model, cases, workers, slam_factory, slam_size, guard):
+    device = str(next(model.parameters()).device)
+    if type(model) is not RealSlamPolicy or not device.startswith('mps'):
+        raise ValueError('Parallel Full60 requires the real Stella policy on MPS')
+    with tempfile.TemporaryDirectory(prefix='full60-snapshot-') as temp:
+        snapshot = Path(temp) / 'weights.pt'
+        torch.save({key: tensor.detach().cpu() for key, tensor in model.state_dict().items()}, snapshot)
+        context = multiprocessing.get_context('spawn')
+        executor = ProcessPoolExecutor(max_workers=min(workers, len(cases)), mp_context=context,
+                                       initializer=_initialize_worker,
+                                       initargs=(snapshot, device, slam_factory, slam_size, model.map_size))
+        pending = set()
+        try:
+            for case in cases:
+                pending.add(executor.submit(_worker_flight, case))
+            while pending:
+                guard()
+                ready, pending = wait(pending, timeout=.15, return_when=FIRST_COMPLETED)
+                for job in ready:
+                    yield job.result()
+        finally:
+            if pending:
+                # Python 3.10 has no public hard-stop method for active futures.
+                for job in pending:
+                    job.cancel()
+                for process in tuple((executor._processes or {}).values()):
+                    if process.is_alive():
+                        process.terminate()
+            executor.shutdown(cancel_futures=True)
+
+
+def _scheduled_flights(model, pending, rows, workers, slam_factory, slam_size, guard, fallback):
+    if workers > 1 and len(pending) > 1:
+        try:
+            yield from _parallel_flights(model, pending, workers, slam_factory, slam_size, guard)
+            return
+        except (BrokenProcessPool, torch.OutOfMemoryError) as exc:
+            fallback(exc)
+        except RuntimeError as exc:
+            if 'mps backend out of memory' not in str(exc).lower():
+                raise
+            fallback(exc)
+    for case in pending:
+        if case['episode_id'] not in rows:
+            yield policy_flight(model, case, slam_factory=slam_factory, slam_size=slam_size, guard=guard)
+
+
+def _check_completed_row(row, case):
+    if any(row.get(key) != value for key, value in case.items()) or row.get('status') not in OUTCOME_POINTS:
+        raise ValueError('Completed flight differs from the registered case')
+    trace = row.get('trace')
+    cap = 1200 if case['scenario'] == 'baseline' else 400
+    if not isinstance(trace, list) or not 1 <= len(trace) <= cap:
+        raise ValueError('Completed flight has an invalid trace length')
+    prior_pose_time = 0.
+    for i, sample in enumerate(trace):
+        diagnostic = sample['post_action_privileged_diagnostic']
+        time_at_pose = diagnostic['timestamp']
+        action = np.asarray(sample['action'])
+        position = np.asarray(diagnostic['world_position'])
+        if (sample['step'] != i or not np.isclose(sample['timestamp'], i/20, rtol=0, atol=1e-7)
+                or not prior_pose_time < time_at_pose <= (i+1)/20+1e-7
+                or action.shape != (3,) or not np.isfinite(action).all() or np.any(np.abs(action) > 1.000001)
+                or position.shape != (3,) or not np.isfinite(position).all()
+                or sample['tracking_status'] not in ('initializing', 'tracked', 'lost')
+                or type(diagnostic['success']) is not bool or type(diagnostic['collision']) is not bool
+                or (i != len(trace)-1 and (diagnostic['success'] or diagnostic['collision']))):
+            raise ValueError('Completed flight has an invalid control trace')
+        prior_pose_time = time_at_pose
+    last = trace[-1]['post_action_privileged_diagnostic']
+    status = row['status']
+    if ((status == 'collision') != last['collision']
+            or (status == 'success') != last['success']
+            or (status == 'timeout' and len(trace) != cap)):
+        raise ValueError('Completed flight terminal status disagrees with its trace')
+
+
+def _resume_flights(path, result, plan):
+    raw = Path(path).read_bytes()
+    previous = json.loads(raw)
+    if (any(previous.get(key) != result[key] for key in (
+            'model_contract', 'map_size', 'map_preprocessing', 'split', 'epoch', 'checkpoint_sha256', 'teacher_used', 'simulator_only',
+            'registration', 'suite', 'registered_plan', 'route_ids', 'mapper_config',
+            'mapper_realtime_target_fps', 'outcome_points'))
+            or any(key in previous and previous[key] != result[key] for key in ('engine_identity', 'slam_size'))
+            or previous.get('complete') is not False):
+        raise ValueError('Interrupted Full60 artifact identity differs')
+    cases = {case['episode_id']: case for case in plan}
+    rows = {}
+    for row in previous['flights']:
+        episode_id = row['episode_id']
+        if episode_id not in cases or episode_id in rows:
+            raise ValueError('Interrupted Full60 case is unknown or duplicated')
+        _check_completed_row(row, cases[episode_id])
+        rows[episode_id] = row
+    return rows, {'path': str(Path(path).resolve()), 'sha256': hashlib.sha256(raw).hexdigest(),
+                  'completed_cases': len(rows), 'legacy_engine_identity': 'engine_identity' not in previous}
+
+
+def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, slam_size, mapper_config, guard,
+             resume_from=None, engine_identity=None):
     dev = {(route['seed'], route['family']): route for route in routes if route['split'] == 'development'}
     plan = evaluation_plan('full')
     layouts = {(row['seed'], row['family']) for row in plan}
@@ -103,9 +254,8 @@ def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, s
         raise ValueError('Reviewed development layouts differ from registered historical full60')
     for route in dev.values():
         reviewed_geometry(route)
+    workers = full60_worker_count()
     output = Path(output)
-    with output.open('x'):
-        pass
     metadata = model.metadata()
     result = {'model_contract': metadata['model_contract'], 'map_size': model.map_size,
               'map_preprocessing': metadata['map_preprocessing'], 'split': 'development', 'epoch': epoch,
@@ -114,34 +264,45 @@ def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, s
               'registered_plan': plan, 'route_ids': [route['id'] for route in dev.values()],
               'comparison': 'Historical full60 physical task and index, with textured RGB, Stella and IMU observations',
               'historical_reference_percent': 60.25, 'mapper_config': mapper_config,
+              'engine_identity': engine_identity, 'slam_size': slam_size, 'evaluation_workers': workers,
               'mapper_realtime_target_fps': 20,
               'flights': [], 'complete': False, 'score': None,
               'score_definition': '0.7 baseline + 0.15 overshoot + 0.15 cross-track outcome index',
               'outcome_points': OUTCOME_POINTS}
+    rows = {}
+    if resume_from is not None:
+        if Path(resume_from).resolve() == output.resolve():
+            raise ValueError('Use a fresh Full60 output when resuming')
+        rows, result['resume_source'] = _resume_flights(resume_from, result, plan)
+    cases = {case['episode_id']: case for case in plan}
+    pending = [case for case in plan if case['episode_id'] not in rows]
+    result['flights'] = [rows[key] for key in cases if key in rows]
+    with output.open('x'):
+        pass
+    atomic_json(output, result)
     rng = random.getstate(), np.random.get_state(), torch.get_rng_state(), torch.mps.get_rng_state()
     was_training = model.training
-    device = next(model.parameters()).device
     try:
         model.eval()
-        for case in plan:
-            hidden = model.initial_state(1)
-
-            @torch.inference_mode()
-            def act(frame, state, raster):
-                nonlocal hidden
-                action, hidden = model(torch.from_numpy(frame[None]).to(device),
-                                       torch.from_numpy(state[None]).to(device),
-                                       torch.from_numpy(raster[None]).to(device), hidden)
-                return action[0].cpu().numpy()
-
-            env = Full60Env(slam_size=slam_size, max_steps=1200 if case['scenario'] == 'baseline' else 400)
-            try:
-                row = fly(case, act, env=env, slam_factory=slam_factory, guard=guard, map_size=model.map_size)
-            finally:
-                env.close()
-            result['flights'].append(row)
+        def fallback(exc):
+            result['worker_fallback'] = {'reason': f'{type(exc).__name__}: {exc}', 'cases_saved': len(rows)}
             atomic_json(output, result)
-            print(json.dumps(dict(evaluation_epoch=epoch, episode_id=case['episode_id'], status=row['status'])), flush=True)
+
+        flights = _scheduled_flights(model, pending, rows, workers, slam_factory, slam_size, guard, fallback)
+        try:
+            for row in flights:
+                episode_id = row['episode_id']
+                if episode_id in rows or episode_id not in cases:
+                    raise ValueError('Evaluation returned an unknown or duplicated case')
+                _check_completed_row(row, cases[episode_id])
+                rows[episode_id] = row
+                result['flights'] = [rows[key] for key in cases if key in rows]
+                atomic_json(output, result)
+                print(json.dumps(dict(evaluation_epoch=epoch, episode_id=episode_id, status=row['status'])), flush=True)
+        finally:
+            flights.close()
+        if len(rows) != len(plan):
+            raise ValueError('Evaluation lost registered cases')
         outcomes = Counter(row['status'] for row in result['flights'])
         indices = {scenario: sum(OUTCOME_POINTS[r['status']] for r in result['flights']
                                  if r['scenario'] == scenario) / 20 for scenario in SCENARIOS}

@@ -56,3 +56,49 @@ def test_snapshot_redacts_runtime_paths_and_has_no_mutating_endpoint(tmp_path):
         with pytest.raises(ValueError):DASH.validate_host(host)
     assert 'Background flight evaluation' in DASH.HTML and 'Partial, failed and pending evaluations have no score.' in DASH.HTML
     assert '<script src=' not in DASH.HTML
+
+
+def test_comparison_retries_choose_furthest_valid_prefix_or_complete(tmp_path):
+    arm=tmp_path/'train-map96-50';arm.mkdir()
+    sha='a'*64
+    write(arm,'epoch-005.json',{'map_size':96,'checkpoint_sha256':sha})
+    plan=[{'scenario':scenario,'id':i} for scenario in
+          ('baseline','near-goal-overshoot','cross-track-late-correction') for i in range(20)]
+    base={'registration':'stella-full60-recovery96-task-v1','epoch':5,'suite':'full',
+          'map_size':96,'teacher_used':False,'checkpoint_sha256':sha,'registered_plan':plan,
+          'complete':False}
+    def result(n, **extra):
+        return {**base,'flights':[{**case,'status':'success'} for case in plan[:n]],**extra}
+    write(arm,'evaluation-005.json',result(4))
+    write(arm,'evaluation-005-retry-001.json',result(6))
+    write(arm,'evaluation-005-retry-002.json',result(8,teacher_used=True))
+    row=DASH.comparison_snapshot(tmp_path)['arms'][0]['evaluations'][0]
+    assert row['state']=='in progress' and row['flights']==6 and row['index'] is None
+    write(arm,'evaluation-005-retry-003.json',result(60,complete=True,score_percent=100.))
+    row=DASH.comparison_snapshot(tmp_path)['arms'][0]['evaluations'][0]
+    assert row['state']=='complete' and row['flights']==60 and row['index']==pytest.approx(100.)
+    write(arm,'evaluation-005-retry-003.json',result(60,complete=True,score_percent=99.))
+    row=DASH.comparison_snapshot(tmp_path)['arms'][0]['evaluations'][0]
+    assert row['state']=='in progress' and row['flights']==6 and row['index'] is None
+
+
+def test_parallel_partial_allows_only_ordered_unique_registered_subsequence(tmp_path):
+    arm=tmp_path/'train-map96-50';arm.mkdir();sha='b'*64
+    write(arm,'epoch-005.json',{'map_size':96,'checkpoint_sha256':sha})
+    plan=[{'scenario':s,'id':i} for s in
+          ('baseline','near-goal-overshoot','cross-track-late-correction') for i in range(20)]
+    base={'registration':'stella-full60-recovery96-task-v1','epoch':5,'suite':'full',
+          'map_size':96,'teacher_used':False,'checkpoint_sha256':sha,'registered_plan':plan,
+          'complete':False,'evaluation_workers':3}
+    def result(indices, **kw):
+        return {**base,'flights':[{**plan[i],'status':'success'} for i in indices],**kw}
+    def row(): return DASH.comparison_snapshot(tmp_path)['arms'][0]['evaluations'][0]
+    write(arm,'evaluation-005.json',result([0,2])); assert row()['flights']==2 and row()['index'] is None
+    write(arm,'evaluation-005.json',result([0,2],evaluation_workers=1)); assert row()['state']=='unverified'
+    write(arm,'evaluation-005.json',result([0,1],evaluation_workers=1)); assert row()['flights']==2 and row()['index'] is None
+    write(arm,'evaluation-005.json',result(list(range(60)),evaluation_workers=1,complete=True,score_percent=100)); assert row()['index']==pytest.approx(100)
+    write(arm,'evaluation-005.json',result([0,2],evaluation_workers=5)); assert row()['state']=='unverified'
+    write(arm,'evaluation-005.json',result([2,0])); assert row()['state']=='unverified'
+    write(arm,'evaluation-005.json',result([0,0])); assert row()['state']=='unverified'
+    write(arm,'evaluation-005.json',result([0,2],complete=True,score_percent=100)); assert row()['index'] is None
+    write(arm,'evaluation-005.json',result(list(range(60)),complete=True,score_percent=100)); assert row()['index']==pytest.approx(100)
