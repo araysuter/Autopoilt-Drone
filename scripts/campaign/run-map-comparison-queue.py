@@ -41,6 +41,12 @@ def acquire(path):
     return handle
 
 
+def mps_oom(text):
+    lower = text.lower()
+    return ('mps backend out of memory' in lower or 'mps out of memory' in lower
+            or 'out of memory on mps' in lower)
+
+
 def archive_worker(root):
     status, receipt = root / 'publication-status.json', root / 'archive-receipt.json'
     with acquire(root / 'archive-queue.lock'):
@@ -83,6 +89,11 @@ def main():
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--parent', type=Path)
     parser.add_argument('--archive-worker', action='store_true')
+    parser.add_argument('--batch-size', type=int, default=2)
+    parser.add_argument('--initial-batch-epochs', type=int, default=0)
+    parser.add_argument('--loader-workers', type=int, default=0)
+    parser.add_argument('--cache-gib-96', type=float, default=0)
+    parser.add_argument('--cache-gib-224', type=float, default=0)
     args = parser.parse_args()
     root = args.root.resolve()
     if args.archive_worker:
@@ -90,15 +101,24 @@ def main():
         return
     if args.parent is None:
         parser.error('--parent is required')
+    if (args.batch_size < 1 or not 0 <= args.initial_batch_epochs <= 50 or args.loader_workers < 0
+            or min(args.cache_gib_96, args.cache_gib_224) < 0):
+        parser.error('Invalid batch, initial epoch, loader or cache setting')
     parent = args.parent.resolve()
     source, collection = root / 'replay-source', root / 'collection'
     catalog, bridge, vocab = root / 'approved-routes.json', root / 'replay-bin/drone-stella-bridge', root / 'replay-bin/orb_vocab.fbow'
     receipt, publication = root / 'archive-receipt.json', root / 'publication-status.json'
     arms = [{'map_size': size, 'directory': str(root / f'train-map{size}-50'), 'state': 'queued'} for size in (96, 224)]
+    previous_queue_path = root / 'training-queue.json'
+    previous_queue = json.loads(previous_queue_path.read_text()) if previous_queue_path.exists() else {}
     queue = {'schema': 'map-comparison-queue-v1', 'parent': str(parent), 'parent_sha256': PARENT_SHA256,
-             'seed': 20261119, 'batch_size': 2, 'chunk_size': 32, 'epochs': 50,
+             'seed': 20261119, 'batch_size': args.batch_size, 'initial_batch_epochs': args.initial_batch_epochs,
+             'loader_workers': args.loader_workers, 'cache_gib_96': args.cache_gib_96,
+             'cache_gib_224': args.cache_gib_224, 'chunk_size': 32, 'epochs': 50,
              'dataset_state': 'waiting', 'publication': {'state': 'waiting', 'receipt': str(receipt)},
              'training_state': 'waiting', 'arms': arms}
+    if previous_queue.get('oom_recovery'):
+        queue['oom_recovery'] = previous_queue['oom_recovery']
 
     def save():
         if publication.exists():
@@ -131,6 +151,10 @@ def main():
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             queue['training_state'] = 'running'
             save()
+            recovered_oom = bool(queue.get('oom_recovery'))
+            effective_workers = 0 if recovered_oom else args.loader_workers
+            effective_cache = ({96: 0, 224: 0} if recovered_oom else
+                               {96: args.cache_gib_96, 224: args.cache_gib_224})
             for arm in arms:
                 output = Path(arm['directory'])
                 status_path = output / 'status.json'
@@ -139,29 +163,49 @@ def main():
                     arm['state'] = 'complete'
                     save()
                     continue
-                if output.exists():
-                    with acquire(output / 'run.lock'):
-                        checkpoints = sorted(output.glob('epoch-*.pt'))
-                        if not checkpoints and any(p.name != 'run.lock' for p in output.iterdir()):
-                            preserved = output.with_name(output.name + f'.interrupted-{time.time_ns()}')
-                            output.rename(preserved)
-                            arm['preserved_interrupted_directory'] = str(preserved)
-                else:
-                    checkpoints = []
-                cmd = [sys.executable, '-u', '-m', 'drone_nav.real_slam_training', '--data', str(collection),
+                while True:
+                    if output.exists():
+                        with acquire(output / 'run.lock'):
+                            checkpoints = sorted(output.glob('epoch-*.pt'))
+                            if not checkpoints and any(p.name != 'run.lock' for p in output.iterdir()):
+                                preserved = output.with_name(output.name + f'.interrupted-{time.time_ns()}')
+                                output.rename(preserved)
+                                arm.setdefault('preserved_interrupted_directories', []).append(str(preserved))
+                    else:
+                        checkpoints = []
+                    cmd = [sys.executable, '-u', '-m', 'drone_nav.real_slam_training', '--data', str(collection),
                        '--catalog', str(catalog), '--parent', str(parent), '--bridge', str(bridge),
                        '--vocabulary', str(vocab), '--output', str(output), '--epochs', '50', '--map-size',
-                       str(arm['map_size']), '--seed', '20261119', '--batch-size', '2', '--chunk-size', '32']
-                if checkpoints:
-                    cmd.extend(['--resume', str(checkpoints[-1])])
-                with (root / f"train-map{arm['map_size']}-50.log").open('a') as log:
-                    child = subprocess.Popen(cmd, cwd=source, env=env, stdout=log, stderr=subprocess.STDOUT)
-                    arm.update(state='running', pid=child.pid, status_path=str(status_path), command=cmd)
-                    save()
-                    while child.poll() is None:
-                        time.sleep(15)
+                       str(arm['map_size']), '--seed', '20261119', '--batch-size', str(args.batch_size),
+                       '--chunk-size', '32', '--initial-batch-epochs', str(args.initial_batch_epochs),
+                       '--loader-workers', str(effective_workers), '--episode-cache-gib',
+                       str(effective_cache[arm['map_size']])]
+                    if checkpoints:
+                        cmd.extend(['--resume', str(checkpoints[-1])])
+                    log_path = root / f"train-map{arm['map_size']}-50.log"
+                    offset = log_path.stat().st_size if log_path.exists() else 0
+                    with log_path.open('a') as log:
+                        child = subprocess.Popen(cmd, cwd=source, env=env, stdout=log, stderr=subprocess.STDOUT)
+                        arm.update(state='running', pid=child.pid, status_path=str(status_path), command=cmd)
                         save()
+                        while child.poll() is None:
+                            time.sleep(15)
+                            save()
                     if child.returncode:
+                        with log_path.open('rb') as log:
+                            log.seek(offset)
+                            failure_log = log.read().decode('utf-8', errors='replace')
+                        if (not recovered_oom and (effective_workers or any(effective_cache.values()))
+                                and mps_oom(failure_log)):
+                            recovered_oom = True
+                            queue['oom_recovery'] = {'arm': arm['map_size'], 'exit_code': child.returncode,
+                                'previous_workers': effective_workers, 'previous_cache_gib': effective_cache.copy(),
+                                'effective_workers': 0, 'effective_cache_gib': 0,
+                                'batch_size_unchanged': args.batch_size, 'retry': 1}
+                            effective_workers, effective_cache = 0, {96: 0, 224: 0}
+                            arm['state'] = 'retrying_oom'
+                            save()
+                            continue
                         arm.update(state='failed', exit_code=child.returncode)
                         raise RuntimeError(f"map {arm['map_size']} trainer exited {child.returncode}")
                     final = json.loads(status_path.read_text())
@@ -169,6 +213,7 @@ def main():
                         raise RuntimeError('Trainer exited without 50 completed epochs')
                     arm['state'] = 'complete'
                     save()
+                    break
             queue['training_state'] = 'complete'
             save()
             while queue['publication']['state'] not in ('complete_restore_verified', 'failed'):
