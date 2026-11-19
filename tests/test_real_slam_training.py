@@ -6,17 +6,18 @@ import pytest
 import torch
 
 from drone_nav.real_slam_data import load_episode, manifest_records, signature, verify_replay_qa
-from drone_nav.real_slam_model import MAP_SHAPE, RealSlamPolicy, load_warmstart
+from drone_nav.real_slam_model import MAP_SHAPE, RealSlamPolicy, load_warmstart, policy_raster
 from drone_nav.recovery96_model import RecoveryPolicy
 from drone_nav.slam96_training import optimizer_for, resume_preflight
 from tests.test_slam_model import TinyBackbone
 
 
-def test_warmstart_preserves_learned_tensors_and_supports_causal_uint8_maps(tmp_path):
+@pytest.mark.parametrize('map_size', [96, 224])
+def test_warmstart_preserves_learned_tensors_and_supports_causal_uint8_maps(tmp_path, map_size):
     torch.manual_seed(7)
     torch.set_num_threads(2)
     parent = RecoveryPolicy(backbone=TinyBackbone())
-    model = RealSlamPolicy(backbone=TinyBackbone())
+    model = RealSlamPolicy(map_size=map_size, backbone=TinyBackbone())
     load_warmstart(model, dict(metadata=parent.metadata(), epoch=5, trained=True, model=parent.state_dict()))
     for name, value in model.named_parameters():
         torch.testing.assert_close(value, parent.state_dict()[name], atol=0, rtol=0)
@@ -24,7 +25,7 @@ def test_warmstart_preserves_learned_tensors_and_supports_causal_uint8_maps(tmp_
     assert not torch.equal(model.state_scale, parent.state_scale)
 
     images = torch.randint(256, (2, 224, 224, 3), dtype=torch.uint8)
-    maps = torch.randint(2, (2, *MAP_SHAPE), dtype=torch.uint8)
+    maps = torch.randint(2, (2, *model.map_shape), dtype=torch.uint8)
     state = torch.rand((2, 13))
     model.eval()
     batched, expected_hidden = model.sequence(images[None], state[None], maps[None])
@@ -42,6 +43,18 @@ def test_warmstart_preserves_learned_tensors_and_supports_causal_uint8_maps(tmp_
                               {'model_contract': model.metadata()['model_contract']},
                               critical_probability=.5, device='cpu', map_dtype=torch.uint8)
     assert report['passed']
+
+
+def test_binary_presence_pooling_preserves_channels_full_extent_and_frame_order():
+    native = np.zeros((2, *MAP_SHAPE), np.uint8)
+    native[0, 0, 0, 0] = native[0, 1, 112, 112] = native[0, 2, 223, 223] = 1
+    native[0, 0, 1, 1] = 1
+    reduced = policy_raster(native, 96)
+    assert reduced.shape == (2, 3, 96, 96) and reduced.dtype == np.uint8
+    assert reduced[0, 0, 0, 0] == reduced[0, 1, 48, 48] == reduced[0, 2, 95, 95] == 1
+    assert int(reduced.sum()) == 3 and not reduced[1].any()
+    assert policy_raster(native, 224) is native
+    np.testing.assert_array_equal(policy_raster(native[0], 96), reduced[0])
 
 
 def test_flight_ingress_checks_index_alignment_and_tracking(tmp_path):

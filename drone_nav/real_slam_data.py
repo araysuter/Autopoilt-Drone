@@ -9,12 +9,12 @@ import numpy as np
 import torch
 
 from .levit_training import digest
-from .real_slam_model import MAP_SHAPE
+from .real_slam_model import MAP_SHAPE, policy_raster
 
 DATA_CONTRACT = 'catalog-stella-velocity-v1'
 
 
-def load_episode(record):
+def load_episode(record, *, map_size=224):
     path = record['path']
     if signature(path) != record['signature']:
         raise ValueError(f'Changed flight data: {path}')
@@ -40,7 +40,7 @@ def load_episode(record):
     if maps.max() > 1 or any(np.any(frame) for frame, state in zip(maps, statuses) if state != 'tracked'):
         raise ValueError(f'Stale Stella raster: {path}')
     return {name: torch.from_numpy(value) for name, value in
-            (('images', frames), ('state', states), ('maps', maps), ('actions', actions))}
+            (('images', frames), ('state', states), ('maps', policy_raster(maps, map_size)), ('actions', actions))}
 
 
 def verify_replay_qa(record):

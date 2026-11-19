@@ -1,0 +1,47 @@
+--- a/drone_nav/catalog_collection.py
++++ b/drone_nav/catalog_collection.py
+@@ -382,31 +382,20 @@
+ 
+     def action(self):
+         pos, yaw = self.env.raw[:2], self.env.raw[9]
+-        first = min(len(self.segments)-1, int(np.searchsorted(self.arc, self.progress_m, side='right'))-1)
+-        end = min(len(self.segments), int(np.searchsorted(self.arc, self.progress_m+.65, side='right')))
+-        origins, segments = self.path[first:end], self.segments[first:end]
+-        lengths = self.segment_lengths[first:end]
+-        fractions = np.clip(np.einsum('ij,ij->i', pos-origins, segments)/lengths**2, 0., 1.)
+-        # Nearest continuous projection avoids equilibria between route samples
+-        # when a tight fillet requires a low feedforward speed.
+-        fractions[0] = max(fractions[0], (self.progress_m-self.arc[first])/lengths[0])
+-        projections = origins + fractions[:, None]*segments
+-        nearest = int(np.argmin(np.linalg.norm(projections-pos, axis=1)))
+-        segment = first+nearest
+-        current = self.progress_m = self.arc[segment]+fractions[nearest]*lengths[nearest]
+-        near = int(np.searchsorted(self.arc, current+.35, side='right'))
++        # Advance a small virtual target in route order, only while the actual
++        # vehicle remains close enough to it to follow the short launch hairpin.
++        current = self.progress_m
++        segment = min(len(self.segments)-1, int(np.searchsorted(self.arc, current, side='right'))-1)
++        near = int(np.searchsorted(self.arc, current+.22, side='right'))
+         bend = float(np.max(self.curvature[segment:near]))
+-        goal_distance = self.arc[-1]-current
+-        speed = min(self.speed, .55 / max(bend, 1e-8), max(.12, .9*goal_distance))
+-        # Feedforward tangent plus cross-track correction. Shorten steering
+-        # preview in tight curves so the vehicle does not take the inside chord.
+-        preview = min(.17, max(.035, .23*speed))
+-        ahead = min(len(self.path)-1, int(np.searchsorted(self.arc, current+preview)))
+-        goal_yaw = self.headings[ahead]
+-        tangent = np.array([np.cos(goal_yaw), np.sin(goal_yaw)])
+-        desired = speed * tangent + 2.1 * (projections[nearest]-pos)
+-        if goal_distance < .4:
+-            desired = 1.45 * (self.path[-1]-pos)
++        speed = min(self.speed, max(.085, .55/max(bend, 1e-8)))
++        target = np.array([np.interp(current, self.arc, self.path[:, axis]) for axis in range(2)])
++        if np.linalg.norm(target-pos) < max(.055, .42*speed):
++            current = self.progress_m = min(self.arc[-1], current+speed/20)
++            target = np.array([np.interp(current, self.arc, self.path[:, axis]) for axis in range(2)])
++        heading_index = min(len(self.path)-1, int(np.searchsorted(self.arc, current, side='right'))-1)
++        goal_yaw = self.headings[heading_index]
++        desired = 3.4 * (target-pos)
+         desired *= min(1., self.speed / max(np.linalg.norm(desired), 1e-8))
+         yaw_rate = np.clip(2.2*wrapped(goal_yaw-yaw), -.8, .8)
+         return normalized_velocity_action(np.r_[world_to_heading(desired, yaw), yaw_rate])

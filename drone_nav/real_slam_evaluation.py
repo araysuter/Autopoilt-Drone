@@ -13,7 +13,7 @@ import torch
 from .attitude_collection import atomic_json
 from .catalog_collection import CatalogVelocityEnv, PolicyInertialState, reviewed_geometry
 from .planner_sim import PlannerEnv
-from .real_slam_model import MAP_SHAPE, MODEL_CONTRACT
+from .real_slam_model import MAP_SHAPE, policy_raster
 from .recovery96_env import RecoveryEnv, recovery_scenario
 from .recovery96_evaluation import OUTCOME_POINTS, SCENARIOS, evaluation_plan
 
@@ -44,7 +44,7 @@ class Full60Env(CatalogVelocityEnv):
 
 
 
-def fly(case, act, *, env, slam_factory, guard):
+def fly(case, act, *, env, slam_factory, guard, map_size=224):
     obs = env.reset_case(case)
     inertial = PolicyInertialState(env)
     trace = []
@@ -69,7 +69,7 @@ def fly(case, act, *, env, slam_factory, guard):
             if vision.raster.shape != MAP_SHAPE or vision.raster.dtype != np.uint8:
                 raise ValueError('Development Stella raster contract differs')
             state = inertial.update(obs)
-            action = np.asarray(act(frame, state, vision.raster), dtype=np.float32)
+            action = np.asarray(act(frame, state, policy_raster(vision.raster, map_size)), dtype=np.float32)
             if action.shape != (3,) or not np.isfinite(action).all() or np.any(np.abs(action) > 1.000001):
                 raise ValueError('Invalid autonomous action')
             obs, _, done, truncated, info = env.step(action)
@@ -106,7 +106,9 @@ def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, s
     output = Path(output)
     with output.open('x'):
         pass
-    result = {'model_contract': MODEL_CONTRACT, 'split': 'development', 'epoch': epoch,
+    metadata = model.metadata()
+    result = {'model_contract': metadata['model_contract'], 'map_size': model.map_size,
+              'map_preprocessing': metadata['map_preprocessing'], 'split': 'development', 'epoch': epoch,
               'checkpoint_sha256': checkpoint_sha256, 'teacher_used': False,
               'simulator_only': True, 'registration': REGISTRATION, 'suite': 'full',
               'registered_plan': plan, 'route_ids': [route['id'] for route in dev.values()],
@@ -134,7 +136,7 @@ def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, s
 
             env = Full60Env(slam_size=slam_size, max_steps=1200 if case['scenario'] == 'baseline' else 400)
             try:
-                row = fly(case, act, env=env, slam_factory=slam_factory, guard=guard)
+                row = fly(case, act, env=env, slam_factory=slam_factory, guard=guard, map_size=model.map_size)
             finally:
                 env.close()
             result['flights'].append(row)

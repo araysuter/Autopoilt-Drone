@@ -15,7 +15,7 @@ import torch
 
 from .levit_training import atomic_json, digest, swapouts
 from .real_slam_data import load_episode, manifest_records, verify_replay_qa
-from .real_slam_model import MODEL_CONTRACT, PARENT_SHA256, RealSlamPolicy, load_warmstart
+from .real_slam_model import MAP_PREPROCESSING, MODEL_CONTRACTS, PARENT_SHA256, RealSlamPolicy, load_warmstart
 from .slam96_training import (checkpoint, critical_mask, optimizer_for, restore_checkpoint,
                               resume_preflight, set_epoch_lr, summarize, train_batch)
 from .velocity_training import mirror_file, strict_mps, verified_nas_path
@@ -63,10 +63,10 @@ def prepare(args, routes, catalog_sha, stella, camera, mapper_config, guard):
     return records, manifests, probability, coverage
 
 
-def episode_batch(records):
+def episode_batch(records, *, map_size=224):
     episodes = []
     for record in records:
-        episode = load_episode(record)
+        episode = load_episode(record, map_size=map_size)
         episode['critical'] = critical_mask(episode['actions'], record['scenario'] != 'baseline')
         episodes.append(episode)
     return episodes
@@ -93,6 +93,8 @@ def run(args):
     from .catalog_replay import LOSS_RECOVERY_CONFIG, make_replay_slam
     from .real_slam_evaluation import evaluate
 
+    model_contract = MODEL_CONTRACTS[args.map_size]
+    map_preprocessing = MAP_PREPROCESSING[args.map_size]
     strict_mps()
     torch.mps.set_per_process_memory_fraction(.35)
     if args.nas is not None:
@@ -129,7 +131,7 @@ def run(args):
 
     def status(stage, **fields):
         atomic_json(args.output / 'status.json', dict(stage=stage, trainer_contract=TRAINER_CONTRACT,
-                    model_contract=MODEL_CONTRACT, run_id=args.output.name, device='mps', simulator_only=True,
+                    model_contract=model_contract, map_size=args.map_size, run_id=args.output.name, device='mps', simulator_only=True,
                     last_complete_epoch=epoch_done, epochs=args.epochs, cumulative_wall_seconds=elapsed(),
                     host_new_swapouts=swapouts() - before_swap,
                     updated=time.time(), **fields))
@@ -145,7 +147,8 @@ def run(args):
             pending.replace(receipt_path)
         mirror(receipt_path)
         epoch_done = receipt['epoch']
-        latest = dict(epoch=epoch_done, checkpoint_sha256=sha, path=str(path))
+        latest = dict(epoch=epoch_done, checkpoint_sha256=sha, path=str(path),
+                      model_contract=model_contract, map_size=args.map_size)
         atomic_json(args.output / 'latest.json', latest)
         best_validation = args.output / 'best-validation.json'
         mse = receipt['metrics']['validation']['mse']
@@ -162,7 +165,9 @@ def run(args):
         attempt = 0
         while artifact.exists():
             previous = json.loads(artifact.read_text() or '{}')
-            if previous.get('complete') is True and previous.get('checkpoint_sha256') == sha:
+            if (previous.get('complete') is True and previous.get('checkpoint_sha256') == sha
+                    and previous.get('model_contract') == model_contract
+                    and previous.get('map_size', 224) == args.map_size):
                 result = previous
                 mirror(artifact)
                 break
@@ -212,7 +217,8 @@ def run(args):
         atomic_json(args.output / 'dataset-coverage.json', coverage)
         mirror(args.output / 'dataset-coverage.json')
         module_dir = Path(__file__).resolve().parent
-        identity = dict(trainer_contract=TRAINER_CONTRACT, model_contract=MODEL_CONTRACT,
+        identity = dict(trainer_contract=TRAINER_CONTRACT, model_contract=model_contract, map_size=args.map_size,
+                        map_preprocessing=map_preprocessing,
                         source_sha256={name: digest(module_dir / name) for name in SOURCE_FILES},
                         manifests=manifests, catalog_sha256=catalog_sha, parent_sha256=PARENT_SHA256,
                         parent_weight_transfer='all learned tensors; updated IMU scale buffer; fresh AdamW and seeded RNG',
@@ -220,7 +226,7 @@ def run(args):
                         seed=args.seed, batch_size=args.batch_size, chunk_size=args.chunk_size,
                         critical_probability=probability, total_epochs=50, evaluation_every=5,
                         nas_mirror_requested=args.nas is not None)
-        model = RealSlamPolicy()
+        model = RealSlamPolicy(map_size=args.map_size)
         load_warmstart(model, torch.load(args.parent, map_location='cpu', weights_only=False))
         if not all(parameter.requires_grad for parameter in model.parameters()):
             raise RuntimeError('Every model parameter must be trainable')
@@ -249,7 +255,7 @@ def run(args):
         atomic_json(args.output / 'identity.json', identity)
         mirror(args.output / 'identity.json')
         if not args.resume:
-            preflight = resume_preflight(model, optimizer, episode_batch(records['train'][:args.batch_size]),
+            preflight = resume_preflight(model, optimizer, episode_batch(records['train'][:args.batch_size], map_size=args.map_size),
                                          args.output / 'resume-preflight.pt', identity, critical_probability=probability,
                                          chunk_size=args.chunk_size, map_dtype=torch.uint8, guard=guard)
             atomic_json(args.output / 'preflight.json', preflight)
@@ -269,7 +275,7 @@ def run(args):
                 flights_done = 0
                 for batch in order:
                     guard()
-                    episodes = episode_batch(batch)
+                    episodes = episode_batch(batch, map_size=args.map_size)
                     value = train_batch(model, optimizer, episodes, chunk_size=args.chunk_size,
                                         critical_probability=probability, training=training,
                                         map_dtype=torch.uint8, guard=guard)
@@ -287,6 +293,7 @@ def run(args):
             temp = destination.with_suffix('.tmp')
             torch.save(checkpoint(model, optimizer, identity, epoch, elapsed()), temp)
             receipt = dict(epoch=epoch, metrics=metrics, checkpoint_sha256=digest(temp),
+                           model_contract=model_contract, map_size=args.map_size,
                            cumulative_wall_seconds=elapsed(), nas_verified=args.nas is not None,
                            host_new_swapouts=swapouts() - before_swap)
             atomic_json(destination.with_suffix('.pending.json'), receipt)
@@ -309,6 +316,7 @@ def main(argv=None):
         parser.add_argument(f'--{name}', type=Path, required=True)
     parser.add_argument('--nas', type=Path)
     parser.add_argument('--resume', type=Path)
+    parser.add_argument('--map-size', type=int, choices=tuple(MODEL_CONTRACTS), default=224)
     parser.add_argument('--epochs', type=int, default=50)
     parser.add_argument('--seed', type=int, default=20261119)
     parser.add_argument('--batch-size', type=int, default=2)
