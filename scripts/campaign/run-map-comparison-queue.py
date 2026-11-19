@@ -92,6 +92,8 @@ def main():
     parser.add_argument('--batch-size', type=int, default=2)
     parser.add_argument('--initial-batch-epochs', type=int, default=0)
     parser.add_argument('--loader-workers', type=int, default=0)
+    parser.add_argument('--eval-workers', type=int, choices=range(1, 5),
+                        help='Independent Full60 flights to evaluate at once')
     parser.add_argument('--cache-gib-96', type=float, default=0)
     parser.add_argument('--cache-gib-224', type=float, default=0)
     args = parser.parse_args()
@@ -111,9 +113,12 @@ def main():
     arms = [{'map_size': size, 'directory': str(root / f'train-map{size}-50'), 'state': 'queued'} for size in (96, 224)]
     previous_queue_path = root / 'training-queue.json'
     previous_queue = json.loads(previous_queue_path.read_text()) if previous_queue_path.exists() else {}
+    eval_workers = args.eval_workers or int(os.environ.get('DRONE_FULL60_WORKERS', previous_queue.get('eval_workers', 1)))
+    if not 1 <= eval_workers <= 4:
+        parser.error('Full60 evaluation requires 1 to 4 workers')
     queue = {'schema': 'map-comparison-queue-v1', 'parent': str(parent), 'parent_sha256': PARENT_SHA256,
              'seed': 20261119, 'batch_size': args.batch_size, 'initial_batch_epochs': args.initial_batch_epochs,
-             'loader_workers': args.loader_workers, 'cache_gib_96': args.cache_gib_96,
+             'loader_workers': args.loader_workers, 'eval_workers': eval_workers, 'cache_gib_96': args.cache_gib_96,
              'cache_gib_224': args.cache_gib_224, 'chunk_size': 32, 'epochs': 50,
              'dataset_state': 'waiting', 'publication': {'state': 'waiting', 'receipt': str(receipt)},
              'training_state': 'waiting', 'arms': arms}
@@ -129,7 +134,7 @@ def main():
     env = {**os.environ, 'PYTHONUNBUFFERED': '1', 'PYTORCH_ENABLE_MPS_FALLBACK': '0',
            'OMP_NUM_THREADS': '2', 'OPENBLAS_NUM_THREADS': '1',
            'PYTHONPATH': f"{source}:{Path.home() / 'ai/drone-levit-001/.runtime/model-deps'}",
-           'HF_XET_CACHE': str(root / 'hf-xet-cache')}
+           'HF_XET_CACHE': str(root / 'hf-xet-cache'), 'DRONE_FULL60_WORKERS': str(eval_workers)}
     with acquire(root / 'map-comparison-queue.lock'):
         save()
         try:

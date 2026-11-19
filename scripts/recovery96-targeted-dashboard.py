@@ -106,6 +106,27 @@ def snapshot(root):
         age_seconds=max(0,time.time()-status_path.stat().st_mtime) if status_path.exists() else None)
 
 
+def _valid_comparison_flights(value, flights, plan, points):
+    """Parallel partials can contain an ordered subsequence of registered cases."""
+    workers = value.get('evaluation_workers')
+    if 'evaluation_workers' in value and (type(workers) is not int or not 1 <= workers <= 4):
+        return False
+    parallel_partial = value.get('complete') is not True and type(workers) is int and 2 <= workers <= 4
+    if not parallel_partial:
+        return all(all(f.get(k) == v for k, v in plan[i].items())
+                   and f.get('status') in points for i, f in enumerate(flights))
+    cursor = 0
+    for flight in flights:
+        if not isinstance(flight, dict) or flight.get('status') not in points:
+            return False
+        while cursor < len(plan) and not all(flight.get(k) == v for k, v in plan[cursor].items()):
+            cursor += 1
+        if cursor == len(plan):
+            return False
+        cursor += 1
+    return True
+
+
 def comparison_snapshot(root):
     """Read the serial Stella experiment without mutating its run files."""
     root = Path(root)
@@ -142,8 +163,7 @@ def comparison_snapshot(root):
                             and _OLD._sha(receipt.get('checkpoint_sha256'))
                             and isinstance(flights, list) and isinstance(plan, list) and len(plan) == 60
                             and len(flights) <= 60
-                            and all(all(f.get(k) == v for k, v in plan[i].items())
-                                    and f.get('status') in points for i, f in enumerate(flights))
+                            and _valid_comparison_flights(value, flights, plan, points)
                             and {scenario: sum(x.get('scenario') == scenario for x in plan) for scenario in scenarios}
                                 == dict.fromkeys(scenarios, 20))
                         if valid:
@@ -157,8 +177,14 @@ def comparison_snapshot(root):
                         if len(_COMPARISON_CACHE) >= 100 and str(path) not in _COMPARISON_CACHE:
                             _COMPARISON_CACHE.pop(next(iter(_COMPARISON_CACHE)))
                         _COMPARISON_CACHE[str(path)] = (fingerprint, candidate.copy())
-                    row = candidate
-                    if row['state'] == 'complete': break
+                    if candidate['state'] == 'complete':
+                        row = candidate
+                        break
+                    if candidate['state'] == 'in progress':
+                        if row['state'] != 'in progress' or candidate['flights'] > row['flights']:
+                            row = candidate
+                    elif row['state'] == 'pending':
+                        row = candidate
                 except (OSError, ValueError, TypeError, KeyError):
                     continue
             rows.append(row)

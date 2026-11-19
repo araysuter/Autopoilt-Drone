@@ -75,16 +75,24 @@ def episode_batch(records, *, map_size=224):
 
 
 def checkpoint_identity(saved, current):
-    """Permit the verified batch-two checkpoint only across an equivalent completed prefix."""
+    """Allow known scheduler predecessors when every training input still matches."""
     if saved['identity'] == current:
         return current
+    sources = dict(current['source_sha256'])
+    sources.update({
+        'real_slam_evaluation.py': '2a72a3798c34a4caea88e658b255aa4660fdfe72f3b7ced0c5b3544fee47dc0c',
+        'real_slam_training.py': '2e63e7fef44b2343b896029644a25529fdc85ab7cb1a46fb3052f9a16b27ad4a',
+    })
+    serial = dict(current, source_sha256=sources)
+    if saved['identity'] == serial:
+        return serial
     epoch = saved['epoch']
     if type(epoch) is not int or (current['batch_size'] != 2 and epoch > current['initial_batch_epochs']):
         raise ValueError('Batch schedule differs over completed training epochs')
     legacy = dict(current)
     legacy.pop('initial_batch_epochs')
     legacy['batch_size'] = 2
-    legacy_sources = dict(current['source_sha256'])
+    legacy_sources = sources.copy()
     # SHA of the deployed paired-map trainer before asynchronous CPU loading.
     legacy_sources['real_slam_training.py'] = '617185f7fd873e2b2bfb8962864f577870854dacba2babee8f69bcd89320e8a6'
     legacy_sources.pop('real_slam_cache.py')
@@ -185,15 +193,26 @@ def run(args):
         stem = f'evaluation-{epoch:03d}'
         artifact = args.output / f'{stem}.json'
         result = None
+        resume_from = None
+        resume_count = 0
         attempt = 0
         while artifact.exists():
             previous = json.loads(artifact.read_text() or '{}')
-            if (previous.get('complete') is True and previous.get('checkpoint_sha256') == sha
+            matches = (previous.get('epoch') == epoch and previous.get('checkpoint_sha256') == sha
                     and previous.get('model_contract') == model_contract
-                    and previous.get('map_size', 224) == args.map_size):
+                    and previous.get('registration') == 'stella-full60-recovery96-task-v1'
+                    and previous.get('mapper_config') == mapper_config
+                    and previous.get('map_size', 224) == args.map_size)
+            if matches and previous.get('complete') is True:
                 result = previous
                 mirror(artifact)
                 break
+            rows = previous.get('flights')
+            if (matches and previous.get('complete') is False and isinstance(rows, list)
+                    and len(rows) > resume_count):
+                resume_from = artifact
+                resume_count = len(rows)
+            del rows, previous
             attempt += 1
             artifact = args.output / f'{stem}-retry-{attempt:03d}.json'
         if result is None:
@@ -201,7 +220,8 @@ def run(args):
                               mapper_config=mapper_config)
             try:
                 result = evaluate(model, routes, artifact, sha, epoch, slam_factory=factory,
-                                  slam_size=slam_size, mapper_config=mapper_config, guard=guard)
+                                  slam_size=slam_size, mapper_config=mapper_config, guard=guard,
+                                  resume_from=resume_from, engine_identity=stella)
             finally:
                 if artifact.exists():
                     mirror(artifact)

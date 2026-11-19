@@ -140,6 +140,7 @@ def test_resume_after_batch_two_prefix_preserves_checkpoint_identity():
     from drone_nav.real_slam_training import checkpoint_identity
 
     previous_sources = {
+        'real_slam_evaluation.py': '2a72a3798c34a4caea88e658b255aa4660fdfe72f3b7ced0c5b3544fee47dc0c',
         'real_slam_training.py': '617185f7fd873e2b2bfb8962864f577870854dacba2babee8f69bcd89320e8a6',
         'real_slam_model.py': 'unchanged',
     }
@@ -157,3 +158,21 @@ def test_resume_after_batch_two_prefix_preserves_checkpoint_identity():
                    dict(source_sha256=dict(previous_sources, **{'real_slam_model.py': 'different'}))]:
         with pytest.raises(ValueError, match='differ'):
             checkpoint_identity(dict(saved, identity=dict(previous, **change)), current)
+
+
+def test_parallel_evaluation_migration_requires_same_training_and_legacy_evaluator():
+    from drone_nav.real_slam_training import checkpoint_identity
+
+    old_sources = {
+        'real_slam_training.py': '2e63e7fef44b2343b896029644a25529fdc85ab7cb1a46fb3052f9a16b27ad4a',
+        'real_slam_evaluation.py': '2a72a3798c34a4caea88e658b255aa4660fdfe72f3b7ced0c5b3544fee47dc0c',
+        'real_slam_cache.py': 'same',
+    }
+    old = dict(source_sha256=old_sources, batch_size=4, initial_batch_epochs=1, seed=7)
+    current = dict(old, source_sha256=dict(old_sources, **{'real_slam_training.py': 'new-trainer',
+                                                          'real_slam_evaluation.py': 'new-evaluator'}))
+    assert checkpoint_identity(dict(identity=old, epoch=5), current) == old
+    for change in [dict(seed=8), dict(batch_size=8),
+                   dict(source_sha256=dict(old_sources, **{'real_slam_evaluation.py': 'other'}))]:
+        with pytest.raises(ValueError):
+            checkpoint_identity(dict(identity=dict(old, **change), epoch=5), current)
