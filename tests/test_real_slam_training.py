@@ -134,3 +134,26 @@ def test_qualified_physics_replay_reports_blank_maps_without_replacement(tmp_pat
     records[0]['tracking_failure'] = 'invalid'
     with pytest.raises(ValueError, match='tracking evidence'):
         verify_replay_qa(records[0])
+
+
+def test_resume_after_batch_two_prefix_preserves_checkpoint_identity():
+    from drone_nav.real_slam_training import checkpoint_identity
+
+    previous_sources = {
+        'real_slam_training.py': '617185f7fd873e2b2bfb8962864f577870854dacba2babee8f69bcd89320e8a6',
+        'real_slam_model.py': 'unchanged',
+    }
+    previous = dict(batch_size=2, seed=17, manifests={'train': 'verified'}, source_sha256=previous_sources)
+    current = dict(previous, batch_size=4, initial_batch_epochs=1,
+                   source_sha256=dict(previous_sources, **{'real_slam_training.py': 'updated',
+                                                            'real_slam_cache.py': 'new'}))
+    saved = dict(identity=previous, epoch=1)
+    assert checkpoint_identity(saved, current) == previous
+    assert checkpoint_identity(dict(identity=current, epoch=2), current) == current
+
+    with pytest.raises(ValueError, match='schedule'):
+        checkpoint_identity(dict(saved, epoch=2), current)
+    for change in [dict(seed=9), dict(manifests={'train': 'different'}),
+                   dict(source_sha256=dict(previous_sources, **{'real_slam_model.py': 'different'}))]:
+        with pytest.raises(ValueError, match='differ'):
+            checkpoint_identity(dict(saved, identity=dict(previous, **change)), current)

@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from .levit_training import atomic_json, digest, swapouts
+from .real_slam_cache import EpisodeCache
 from .real_slam_data import load_episode, manifest_records, verify_replay_qa
 from .real_slam_model import MAP_PREPROCESSING, MODEL_CONTRACTS, PARENT_SHA256, RealSlamPolicy, load_warmstart
 from .slam96_training import (checkpoint, critical_mask, optimizer_for, restore_checkpoint,
@@ -22,7 +23,7 @@ from .velocity_training import mirror_file, strict_mps, verified_nas_path
 
 TRAINER_CONTRACT = 'catalog-stella-recovery96-weight-fork-tbptt-warmcos50-v1'
 SOURCE_FILES = (
-    'real_slam_training.py', 'real_slam_data.py', 'real_slam_model.py', 'real_slam_evaluation.py',
+    'real_slam_training.py', 'real_slam_cache.py', 'real_slam_data.py', 'real_slam_model.py', 'real_slam_evaluation.py',
     'catalog_collection.py', 'catalog_replay.py', 'visual_slam.py', 'slam96_training.py', 'slam_training.py',
     'recovery96_model.py', 'recovery96_evaluation.py', 'recovery96_env.py', 'recovery96_collection.py',
     'slam96_model.py', 'slam_model.py', 'velocity_model.py', 'velocity_training.py',
@@ -63,13 +64,34 @@ def prepare(args, routes, catalog_sha, stella, camera, mapper_config, guard):
     return records, manifests, probability, coverage
 
 
-def episode_batch(records, *, map_size=224):
-    episodes = []
-    for record in records:
-        episode = load_episode(record, map_size=map_size)
+def labeled_episodes(episodes, records):
+    for episode, record in zip(episodes, records, strict=True):
         episode['critical'] = critical_mask(episode['actions'], record['scenario'] != 'baseline')
-        episodes.append(episode)
     return episodes
+
+
+def episode_batch(records, *, map_size=224):
+    return labeled_episodes([load_episode(r, map_size=map_size) for r in records], records)
+
+
+def checkpoint_identity(saved, current):
+    """Permit the verified batch-two checkpoint only across an equivalent completed prefix."""
+    if saved['identity'] == current:
+        return current
+    epoch = saved['epoch']
+    if type(epoch) is not int or (current['batch_size'] != 2 and epoch > current['initial_batch_epochs']):
+        raise ValueError('Batch schedule differs over completed training epochs')
+    legacy = dict(current)
+    legacy.pop('initial_batch_epochs')
+    legacy['batch_size'] = 2
+    legacy_sources = dict(current['source_sha256'])
+    # SHA of the deployed paired-map trainer before asynchronous CPU loading.
+    legacy_sources['real_slam_training.py'] = '617185f7fd873e2b2bfb8962864f577870854dacba2babee8f69bcd89320e8a6'
+    legacy_sources.pop('real_slam_cache.py')
+    legacy['source_sha256'] = legacy_sources
+    if saved['identity'] != legacy:
+        raise ValueError('Checkpoint source, data or optimization settings differ')
+    return legacy
 
 
 def batches(records, size, *, seed=None):
@@ -134,6 +156,7 @@ def run(args):
                     model_contract=model_contract, map_size=args.map_size, run_id=args.output.name, device='mps', simulator_only=True,
                     last_complete_epoch=epoch_done, epochs=args.epochs, cumulative_wall_seconds=elapsed(),
                     host_new_swapouts=swapouts() - before_swap,
+                    loader_workers=args.loader_workers, episode_cache_gib=args.episode_cache_gib,
                     updated=time.time(), **fields))
 
     def publish_epoch(path, receipt):
@@ -216,6 +239,8 @@ def run(args):
             args, routes, catalog_sha, stella, camera, mapper_config, guard)
         atomic_json(args.output / 'dataset-coverage.json', coverage)
         mirror(args.output / 'dataset-coverage.json')
+        cache = EpisodeCache(records['train'] + records['validation'], map_size=args.map_size,
+                             budget_bytes=int(args.episode_cache_gib * 1024**3))
         module_dir = Path(__file__).resolve().parent
         identity = dict(trainer_contract=TRAINER_CONTRACT, model_contract=model_contract, map_size=args.map_size,
                         map_preprocessing=map_preprocessing,
@@ -223,7 +248,8 @@ def run(args):
                         manifests=manifests, catalog_sha256=catalog_sha, parent_sha256=PARENT_SHA256,
                         parent_weight_transfer='all learned tensors; updated IMU scale buffer; fresh AdamW and seeded RNG',
                         stella=stella, camera=camera, mapper_config=mapper_config, dataset_coverage=coverage,
-                        seed=args.seed, batch_size=args.batch_size, chunk_size=args.chunk_size,
+                        seed=args.seed, batch_size=args.batch_size, initial_batch_epochs=args.initial_batch_epochs,
+                        chunk_size=args.chunk_size,
                         critical_probability=probability, total_epochs=50, evaluation_every=5,
                         nas_mirror_requested=args.nas is not None)
         model = RealSlamPolicy(map_size=args.map_size)
@@ -243,7 +269,7 @@ def run(args):
             if digest(args.resume) != receipt['checkpoint_sha256']:
                 raise ValueError('Resume checkpoint SHA-256 differs')
             saved = torch.load(args.resume, map_location='cpu', weights_only=False)
-            restore_checkpoint(saved, model, optimizer, identity)
+            restore_checkpoint(saved, model, optimizer, checkpoint_identity(saved, identity))
             if saved['epoch'] != receipt['epoch'] or saved['epoch'] > args.epochs:
                 raise ValueError('Resume epoch differs from stage request or receipt')
             cumulative = max(saved['cumulative_wall_seconds'], receipt['cumulative_wall_seconds'],
@@ -255,7 +281,9 @@ def run(args):
         atomic_json(args.output / 'identity.json', identity)
         mirror(args.output / 'identity.json')
         if not args.resume:
-            preflight = resume_preflight(model, optimizer, episode_batch(records['train'][:args.batch_size], map_size=args.map_size),
+            start_size = 2 if args.initial_batch_epochs else args.batch_size
+            prefix = records['train'][:start_size]
+            preflight = resume_preflight(model, optimizer, labeled_episodes([cache.get(r) for r in prefix], prefix),
                                          args.output / 'resume-preflight.pt', identity, critical_probability=probability,
                                          chunk_size=args.chunk_size, map_dtype=torch.uint8, guard=guard)
             atomic_json(args.output / 'preflight.json', preflight)
@@ -264,25 +292,31 @@ def run(args):
         for epoch in range(epoch_done + 1, args.epochs + 1):
             guard()
             set_epoch_lr(optimizer, epoch)
+            batch_size = 2 if epoch <= args.initial_batch_epochs else args.batch_size
             metrics = {}
             for split, split_records in records.items():
                 training = split == 'train'
                 model.train(training)
-                order = batches(split_records, args.batch_size, seed=args.seed + epoch if training else None)
+                order = batches(split_records, batch_size, seed=args.seed + epoch if training else None)
                 totals = dict(squared=np.zeros(3), critical_squared=np.zeros(3), frames=0,
                               critical_frames=0, weighted_sum=0., updates=0)
                 split_start = time.monotonic()
                 flights_done = 0
-                for batch in order:
+                if args.loader_workers:
+                    prepared = cache.iter_batches(order, workers=args.loader_workers, max_pending=args.loader_workers)
+                else:
+                    prepared = ([cache.get(record) for record in batch] for batch in order)
+                for batch, episodes in zip(order, prepared, strict=True):
                     guard()
-                    episodes = episode_batch(batch, map_size=args.map_size)
+                    labeled_episodes(episodes, batch)
                     value = train_batch(model, optimizer, episodes, chunk_size=args.chunk_size,
                                         critical_probability=probability, training=training,
                                         map_dtype=torch.uint8, guard=guard)
                     for key in totals:
                         totals[key] += value[key]
                     flights_done += len(batch)
-                    status(split, epoch=epoch, flights_done=flights_done,
+                    status(split, epoch=epoch, batch_size=batch_size, cache_bytes=cache.cached_bytes,
+                           flights_done=flights_done,
                            flights_total=len(split_records), frames=totals['frames'],
                            samples_per_second=totals['frames'] / (time.monotonic() - split_start))
                 metrics[split] = summarize(totals)
@@ -292,7 +326,7 @@ def run(args):
                 raise ValueError('Epoch checkpoint already exists')
             temp = destination.with_suffix('.tmp')
             torch.save(checkpoint(model, optimizer, identity, epoch, elapsed()), temp)
-            receipt = dict(epoch=epoch, metrics=metrics, checkpoint_sha256=digest(temp),
+            receipt = dict(epoch=epoch, batch_size=batch_size, metrics=metrics, checkpoint_sha256=digest(temp),
                            model_contract=model_contract, map_size=args.map_size,
                            cumulative_wall_seconds=elapsed(), nas_verified=args.nas is not None,
                            host_new_swapouts=swapouts() - before_swap)
@@ -320,10 +354,16 @@ def main(argv=None):
     parser.add_argument('--epochs', type=int, default=50)
     parser.add_argument('--seed', type=int, default=20261119)
     parser.add_argument('--batch-size', type=int, default=2)
+    parser.add_argument('--initial-batch-epochs', type=int, default=0,
+                        help='Use batch size two for this many initial epochs in both arms')
+    parser.add_argument('--episode-cache-gib', type=float, default=0.)
+    parser.add_argument('--loader-workers', type=int, choices=range(0, 9), default=0)
     parser.add_argument('--chunk-size', type=int, default=32)
     parser.add_argument('--wall-seconds', type=float)
     args = parser.parse_args(argv)
     if (not 1 <= args.epochs <= 50 or not 1 <= args.batch_size or not 1 <= args.chunk_size
+            or not 0 <= args.initial_batch_epochs <= args.epochs
+            or not math.isfinite(args.episode_cache_gib) or args.episode_cache_gib < 0
             or (args.wall_seconds is not None and
                 (not math.isfinite(args.wall_seconds) or args.wall_seconds < 1))):
         parser.error('Require positive batch and chunk sizes, up to 50 epochs and a positive wall-clock limit when supplied')
