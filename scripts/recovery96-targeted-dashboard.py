@@ -2,6 +2,7 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -13,6 +14,7 @@ _SPEC = importlib.util.spec_from_file_location('_targeted_sweep_view', Path(__fi
 _OLD = importlib.util.module_from_spec(_SPEC); _SPEC.loader.exec_module(_OLD)
 read, finite, validate_host = _OLD.read, _OLD.finite, _OLD.validate_host
 _CACHE = {}
+_COMPARISON_CACHE = {}
 
 
 def _verified(request, identity):
@@ -104,10 +106,77 @@ def snapshot(root):
         age_seconds=max(0,time.time()-status_path.stat().st_mtime) if status_path.exists() else None)
 
 
+def comparison_snapshot(root):
+    """Read the serial Stella experiment without mutating its run files."""
+    root = Path(root)
+    queue = read(root / 'training-queue.json')
+    arms = []
+    scenarios = ('baseline', 'near-goal-overshoot', 'cross-track-late-correction')
+    points = {'success': 1., 'exit': .1, 'timeout': .05, 'collision': 0.}
+    for name in ('train-map96-50', 'train-map224-50'):
+        run = root / name
+        status = read(run / 'status.json')
+        rows = []
+        for epoch in range(5, 51, 5):
+            paths = sorted(run.glob(f'evaluation-{epoch:03d}*.json'))
+            receipt = read(run / f'epoch-{epoch:03d}.json')
+            row = {'epoch': epoch, 'state': 'pending', 'flights': None, 'index': None}
+            for path in paths:
+                try:
+                    stat = path.stat()
+                    receipt_hash = hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+                    fingerprint = (stat.st_mtime_ns, stat.st_size, receipt_hash)
+                    cached = _COMPARISON_CACHE.get(str(path))
+                    if cached is not None and cached[0] == fingerprint:
+                        candidate = cached[1].copy()
+                    else:
+                        value = read(path)
+                        flights, plan = value.get('flights'), value.get('registered_plan')
+                        candidate = {'epoch': epoch, 'state': 'unverified', 'flights': None, 'index': None}
+                        map_size = 96 if name == 'train-map96-50' else 224
+                        valid = (value.get('registration') == 'stella-full60-recovery96-task-v1'
+                            and value.get('epoch') == epoch and value.get('suite') == 'full'
+                            and value.get('map_size') == map_size and value.get('teacher_used') is False
+                            and receipt.get('map_size') == map_size
+                            and value.get('checkpoint_sha256') == receipt.get('checkpoint_sha256')
+                            and _OLD._sha(receipt.get('checkpoint_sha256'))
+                            and isinstance(flights, list) and isinstance(plan, list) and len(plan) == 60
+                            and len(flights) <= 60
+                            and all(all(f.get(k) == v for k, v in plan[i].items())
+                                    and f.get('status') in points for i, f in enumerate(flights))
+                            and {scenario: sum(x.get('scenario') == scenario for x in plan) for scenario in scenarios}
+                                == dict.fromkeys(scenarios, 20))
+                        if valid:
+                            candidate.update(state='in progress' if not value.get('complete') else 'unverified', flights=len(flights))
+                            if value.get('complete') is True and len(flights) == 60:
+                                indices = {scenario: sum(points[f['status']] for f in flights if f['scenario'] == scenario) / 20 for scenario in scenarios}
+                                score = 100 * (.7 * indices[scenarios[0]] + .15 * indices[scenarios[1]] + .15 * indices[scenarios[2]])
+                                if finite(value.get('score_percent')) is not None and abs(value['score_percent'] - score) < 1e-6:
+                                    candidate.update(state='complete', index=score)
+                        # Bound memory and retain only compact rows, never flight traces.
+                        if len(_COMPARISON_CACHE) >= 100 and str(path) not in _COMPARISON_CACHE:
+                            _COMPARISON_CACHE.pop(next(iter(_COMPARISON_CACHE)))
+                        _COMPARISON_CACHE[str(path)] = (fingerprint, candidate.copy())
+                    row = candidate
+                    if row['state'] == 'complete': break
+                except (OSError, ValueError, TypeError, KeyError):
+                    continue
+            rows.append(row)
+        public = _OLD.public_status(status)
+        for k in ('flights_done', 'flights_total'):
+            if type(status.get(k)) is int and status[k] >= 0: public[k] = status[k]
+        queue_arm = next((a for a in queue.get('arms', []) if isinstance(a, dict) and Path(str(a.get('directory', ''))).name == name), {})
+        arms.append({'name': name, 'status': public, 'queue_state': _OLD.public_text(queue_arm.get('state')), 'evaluations': rows})
+    public_queue = {k: _OLD.public_text(queue.get(k)) for k in ('dataset_state', 'training_state', 'error') if isinstance(queue.get(k), str)}
+    if isinstance(queue.get('publication'), dict):
+        public_queue['publication_state'] = _OLD.public_text(queue['publication'].get('state'))
+    return {'queue': public_queue, 'arms': arms, 'reference_percent': 60.25}
+
+
 HTML='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Drone targeted recovery</title><style>'''+_OLD._STYLE+'''
 .cards{display:flex;gap:20px;flex-wrap:wrap}.card{padding:16px;background:#1b202a;border-radius:8px;flex:1;min-width:240px}.scroll{overflow:auto}
 </style><h1>Drone / targeted recovery</h1><p class="muted">Simulator only · unchanged recovery-v2 policy · finish and wall repair demonstrations · strict Studio MPS</p>
-<p id="status">Connecting…</p><div class="cards"><div class="card"><strong>Training</strong><p id="training">Waiting…</p></div><div class="card"><strong>Background flight evaluation</strong><p id="evaluation">Waiting…</p></div></div>
+<section><h2>Stella map-size comparison</h2><p class="muted">Simulator-only learned-policy Full60 · reference 60.25% (historical sensor profile) · missing evaluations are unscored.</p><p id="comparison-queue">Connecting…</p><div class="cards" id="comparison-arms"></div><div class="scroll"><table><thead><tr><th>Epoch</th><th>96 map index</th><th>224 map index</th></tr></thead><tbody id="comparison-results"></tbody></table></div></section><hr><h2>Previous targeted recovery run</h2><p id="status">Connecting…</p><div class="cards"><div class="card"><strong>Training</strong><p id="training">Waiting…</p></div><div class="card"><strong>Background flight evaluation</strong><p id="evaluation">Waiting…</p></div></div>
 <p class="muted">One independent evaluator runs every five epochs while training continues. Shared GPU resources can reduce training speed. The queue is bounded at two snapshots.</p>
 <p>Best measured flight checkpoint: <code id="best">Waiting…</code></p><p>Best shared validation checkpoint: <code id="bestval">Waiting…</code></p><p>Latest training checkpoint: <code id="latest">Waiting…</code></p>
 <h2>Expert-command error · logarithmic scale</h2><p class="muted">Blue: training · orange: original validation (80 flights) · purple: difficult-route validation (20 flights). Each training flight appears once per epoch; validation stays separate.</p><svg id="loss" viewBox="0 0 1000 280" aria-label="Training and shared validation command error"></svg>
@@ -117,16 +186,23 @@ HTML='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewpor
 <script>const el=id=>'''+_OLD._PLOT+'''
 function checkpointLabel(value,fallback,kind='latest',parent=false){if(!value||!Number.isInteger(value.epoch))return fallback;let label=(parent?'Parent epoch ':'Epoch ')+value.epoch;if(kind==='flight'&&number(value.index))label+=' · Index '+value.index.toFixed(2);if(kind==='validation'&&number(value.mse))label+=' · Error '+value.mse.toFixed(5);return label}
 function cohortLabel(value){return {base:'original validation (80 flights)',hard:'difficult-route validation (20 flights)',finish:'finish-repair validation (20 flights)',wall:'wall-repair validation (20 flights)',train:'training',validation:'validation'}[value]||value||'Current phase'}
+async function refreshComparison(){try{const r=await fetch('/api/comparison',{cache:'no-store'});if(!r.ok)throw Error(r.status);const d=await r.json();el('comparison-queue').textContent='Queue: '+(d.queue.training_state||'waiting for queue status')+(d.queue.dataset_state?' · dataset '+d.queue.dataset_state:'')+(d.queue.publication_state?' · archive '+d.queue.publication_state:'')+(d.queue.error?' · '+d.queue.error:'');el('comparison-arms').replaceChildren();for(const arm of d.arms){const card=document.createElement('div');card.className='card';const title=document.createElement('strong');title.textContent=arm.name;const p=document.createElement('p'),s=arm.status;p.textContent=(arm.queue_state||'awaiting queue')+(s.stage?' · '+s.stage:'')+(Number.isInteger(s.epoch)?' · epoch '+s.epoch+'/50':'')+(Number.isInteger(s.last_complete_epoch)?' · saved '+s.last_complete_epoch:'')+(Number.isInteger(s.flights_done)&&Number.isInteger(s.flights_total)?' · '+s.flights_done+'/'+s.flights_total+' flights':'');card.append(title,p);el('comparison-arms').append(card)}el('comparison-results').replaceChildren();for(let i=0;i<10;i++){const tr=document.createElement('tr');for(const text of ['Epoch '+d.arms[0].evaluations[i].epoch,...d.arms.map(a=>{const x=a.evaluations[i];return number(x.index)?x.index.toFixed(2)+'%':x.state+(x.flights===null?'':' · '+x.flights+'/60')})]){const td=document.createElement('td');td.textContent=text;tr.appendChild(td)}el('comparison-results').appendChild(tr)}}catch(error){el('comparison-queue').textContent='Comparison unavailable; retrying…'}}refreshComparison();setInterval(refreshComparison,3000);
 async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);const d=await r.json(),s=d.status;el('status').textContent=(s.run_id||'Targeted run')+' · '+(s.stage||'Starting')+(s.reason?' · '+s.reason:'')+(d.age_seconds===null?'':' · updated '+Math.round(d.age_seconds)+' seconds ago');el('training').textContent='Epoch '+d.training_epoch+' / '+(s.epochs||50)+' · last saved '+d.last_complete_training_epoch+(s.episodes_total?' · '+cohortLabel(s.validation_cohort||s.stage)+': '+(s.episodes_done||0)+'/'+s.episodes_total+' flights':'');el('evaluation').textContent=(d.evaluating_epoch===null?'No evaluator active':'Evaluating epoch '+d.evaluating_epoch+' · '+d.evaluation_flights+'/60 flights')+' · latest complete '+(d.last_complete_evaluation_epoch??'none')+' · '+d.pending_evaluations+' outstanding';el('best').textContent=checkpointLabel(d.selected_best_flight,'No verified selection','flight',Boolean(d.parent&&d.selected_best_flight&&d.parent.checkpoint_sha256===d.selected_best_flight.checkpoint_sha256));el('bestval').textContent=checkpointLabel(d.best_validation,'No saved validation checkpoint','validation');el('latest').textContent=checkpointLabel(d.latest,'No saved checkpoint');plot('loss',d.epochs,['train','base_validation','hard_validation'],true);plot('repairs',d.epochs,['finish_validation','wall_validation'],true);const points=d.evaluations.filter(v=>v.state==='complete').map(v=>({epoch:v.epoch,score:v.index}));if(d.parent)points.unshift({epoch:0,parent_score:d.parent.index,label:'Selected parent epoch 5'});plot('flight',points,['score','parent_score'],false,true);el('results').replaceChildren();for(const row of d.evaluations){const tr=document.createElement('tr');for(const text of['Epoch '+row.epoch,row.state+(row.error?' · '+row.error:''),row.flights+'/60',number(row.index)?row.index.toFixed(2):'—',row.navigation_goals===null?'—':row.navigation_goals+'/20',row.recovery_goals===null?'—':row.recovery_goals+'/40',...['collision','exit','timeout'].map(key=>row.counts?row.counts[key]:'—')]){const td=document.createElement('td');td.textContent=text;tr.appendChild(td)}el('results').appendChild(tr)}}catch(error){el('status').textContent='Dashboard connection unavailable; retrying…'}}refresh();setInterval(refresh,3000);</script></html>'''
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--root',type=Path,required=True)
-    parser.add_argument('--host',default='127.0.0.1');parser.add_argument('--port',type=int,default=8765)
+    parser.add_argument('--comparison-root',type=Path);parser.add_argument('--host',default='127.0.0.1');parser.add_argument('--port',type=int,default=8765)
     args=parser.parse_args();validate_host(args.host)
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path=='/':body=HTML.encode();kind='text/html; charset=utf-8'
+            if self.path=='/':
+                page=HTML
+                if args.comparison_root is None:
+                    page=page[:page.index('<section><h2>Stella map-size comparison')] + page[page.index('<p id="status">'): ]
+                    page=page[:page.index('async function refreshComparison()')] + page[page.index('async function refresh(){'): ]
+                body=page.encode();kind='text/html; charset=utf-8'
+            elif self.path=='/api/comparison' and args.comparison_root:body=json.dumps(comparison_snapshot(args.comparison_root),allow_nan=False).encode();kind='application/json'
             elif self.path=='/api/status':body=json.dumps(snapshot(args.root),allow_nan=False).encode();kind='application/json'
             else:self.send_error(404);return
             self.send_response(200);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(body)))
