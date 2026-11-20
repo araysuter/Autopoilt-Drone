@@ -15,13 +15,14 @@ import torch
 
 from .levit_training import atomic_json, digest, swapouts
 from .real_slam_cache import EpisodeCache
-from .real_slam_data import load_episode, manifest_records, verify_replay_qa
+from .real_slam_data import DATA_CONTRACT, GOALHOLD_DATA_CONTRACT, load_episode, manifest_records, verify_replay_qa
 from .real_slam_model import MAP_PREPROCESSING, MODEL_CONTRACTS, PARENT_SHA256, RealSlamPolicy, load_warmstart
 from .slam96_training import (checkpoint, critical_mask, optimizer_for, restore_checkpoint,
                               resume_preflight, set_epoch_lr, summarize, train_batch)
 from .velocity_training import mirror_file, strict_mps, verified_nas_path
 
 TRAINER_CONTRACT = 'catalog-stella-recovery96-weight-fork-tbptt-warmcos50-v1'
+GOALHOLD_TRAINER_CONTRACT = 'catalog-stella-goalhold-recovery96-weight-fork-tbptt-warmcos50-v2'
 SOURCE_FILES = (
     'real_slam_training.py', 'real_slam_cache.py', 'real_slam_data.py', 'real_slam_model.py', 'real_slam_evaluation.py',
     'catalog_collection.py', 'catalog_replay.py', 'visual_slam.py', 'slam96_training.py', 'slam_training.py',
@@ -40,7 +41,8 @@ def prepare(args, routes, catalog_sha, stella, camera, mapper_config, guard):
         manifest = args.data / split / 'manifest.json'
         manifests[split] = digest(manifest)
         split_records, measured = manifest_records(manifest, split, routes, catalog_sha, stella,
-                                                    camera, mapper_config, guard)
+                                                    camera, mapper_config, guard,
+                                                    dataset_contract=args.dataset_contract)
         if split != 'development':
             records[split] = split_records
         lineage_changes = nonzero_maps = 0
@@ -50,12 +52,16 @@ def prepare(args, routes, catalog_sha, stella, camera, mapper_config, guard):
             lineage_changes += verify_replay_qa(record)
             nonzero_maps += int(episode['maps'].flatten(1).any(dim=1).sum())
             if split == 'train':
-                labels = critical_mask(episode['actions'], record['scenario'] != 'baseline')
+                labels = episode_critical_mask(episode, record)
                 critical += int(labels.sum())
                 total += len(labels)
         coverage[split] = dict(by_scenario=measured, lineage_changes=lineage_changes,
                                nonzero_map_controls=nonzero_maps,
                                blank_map_controls=measured['all']['controls'] - nonzero_maps)
+        if args.dataset_contract == GOALHOLD_DATA_CONTRACT:
+            coverage[split]['disturbed_launch_flights'] = sum(r['disturbed_launch'] for r in split_records)
+            coverage[split]['stationary_nonbaseline_flights'] = sum(
+                not r['disturbed_launch'] and r['scenario'] != 'baseline' for r in split_records)
         if digest(manifest) != manifests[split]:
             raise ValueError(f'{split} manifest changed during preparation')
     probability = critical / total
@@ -64,9 +70,14 @@ def prepare(args, routes, catalog_sha, stella, camera, mapper_config, guard):
     return records, manifests, probability, coverage
 
 
+def episode_critical_mask(episode, record):
+    disturbance = record.get('disturbed_launch', record['scenario'] != 'baseline')
+    return critical_mask(episode['actions'], disturbance)
+
+
 def labeled_episodes(episodes, records):
     for episode, record in zip(episodes, records, strict=True):
-        episode['critical'] = critical_mask(episode['actions'], record['scenario'] != 'baseline')
+        episode['critical'] = episode_critical_mask(episode, record)
     return episodes
 
 
@@ -78,7 +89,17 @@ def checkpoint_identity(saved, current):
     """Allow known scheduler predecessors when every training input still matches."""
     if saved['identity'] == current:
         return current
+    if current.get('trainer_contract') == GOALHOLD_TRAINER_CONTRACT:
+        raise ValueError('Stopped-goal checkpoint source, data or optimization settings differ')
     sources = dict(current['source_sha256'])
+    sources.update({
+        'real_slam_training.py': '45640816e185cd750d7aaec45e37ee2831c2c7fba50be9115990f051a9db266f',
+    })
+    if 'real_slam_data.py' in sources:
+        sources['real_slam_data.py'] = '1bbc32448021041fac377a51439cf1241cfd7b629f89a2cd6e6be501df6b7946'
+    compatible = dict(current, source_sha256=sources.copy())
+    if saved['identity'] == compatible:
+        return compatible
     sources.update({
         'real_slam_evaluation.py': '2a72a3798c34a4caea88e658b255aa4660fdfe72f3b7ced0c5b3544fee47dc0c',
         'real_slam_training.py': '2e63e7fef44b2343b896029644a25529fdc85ab7cb1a46fb3052f9a16b27ad4a',
@@ -125,6 +146,13 @@ def run(args):
 
     model_contract = MODEL_CONTRACTS[args.map_size]
     map_preprocessing = MAP_PREPROCESSING[args.map_size]
+    held = args.dataset_contract == GOALHOLD_DATA_CONTRACT
+    trainer_contract = GOALHOLD_TRAINER_CONTRACT if held else TRAINER_CONTRACT
+    dataset_identity = {'dataset_contract': args.dataset_contract} if held else {}
+    source_files = SOURCE_FILES
+    if held:
+        from .real_slam_goalhold_data import HOLD_SOURCE_FILES
+        source_files += (*HOLD_SOURCE_FILES, 'real_slam_goalhold_data.py')
     strict_mps()
     torch.mps.set_per_process_memory_fraction(.35)
     if args.nas is not None:
@@ -160,12 +188,12 @@ def run(args):
         return mirror_file(path, args.nas) if args.nas is not None else digest(path)
 
     def status(stage, **fields):
-        atomic_json(args.output / 'status.json', dict(stage=stage, trainer_contract=TRAINER_CONTRACT,
+        atomic_json(args.output / 'status.json', dict(stage=stage, trainer_contract=trainer_contract,
                     model_contract=model_contract, map_size=args.map_size, run_id=args.output.name, device='mps', simulator_only=True,
                     last_complete_epoch=epoch_done, epochs=args.epochs, cumulative_wall_seconds=elapsed(),
                     host_new_swapouts=swapouts() - before_swap,
                     loader_workers=args.loader_workers, episode_cache_gib=args.episode_cache_gib,
-                    updated=time.time(), **fields))
+                    updated=time.time(), **dataset_identity, **fields))
 
     def publish_epoch(path, receipt):
         nonlocal epoch_done
@@ -262,16 +290,16 @@ def run(args):
         cache = EpisodeCache(records['train'] + records['validation'], map_size=args.map_size,
                              budget_bytes=int(args.episode_cache_gib * 1024**3))
         module_dir = Path(__file__).resolve().parent
-        identity = dict(trainer_contract=TRAINER_CONTRACT, model_contract=model_contract, map_size=args.map_size,
+        identity = dict(trainer_contract=trainer_contract, model_contract=model_contract, map_size=args.map_size,
                         map_preprocessing=map_preprocessing,
-                        source_sha256={name: digest(module_dir / name) for name in SOURCE_FILES},
+                        source_sha256={name: digest(module_dir / name) for name in source_files},
                         manifests=manifests, catalog_sha256=catalog_sha, parent_sha256=PARENT_SHA256,
                         parent_weight_transfer='all learned tensors; updated IMU scale buffer; fresh AdamW and seeded RNG',
                         stella=stella, camera=camera, mapper_config=mapper_config, dataset_coverage=coverage,
                         seed=args.seed, batch_size=args.batch_size, initial_batch_epochs=args.initial_batch_epochs,
                         chunk_size=args.chunk_size,
                         critical_probability=probability, total_epochs=50, evaluation_every=5,
-                        nas_mirror_requested=args.nas is not None)
+                        nas_mirror_requested=args.nas is not None, **dataset_identity)
         model = RealSlamPolicy(map_size=args.map_size)
         load_warmstart(model, torch.load(args.parent, map_location='cpu', weights_only=False))
         if not all(parameter.requires_grad for parameter in model.parameters()):
@@ -349,7 +377,7 @@ def run(args):
             receipt = dict(epoch=epoch, batch_size=batch_size, metrics=metrics, checkpoint_sha256=digest(temp),
                            model_contract=model_contract, map_size=args.map_size,
                            cumulative_wall_seconds=elapsed(), nas_verified=args.nas is not None,
-                           host_new_swapouts=swapouts() - before_swap)
+                           host_new_swapouts=swapouts() - before_swap, **dataset_identity)
             atomic_json(destination.with_suffix('.pending.json'), receipt)
             temp.replace(destination)
             latest = publish_epoch(destination, receipt)
@@ -370,6 +398,7 @@ def main(argv=None):
         parser.add_argument(f'--{name}', type=Path, required=True)
     parser.add_argument('--nas', type=Path)
     parser.add_argument('--resume', type=Path)
+    parser.add_argument('--dataset-contract', choices=(DATA_CONTRACT, GOALHOLD_DATA_CONTRACT), default=DATA_CONTRACT)
     parser.add_argument('--map-size', type=int, choices=tuple(MODEL_CONTRACTS), default=224)
     parser.add_argument('--epochs', type=int, default=50)
     parser.add_argument('--seed', type=int, default=20261119)

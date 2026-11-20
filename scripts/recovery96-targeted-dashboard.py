@@ -199,6 +199,43 @@ def comparison_snapshot(root):
     return {'queue': public_queue, 'arms': arms, 'reference_percent': 60.25}
 
 
+def goalhold_snapshot(root):
+    """Read isolated v2 collection and learner progress without crossing roots."""
+    root = Path(root)
+    result = comparison_snapshot(root)
+    result['reference_percent'] = None
+    for arm in result['arms']:
+        identity = read(root / arm['name'] / 'identity.json')
+        if identity.get('dataset_contract') != 'catalog-stella-goalhold-velocity-v2':
+            for row in arm['evaluations']:
+                if row['state'] != 'pending':
+                    row.update(state='unverified', flights=None, index=None)
+    pipeline = read(root / 'pipeline-status.json')
+    result['pipeline'] = {k: _OLD.public_text(pipeline.get(k)) for k in
+                          ('state', 'stage', 'phase', 'split', 'error') if isinstance(pipeline.get(k), str)}
+    result['pipeline_splits'] = {}
+    splits = pipeline.get('splits')
+    if isinstance(splits, dict):
+        for split in ('train', 'validation', 'development'):
+            entry = splits.get(split)
+            if isinstance(entry, dict):
+                result['pipeline_splits'][split] = {k: entry[k] for k in
+                    ('capture_recorded', 'capture_total', 'replay_recorded', 'replay_total', 'physical_failures')
+                    if type(entry.get(k)) is int and entry[k] >= 0}
+                if isinstance(entry.get('physical_failures'), list):
+                    result['pipeline_splits'][split]['physical_failures'] = len(entry['physical_failures'])
+    result['collection'] = []
+    for split, expected in (('train', 203), ('validation', 140), ('development', 20)):
+        path = root / 'collection' / split / 'manifest.json'
+        manifest = read(path)
+        episodes, failures = manifest.get('episodes'), manifest.get('failures')
+        result['collection'].append(dict(split=split, expected=expected,
+            state=_OLD.public_text(manifest.get('status')),
+            completed=len(episodes) if isinstance(episodes, list) else None,
+            failures=len(failures) if isinstance(failures, list) else None))
+    return result
+
+
 HTML='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Drone targeted recovery</title><style>'''+_OLD._STYLE+'''
 .cards{display:flex;gap:20px;flex-wrap:wrap}.card{padding:16px;background:#1b202a;border-radius:8px;flex:1;min-width:240px}.scroll{overflow:auto}
 </style><h1>Drone / targeted recovery</h1><p class="muted">Simulator only · unchanged recovery-v2 policy · finish and wall repair demonstrations · strict Studio MPS</p>
@@ -218,7 +255,7 @@ async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--root',type=Path,required=True)
-    parser.add_argument('--comparison-root',type=Path);parser.add_argument('--host',default='127.0.0.1');parser.add_argument('--port',type=int,default=8765)
+    parser.add_argument('--comparison-root',type=Path);parser.add_argument('--goalhold-root',type=Path);parser.add_argument('--host',default='127.0.0.1');parser.add_argument('--port',type=int,default=8765)
     args=parser.parse_args();validate_host(args.host)
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -227,7 +264,19 @@ def main():
                 if args.comparison_root is None:
                     page=page[:page.index('<section><h2>Stella map-size comparison')] + page[page.index('<p id="status">'): ]
                     page=page[:page.index('async function refreshComparison()')] + page[page.index('async function refresh(){'): ]
+                if args.goalhold_root:
+                    section = HTML[HTML.index('<section><h2>Stella map-size comparison'):HTML.index('</section>')+len('</section>')]
+                    section = section.replace('Stella map-size comparison', 'Stella goal-hold v2 map comparison')
+                    section = section.replace('Simulator-only learned-policy Full60 · reference 60.25% (historical sensor profile) · missing evaluations are unscored.', 'Simulator-only learned-policy Full60 · v2 training data · partial evaluations are unscored. The historical 60.25% figure uses a different sensor profile and is not a direct comparison.')
+                    section = section.replace('comparison-', 'goalhold-').replace('<p id="goalhold-queue">', '<p id="goalhold-collection">Connecting…</p><p id="goalhold-queue">')
+                    anchor = '<section><h2>Stella map-size comparison' if '<section><h2>Stella map-size comparison' in page else '<p id="status">'
+                    page = page.replace(anchor, section + anchor, 1)
+                    start, end = HTML.index('async function refreshComparison()'), HTML.index('async function refresh(){')
+                    js = HTML[start:end].replace('refreshComparison', 'refreshGoalhold').replace('/api/comparison', '/api/goalhold').replace('comparison-', 'goalhold-')
+                    js = js.replace("const d=await r.json();", "const d=await r.json();el('goalhold-collection').textContent='Pipeline: '+(d.pipeline.stage||d.pipeline.state||'waiting')+' · '+d.collection.map(x=>{const p=d.pipeline_splits[x.split]||{};return x.split+': capture '+(p.capture_recorded??'—')+'/'+(p.capture_total??x.expected)+', replay '+(p.replay_recorded??x.completed??'—')+'/'+(p.replay_total??x.expected)+(p.physical_failures?' · failures '+p.physical_failures:'')}).join(' · ');")
+                    page = page.replace('async function refresh(){', js + 'async function refresh(){', 1)
                 body=page.encode();kind='text/html; charset=utf-8'
+            elif self.path=='/api/goalhold' and args.goalhold_root:body=json.dumps(goalhold_snapshot(args.goalhold_root),allow_nan=False).encode();kind='application/json'
             elif self.path=='/api/comparison' and args.comparison_root:body=json.dumps(comparison_snapshot(args.comparison_root),allow_nan=False).encode();kind='application/json'
             elif self.path=='/api/status':body=json.dumps(snapshot(args.root),allow_nan=False).encode();kind='application/json'
             else:self.send_error(404);return

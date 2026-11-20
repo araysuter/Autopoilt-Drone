@@ -47,7 +47,16 @@ def check_public_metadata(value):
         require(not re.search(r'\bhf_[A-Za-z0-9]{20,}\b', value), 'Credential-like value forbidden')
 
 
-def validate(catalog, roots, native_runtime=None):
+def validate(catalog, roots, native_runtime=None, *, profile='v1', source_root=None):
+    require(profile in ('v1', 'v2'), 'Unknown archive profile')
+    source_root = Path(source_root).resolve(strict=True) if source_root else None
+    if profile == 'v2':
+        require(source_root is not None, 'V2 requires its frozen source root')
+        sys.path.insert(0, str(source_root))
+        from drone_nav.hold_collection import HOLD_CONFIG, verify_hold
+        from drone_nav.hold_replay import SOURCE_NAMES
+    contract = CONTRACT if profile == 'v1' else 'catalog-stella-goalhold-velocity-v2'
+    replay_version = 'causal-camera-replay-v1' if profile == 'v1' else 'causal-held-camera-replay-v2'
     catalog = Path(catalog).resolve(strict=True)
     catalog_hash = base.digest(catalog)
     approved = base.read_object(catalog)
@@ -57,6 +66,7 @@ def validate(catalog, roots, native_runtime=None):
     require(len(routes) == 363 and len({r['id'] for r in routes}) == 363, 'Catalog must contain 363 distinct routes')
     by_id = {r['id']: r for r in routes}
     result, seen = {}, set()
+    shared_source_hashes = None
     receipt = None
     if native_runtime is not None:
         receipt = base.read_object(Path(native_runtime))
@@ -68,12 +78,21 @@ def validate(catalog, roots, native_runtime=None):
         root, marker = base.manifest_location(roots[split])
         manifest = base.read_object(marker)
         check_public_metadata(manifest)
-        require(manifest.get('schema') == CONTRACT or manifest.get('schema_version') == CONTRACT or manifest.get('contract') == CONTRACT, 'Wrong collection contract')
-        require(manifest.get('status') == 'complete' and manifest.get('split') == split and manifest.get('physics_only') is False and manifest.get('replay_version') == 'causal-camera-replay-v1' and manifest.get('replay_realtime') is True, 'Incomplete, physics-only, or wrong split')
+        require(manifest.get('schema') == contract or manifest.get('schema_version') == contract or manifest.get('contract') == contract, 'Wrong collection contract')
+        require(manifest.get('status') == 'complete' and manifest.get('split') == split and manifest.get('physics_only') is False and manifest.get('replay_version') == replay_version and manifest.get('replay_realtime') is True, 'Incomplete, physics-only, or wrong split')
         require(isinstance(manifest.get('stella'), dict) and all(re.fullmatch(r'[0-9a-f]{64}', manifest['stella'].get(k, '')) for k in ('bridge_sha256', 'vocabulary_sha256')), 'Missing Stella engine provenance')
         require(manifest.get('mapper_config') == {'reset_after_tracking_loss_seconds': 1., 'tracking_confirmation_frames': 3, 'fixed_initializer_seed': True} and manifest.get('camera', {}).get('initialization_anchor_seconds') == 2., 'Replay mapper configuration differs')
         require(manifest.get('catalog_sha256') == catalog_hash, 'Catalog hash differs')
         if receipt is not None: require(all(receipt.get(k) == manifest['stella'][k] for k in ('bridge_sha256', 'vocabulary_sha256')), 'Native receipt differs from replay engine')
+        if profile == 'v2':
+            require(manifest.get('goal_hold') == HOLD_CONFIG, 'Wrong goal-hold configuration')
+            source_hashes = manifest.get('source_hashes', {})
+            require(set(source_hashes) == set(SOURCE_NAMES) and all(re.fullmatch(r'[0-9a-f]{64}', source_hashes.get(name, '')) for name in SOURCE_NAMES), 'Missing v2 source hashes')
+            if shared_source_hashes is None:
+                shared_source_hashes = source_hashes
+            require(source_hashes == shared_source_hashes, 'Split source hashes differ')
+            for name, digest in source_hashes.items():
+                require(base.digest(source_root/'drone_nav'/name) == digest, 'Replay source differs from the archiver checkout: '+name)
         require(not manifest.get('failures'), 'Failed attempts cannot be published as completed flights')
         episodes, plan = manifest.get('episodes', []), manifest.get('plan', [])
         require(len(episodes) == count and len(plan) == count, 'Split count differs')
@@ -140,10 +159,15 @@ def validate(catalog, roots, native_runtime=None):
                 require(all(jpeg[a] == 255 and jpeg[a+1] == 216 and jpeg[b-2] == 255 and jpeg[b-1] == 217 for a,b in zip(offsets[:-1],offsets[1:])), 'Invalid JPEG boundaries')
                 require(not any(np.any(frame) for frame, status in zip(data['slam_raster'], data['slam_status']) if status != 'tracked'), 'Stale raster on untracked frame')
             with np.load(files[-1]['_source'], allow_pickle=False) as qa:
-                require(set(qa.files) == {'physics_state', 'smoothed_xy', 'attitude_setpoints', 'slam_metrics', 'slam_camera_position', 'slam_camera_rotation', 'timestamps', 'slam_map_lineage', 'slam_live_cadence_ms'}, 'Unexpected QA arrays')
+                qa_fields = {'physics_state', 'smoothed_xy', 'attitude_setpoints', 'slam_metrics', 'slam_camera_position', 'slam_camera_rotation', 'timestamps', 'slam_map_lineage', 'slam_live_cadence_ms'}
+                if profile == 'v2': qa_fields |= {'goal_hold_steps', 'goal_distance_m', 'horizontal_speed_m_s'}
+                require(set(qa.files) == qa_fields, 'Unexpected QA arrays')
                 require(qa['slam_camera_position'].shape == (n, 3) and qa['slam_camera_rotation'].shape == (n, 3, 3) and qa['slam_metrics'].shape == (n, 3) and np.allclose(qa['timestamps'], np.arange(n)/20, rtol=0, atol=1e-7), 'Misaligned camera QA')
                 require(qa['slam_map_lineage'].shape == (n,) and qa['slam_map_lineage'].dtype == np.int32 and qa['slam_live_cadence_ms'].shape == (n,2) and qa['slam_live_cadence_ms'].dtype == np.float64 and np.isfinite(qa['slam_live_cadence_ms']).all(), 'Invalid causal replay QA')
                 for key in qa.files: require(not qa[key].dtype.hasobject, 'Object QA array forbidden')
+                if profile == 'v2':
+                    with np.load(files[-2]['_source'], allow_pickle=False) as held_data:
+                        verify_hold(held_data, qa, episode)
                 path = qa['smoothed_xy']
                 require(path.ndim == 2 and path.shape[1] == 2 and len(path) >= 2 and np.isfinite(path).all() and np.isclose(np.linalg.norm(np.diff(path, axis=0), axis=1).sum(), episode['path_length_m']), 'QA path length differs')
         result[split] = {'root':root, 'files':files, 'episodes':count, 'coverage':coverage}
@@ -151,13 +175,15 @@ def validate(catalog, roots, native_runtime=None):
     return result, catalog_hash
 
 
-def prepare(splits, catalog, catalog_hash, staging, native_runtime=None):
+def prepare(splits, catalog, catalog_hash, staging, native_runtime=None, *, profile='v1', source_root=None):
+    require(profile in ('v1', 'v2'), 'Unknown archive profile')
+    suite = SUITE if profile == 'v1' else 'approved363-visualslam-v2'
     staging = Path(staging).expanduser()
     require(not staging.is_symlink(), 'Symlinked staging forbidden')
     staging = staging.resolve()
     require(all(not staging.is_relative_to(v['root']) and not v['root'].is_relative_to(staging) for v in splits.values()), 'Staging overlaps source')
     staging.mkdir(parents=True, exist_ok=True)
-    identity = {'suite':SUITE, 'catalog_sha256':catalog_hash, 'splits':{k:{'episodes':v['episodes'], 'coverage':v['coverage'], 'manifest_sha256':base.digest(v['root']/'manifest.json')} for k,v in splits.items()}}
+    identity = {'suite':suite, 'catalog_sha256':catalog_hash, 'splits':{k:{'episodes':v['episodes'], 'coverage':v['coverage'], 'manifest_sha256':base.digest(v['root']/'manifest.json')} for k,v in splits.items()}}
     if native_runtime is not None: identity['native_runtime_sha256'] = base.digest(native_runtime)
     plan = staging/'dataset-plan.json'
     if plan.exists(): require(not plan.is_symlink() and base.read_object(plan) == identity, 'Staging identity differs')
@@ -167,8 +193,14 @@ def prepare(splits, catalog, catalog_hash, staging, native_runtime=None):
     sources = [('approved-routes.json', Path(catalog), catalog_hash)]
     for split, value in splits.items():
         sources.extend((split+'/'+r['path'],r['_source'],r['sha256']) for r in value['files'])
+    if profile == 'v2':
+        require(source_root is not None, 'V2 requires its frozen source root')
+        source_hashes = base.read_object(splits['train']['root']/'manifest.json')['source_hashes']
+        for name, digest in sorted(source_hashes.items()):
+            sources.append(('source/drone_nav/'+name, Path(source_root)/'drone_nav'/name, digest))
     if native_runtime is not None: sources.append(('native-runtime-sha256.json', Path(native_runtime), identity['native_runtime_sha256']))
-    sources.append(('README.md', Path(__file__).resolve().parents[1]/'docs/APPROVED_SLAM_DATASET_CARD.md', None))
+    card = 'APPROVED_SLAM_DATASET_CARD.md' if profile == 'v1' else 'APPROVED_SLAM_V2_DATASET_CARD.md'
+    sources.append(('README.md', Path(__file__).resolve().parents[1]/'docs'/card, None))
     rows=[]
     for name, source, expected in sources:
         target=staging/name
@@ -188,14 +220,18 @@ def prepare(splits, catalog, catalog_hash, staging, native_runtime=None):
     encoded=base.encoded(manifest)
     if marker.exists(): require(not marker.is_symlink() and marker.read_bytes()==encoded, 'Completion marker differs')
     else: marker.write_bytes(encoded)
-    return 'datasets/'+SUITE+'/'+base.digest(marker),manifest
+    return 'datasets/'+suite+'/'+base.digest(marker),manifest
 
 
-def upload(staging,prefix,manifest):
+def upload(staging,prefix,manifest, *, profile='v1'):
+    require(profile in ('v1', 'v2'), 'Unknown archive profile')
+    if profile == 'v2':
+        require(manifest.get('suite') == 'approved363-visualslam-v2', 'V2 publication requires the v2 suite')
     from huggingface_hub import HfApi, hf_hub_download, CommitOperationAdd
     api=HfApi()
     # Explicit --upload authorizes creating this fixed dataset repository.
-    api.create_repo(repo_id=REPO, repo_type='dataset', private=True, exist_ok=True)
+    if profile == 'v1':
+        api.create_repo(repo_id=REPO, repo_type='dataset', private=True, exist_ok=True)
     require(api.repo_info(REPO,repo_type='dataset').private is True, 'Dataset repository must be private')
     staging,marker=base.verify_prepared(staging,prefix,manifest)
     rows=manifest['files']+[{'path':'backup-manifest.json','bytes':marker.stat().st_size,'sha256':base.digest(marker)}]
@@ -205,7 +241,7 @@ def upload(staging,prefix,manifest):
     require(actual <= expected, 'Unexpected files in immutable prefix')
     marker_path=prefix+'/backup-manifest.json'
     require(marker_path not in actual or actual==expected, 'Remote completion marker without all payloads')
-    with tempfile.TemporaryDirectory(prefix='slam-hf-verify-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='slam-hf-verify-', dir=Path(staging).parent if profile == 'v2' else None) as tmp:
         # Each batch is committed once; all payloads are restored and hashed
         # before the completion marker is sent in its own final commit.
         for offset in range(0, len(rows)-1, 8):
@@ -237,7 +273,7 @@ def upload(staging,prefix,manifest):
         version_url=f'https://huggingface.co/datasets/{REPO}/tree/{revision}/{prefix}'
         # Preserve any existing homepage verbatim, including user-authored cards.
         homepage='existing_preserved'
-        if 'README.md' not in api.list_repo_files(REPO,repo_type='dataset',revision=revision):
+        if profile == 'v1' and 'README.md' not in api.list_repo_files(REPO,repo_type='dataset',revision=revision):
             card=(Path(__file__).resolve().parents[1]/'docs/APPROVED_SLAM_DATASET_CARD.md').read_text()
             card += f'\n\n[Browse the verified immutable dataset version]({version_url})\n'
             api.create_commit(repo_id=REPO,repo_type='dataset',commit_message='Add dataset homepage',parent_commit=revision,
