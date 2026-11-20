@@ -12,6 +12,7 @@ from .levit_training import digest
 from .real_slam_model import MAP_SHAPE, policy_raster
 
 DATA_CONTRACT = 'catalog-stella-velocity-v1'
+GOALHOLD_DATA_CONTRACT = 'catalog-stella-goalhold-velocity-v2'
 
 
 def load_episode(record, *, map_size=224):
@@ -94,11 +95,18 @@ def signature(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def manifest_records(path, split, routes, catalog_hash, stella, camera, mapper_config, guard):
+def manifest_records(path, split, routes, catalog_hash, stella, camera, mapper_config, guard, *,
+                     dataset_contract=DATA_CONTRACT):
     from .catalog_collection import STATE_FIELDS, TRACKING_GATE, plan_record
     from .catalog_replay import REPLAY_VERSION, coverage
+
+    if dataset_contract not in (DATA_CONTRACT, GOALHOLD_DATA_CONTRACT):
+        raise ValueError('Unknown learner dataset contract')
+    if dataset_contract == GOALHOLD_DATA_CONTRACT:
+        from .hold_replay import REPLAY_VERSION, SOURCE_NAMES
+        from .real_slam_goalhold_data import verify_goalhold_evidence, verify_goalhold_manifest
     manifest = json.loads(path.read_text())
-    if (split not in ('train', 'validation', 'development') or manifest.get('schema') != DATA_CONTRACT
+    if (split not in ('train', 'validation', 'development') or manifest.get('schema') != dataset_contract
             or manifest.get('split') != split or manifest.get('catalog_sha256') != catalog_hash
             or manifest.get('status') != 'complete' or manifest.get('physics_only') is not False
             or manifest.get('capture_only') is not False or manifest.get('replay_realtime') is not True
@@ -110,10 +118,15 @@ def manifest_records(path, split, routes, catalog_hash, stella, camera, mapper_c
     if manifest.get('plan') != plan:
         raise ValueError(f'Collection plan differs from the reviewed catalogue: {path}')
     expected = {row['route_id']: row for row in plan}
+    if dataset_contract == GOALHOLD_DATA_CONTRACT:
+        goalhold_routes = {route['id']: route for route in routes if route['split'] == split}
     source_hashes = manifest.get('source_hashes', {})
     module_dir = Path(__file__).parent
     names = ('catalog_collection.py', 'catalog_replay.py', 'planner_sim.py', 'attitude_sim.py', 'velocity_control.py',
              'sim.py', 'scene_suite.py', 'scenes.py', 'visual_slam.py')
+    if dataset_contract == GOALHOLD_DATA_CONTRACT:
+        verify_goalhold_manifest(manifest)
+        names = SOURCE_NAMES
     if any(source_hashes.get(name) != digest(module_dir / name) for name in names):
         raise ValueError(f'Collection source hashes differ: {path}')
     accepted, failures = manifest['episodes'], manifest['failures']
@@ -153,6 +166,10 @@ def manifest_records(path, split, routes, catalog_hash, stella, camera, mapper_c
                 or signature(source) != before or signature(qa) != qa_before):
             raise ValueError(f'Flight or replay QA checksum differs: {source}')
         records.append({**row, 'path': source, 'signature': before, 'qa_path': qa, 'qa_signature': qa_before})
+        records[-1].pop('disturbed_launch', None)
+        if dataset_contract == GOALHOLD_DATA_CONTRACT:
+            records[-1]['disturbed_launch'] = verify_goalhold_evidence(
+                records[-1], route=goalhold_routes[row['route_id']])
     if not records or len({record['path'] for record in records}) != len(records):
         raise ValueError(f'Missing flight arrays or shared paths: {path}')
     measured = coverage(accepted)

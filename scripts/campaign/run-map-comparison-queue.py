@@ -12,6 +12,7 @@ import time
 
 PARENT_SHA256 = 'b4c3840e7500985bb25192a425f9359c1c0d62ed967b674817cb81c15a3ff0ac'
 COUNTS = {'train': 203, 'validation': 140, 'development': 20}
+HOLD_CONTRACT = 'catalog-stella-goalhold-velocity-v2'
 
 
 def atomic(path, value):
@@ -73,7 +74,7 @@ def archive_worker(root):
             raise
 
 
-def ready(collection):
+def ready(collection, *, goalhold=False):
     for split, count in COUNTS.items():
         try:
             data = json.loads((collection / split / 'manifest.json').read_text())
@@ -81,6 +82,16 @@ def ready(collection):
             return False
         if data.get('status') != 'complete' or data.get('failures') or len(data.get('episodes', [])) != count:
             return False
+        if goalhold:
+            episodes = data['episodes']
+            if (data.get('schema') != HOLD_CONTRACT or data.get('split') != split
+                    or data.get('capture_only') is not False or data.get('replay_realtime') is not True
+                    or len({row['route_id'] for row in episodes}) != count
+                    or not all(row.get('physics_qualified') is True and row.get('goal_hold_steps') == 20
+                               and 0 <= row.get('terminal_hold_max_distance_m', 1) < .22
+                               and 0 <= row.get('terminal_hold_max_speed_m_s', 1) < .08
+                               for row in episodes)):
+                raise ValueError(f'Completed {split} manifest does not qualify for goal-hold v2')
     return True
 
 
@@ -88,7 +99,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--parent', type=Path)
-    parser.add_argument('--archive-worker', action='store_true')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--archive-worker', action='store_true')
+    modes.add_argument('--goalhold', action='store_true', help='Train on the independently archived goal-hold v2 dataset')
     parser.add_argument('--batch-size', type=int, default=2)
     parser.add_argument('--initial-batch-epochs', type=int, default=0)
     parser.add_argument('--loader-workers', type=int, default=0)
@@ -107,9 +120,10 @@ def main():
             or min(args.cache_gib_96, args.cache_gib_224) < 0):
         parser.error('Invalid batch, initial epoch, loader or cache setting')
     parent = args.parent.resolve()
-    source, collection = root / 'replay-source', root / 'collection'
+    source, collection = root / ('source' if args.goalhold else 'replay-source'), root / 'collection'
     catalog, bridge, vocab = root / 'approved-routes.json', root / 'replay-bin/drone-stella-bridge', root / 'replay-bin/orb_vocab.fbow'
-    receipt, publication = root / 'archive-receipt.json', root / 'publication-status.json'
+    receipt = root / ('archive-v2-receipt.json' if args.goalhold else 'archive-receipt.json')
+    publication = root / ('archive-v2-status.json' if args.goalhold else 'publication-status.json')
     arms = [{'map_size': size, 'directory': str(root / f'train-map{size}-50'), 'state': 'queued'} for size in (96, 224)]
     previous_queue_path = root / 'training-queue.json'
     previous_queue = json.loads(previous_queue_path.read_text()) if previous_queue_path.exists() else {}
@@ -122,6 +136,10 @@ def main():
              'cache_gib_224': args.cache_gib_224, 'chunk_size': 32, 'epochs': 50,
              'dataset_state': 'waiting', 'publication': {'state': 'waiting', 'receipt': str(receipt)},
              'training_state': 'waiting', 'arms': arms}
+    if args.goalhold:
+        queue.update(schema='goalhold-map-comparison-queue-v2', dataset_contract=HOLD_CONTRACT)
+    if previous_queue and previous_queue.get('schema') != queue['schema']:
+        raise ValueError('Queue directory belongs to a different campaign contract')
     if previous_queue.get('oom_recovery'):
         queue['oom_recovery'] = previous_queue['oom_recovery']
 
@@ -140,20 +158,21 @@ def main():
         try:
             if digest(parent) != PARENT_SHA256:
                 raise ValueError('Selected parent checkpoint hash differs')
-            while not ready(collection):
+            while not ready(collection, goalhold=args.goalhold):
                 save()
                 time.sleep(30)
             queue['dataset_state'] = 'complete'
             subprocess.run(['bash', str(root / 'verify-native-runtime.sh'), '--verify'], check=True, env=env)
-            try:
-                archive_lock = acquire(root / 'archive-queue.lock')
-            except BlockingIOError:
-                archive_lock = None
-            if archive_lock is not None:
-                archive_lock.close()
-                subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--root', str(root), '--archive-worker'],
-                                 cwd=source, env=env, start_new_session=True,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not args.goalhold:
+                try:
+                    archive_lock = acquire(root / 'archive-queue.lock')
+                except BlockingIOError:
+                    archive_lock = None
+                if archive_lock is not None:
+                    archive_lock.close()
+                    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--root', str(root), '--archive-worker'],
+                                     cwd=source, env=env, start_new_session=True,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             queue['training_state'] = 'running'
             save()
             recovered_oom = bool(queue.get('oom_recovery'))
@@ -185,6 +204,8 @@ def main():
                        '--chunk-size', '32', '--initial-batch-epochs', str(args.initial_batch_epochs),
                        '--loader-workers', str(effective_workers), '--episode-cache-gib',
                        str(effective_cache[arm['map_size']])]
+                    if args.goalhold:
+                        cmd.extend(['--dataset-contract', HOLD_CONTRACT])
                     if checkpoints:
                         cmd.extend(['--resume', str(checkpoints[-1])])
                     log_path = root / f"train-map{arm['map_size']}-50.log"
@@ -221,7 +242,7 @@ def main():
                     break
             queue['training_state'] = 'complete'
             save()
-            while queue['publication']['state'] not in ('complete_restore_verified', 'failed'):
+            while not args.goalhold and queue['publication']['state'] not in ('complete_restore_verified', 'failed'):
                 time.sleep(15)
                 save()
         except BaseException as exc:

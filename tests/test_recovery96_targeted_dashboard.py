@@ -102,3 +102,24 @@ def test_parallel_partial_allows_only_ordered_unique_registered_subsequence(tmp_
     write(arm,'evaluation-005.json',result([0,0])); assert row()['state']=='unverified'
     write(arm,'evaluation-005.json',result([0,2],complete=True,score_percent=100)); assert row()['index'] is None
     write(arm,'evaluation-005.json',result(list(range(60)),complete=True,score_percent=100)); assert row()['index']==pytest.approx(100)
+
+
+def test_goalhold_view_tracks_isolated_collection_and_requires_v2_identity(tmp_path):
+    arm=tmp_path/'train-map96-50';arm.mkdir();sha='c'*64
+    collection=tmp_path/'collection'/'train';collection.mkdir(parents=True)
+    write(collection,'manifest.json',{'status':'collecting','episodes':[{},{}],'failures':[{}]})
+    write(tmp_path,'pipeline-status.json',{'stage':'replay','split':'train','splits':{'train':{'capture_recorded':5,'capture_total':203,'replay_recorded':2,'replay_total':203,'physical_failures':['case']}}})
+    write(arm,'epoch-005.json',{'map_size':96,'checkpoint_sha256':sha})
+    plan=[{'scenario':s,'id':i} for s in ('baseline','near-goal-overshoot','cross-track-late-correction') for i in range(20)]
+    raw={'registration':'stella-full60-recovery96-task-v1','epoch':5,'suite':'full',
+         'map_size':96,'teacher_used':False,'checkpoint_sha256':sha,'registered_plan':plan,
+         'complete':True,'score_percent':100.,'flights':[{**p,'status':'success'} for p in plan]}
+    write(arm,'evaluation-005.json',raw)
+    result=DASH.goalhold_snapshot(tmp_path)
+    assert result['pipeline']['stage']=='replay' and result['collection'][0]['completed']==2
+    assert result['pipeline_splits']['train']['capture_recorded']==5 and result['pipeline_splits']['train']['replay_recorded']==2 and result['pipeline_splits']['train']['physical_failures']==1
+    assert result['collection'][0]['failures']==1 and result['collection'][1]['completed'] is None
+    assert result['arms'][0]['evaluations'][0]['index'] is None and result['reference_percent'] is None
+    write(arm,'identity.json',{'dataset_contract':'catalog-stella-goalhold-velocity-v2'})
+    result=DASH.goalhold_snapshot(tmp_path)
+    assert result['arms'][0]['evaluations'][0]['index']==pytest.approx(100.)
