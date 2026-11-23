@@ -123,3 +123,88 @@ def test_goalhold_view_tracks_isolated_collection_and_requires_v2_identity(tmp_p
     write(arm,'identity.json',{'dataset_contract':'catalog-stella-goalhold-velocity-v2'})
     result=DASH.goalhold_snapshot(tmp_path)
     assert result['arms'][0]['evaluations'][0]['index']==pytest.approx(100.)
+
+
+def test_campaign_dashboard_reports_only_verified_flights_from_each_arm(tmp_path):
+    jitter = tmp_path / 'runs' / 'jitter'
+    jitter.mkdir(parents=True)
+    identity = dict(arm='jitter', trainer_contract='catalog-stella-four-arm-expert-replay-tbptt-v1',
+                    map_size=96, model_contract='map96', parent_sha256='a' * 64,
+                    dataset_contract='catalog-stella-goalhold-velocity-v2')
+    plan = evaluation.evaluation_plan('full')
+    result = dict(registration='stella-full60-recovery96-task-v1', suite='full', split='development',
+                  map_size=96, model_contract='map96', teacher_used=False, simulator_only=True,
+                  epoch=5, checkpoint_sha256='b' * 64, registered_plan=plan,
+                  outcome_points=evaluation.OUTCOME_POINTS, complete=False,
+                  evaluation_workers=2)
+    flights = [{**case, 'status': 'success'} for case in plan]
+    first_baseline = next(i for i, case in enumerate(plan) if case['scenario'] == 'baseline')
+    first_recovery = next(i for i, case in enumerate(plan) if case['scenario'] != 'baseline')
+    flights[first_baseline]['status'] = 'collision'
+    flights[first_recovery]['status'] = 'exit'
+    recovery_weight = .15
+    score = 100 * (.7 * 19 / 20 + recovery_weight * 19.1 / 20 + recovery_weight)
+
+    write(tmp_path, 'status.json', dict(schema='goalhold-training-campaign-v1', concurrency=2, epochs=50,
+        state='running', arms={'jitter': dict(status='running', log='/private/jitter.log', output='/private/path')}))
+    write(jitter, 'status.json', dict(stage='evaluating', epoch=5, last_complete_epoch=5, samples_per_second=77))
+    write(jitter, 'identity.json', identity)
+    write(jitter, 'epoch-005.json', dict(identity, epoch=5, checkpoint_sha256='b' * 64))
+    write(jitter, 'evaluation-005.json', dict(result, flights=flights[:8]))
+
+    snapshot = DASH.campaign_snapshot(tmp_path)
+    arm = snapshot['arms'][1]
+    assert [entry['name'] for entry in snapshot['arms']] == ['control', 'jitter', 'recovery', 'combined']
+    assert snapshot['concurrency'] == 2 and snapshot['epochs'] == 50
+    assert arm['queue_state'] == 'running' and arm['status']['samples_per_second'] == 77
+    assert arm['evaluations'][0] == dict(epoch=5, state='in progress', flights=8, index=None,
+                                        seen_starts=dict(state='pending', goals=None, flights=None))
+    assert arm['evaluations'][-1]['epoch'] == 50
+    assert '/private/' not in json.dumps(snapshot)
+    assert snapshot['arms'][0]['evaluations'][0]['state'] == 'pending'
+
+    write(jitter, 'evaluation-005-retry-001.json', dict(result, flights=flights, complete=True, score_percent=score))
+    row = DASH.campaign_snapshot(tmp_path)['arms'][1]['evaluations'][0]
+    assert row['state'] == 'complete' and row['index'] == pytest.approx(score)
+    assert (row['baseline_goals'], row['baseline_unsafe'], row['recovery_goals']) == (19, 1, 39)
+    assert (row['collisions'], row['exits'], row['timeouts']) == (1, 1, 0)
+
+    write(jitter, 'epoch-005.json', dict(identity, arm='control', epoch=5, checkpoint_sha256='b' * 64))
+    assert DASH.campaign_snapshot(tmp_path)['arms'][1]['evaluations'][0]['index'] is None
+
+
+def test_seen_start_monitor_checks_checkpoint_catalog_and_training_manifest(tmp_path):
+    run = tmp_path / 'runs' / 'control'
+    run.mkdir(parents=True)
+    trust = dict(arm='control', trainer_contract='catalog-stella-four-arm-expert-replay-tbptt-v1',
+                 model_contract='map96', parent_sha256='a' * 64,
+                 dataset_contract='catalog-stella-goalhold-velocity-v2')
+    write(run, 'identity.json', dict(trust, map_size=96, catalog_sha256='c' * 64, manifests={'train': 'd' * 64}))
+    receipt = dict(trust, epoch=5, map_size=96, checkpoint_sha256='b' * 64)
+    write(run, 'epoch-005.json', receipt)
+    routes = ['base_train-1840000-train-00-baseline', 'base_train-1840001-train-01-baseline']
+    monitor = dict(schema='repair4-train-monitor-v1', split='train', launch='exact', map_size=96, epoch=5,
+                   checkpoint_sha256='b' * 64, catalog_sha256='c' * 64, manifest_sha256='d' * 64,
+                   simulator_only=True, teacher_used=False, route_ids=routes)
+    flights = {route: dict(route_id=route, launch='exact', split='train', status='timeout',
+                           controls=1, trace=[{'private': '/tmp/train-trace'}]) for route in routes}
+
+    def row():
+        return DASH.campaign_snapshot(tmp_path)['arms'][0]['evaluations'][0]
+
+    write(run, 'train-flights-005.json', dict(monitor, flights={routes[0]: flights[routes[0]]}, complete=False))
+    assert row()['seen_starts'] == dict(state='partial', goals=None, flights=1)
+    write(run, 'train-flights-005.json', dict(monitor, flights=flights, complete=True))
+    assert row()['seen_starts'] == dict(state='complete', goals=0, flights=2)
+    flights[routes[1]]['status'] = 'success'
+    write(run, 'train-flights-005.json', dict(monitor, flights=flights, complete=True))
+    completed = row()
+    assert completed['seen_starts'] == dict(state='complete', goals=1, flights=2)
+    assert completed['index'] is None
+    assert '/tmp/train-trace' not in json.dumps(completed)
+
+    write(run, 'train-flights-005.json', dict(monitor, flights=flights, complete=True, manifest_sha256='1' * 64))
+    assert row()['seen_starts']['state'] == 'unverified'
+    write(run, 'train-flights-005.json', dict(monitor, flights=flights, complete=True))
+    write(run, 'epoch-005.json', dict(receipt, checkpoint_sha256='2' * 64))
+    assert row()['seen_starts'] == dict(state='unverified', goals=None, flights=None)
