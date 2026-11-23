@@ -1,0 +1,568 @@
+"""Train one simulator-only Stella ablation from a pinned trained Stella checkpoint."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, deque
+from dataclasses import dataclass
+import fcntl
+from functools import partial
+import json
+import math
+import os
+from pathlib import Path
+import random
+import time
+
+import numpy as np
+import torch
+
+from .levit_training import atomic_json, digest, swapouts
+from .real_slam_cache import EpisodeCache
+from .real_slam_data import DATA_CONTRACT, GOALHOLD_DATA_CONTRACT, signature
+from .real_slam_model import MODEL_CONTRACTS, RealSlamPolicy
+from .real_slam_training import SOURCE_FILES, batches, episode_critical_mask, labeled_episodes, prepare
+from .slam96_training import (balance_weights, checkpoint, finite_gradients, optimizer_for,
+                              restore_checkpoint, set_epoch_lr, summarize, train_batch)
+from .velocity_training import mirror_file, strict_mps, verified_nas_path
+
+CONTRACT = 'catalog-stella-four-arm-expert-replay-tbptt-v1'
+ARM_SOURCES = dict(control=(), jitter=('jitter',), recovery=('recovery',), combined=('jitter', 'recovery'))
+
+
+def verify_parent(model, saved, manifests, catalog, camera, stella, mapper):
+    identity = saved['identity']
+    if (saved.get('trained') is not True or type(saved.get('epoch')) is not int or saved['epoch'] < 1
+            or saved.get('metadata') != model.metadata() or identity.get('map_size') != model.map_size
+            or identity.get('manifests') != manifests or identity.get('catalog_sha256') != catalog
+            or identity.get('stella') != stella or identity.get('camera') != camera
+            or identity.get('mapper_config') != mapper):
+        raise ValueError('Parent must be trained with the matching Stella model, observations and original corpus')
+    state = saved['model']
+    for name, expected in model.state_dict().items():
+        actual = state[name]
+        if (actual.shape != expected.shape or actual.dtype != expected.dtype or not torch.isfinite(actual).all()
+                or (name == 'state_scale' and not torch.equal(actual, expected))):
+            raise ValueError(f'Invalid parent tensor {name}')
+    model.load_state_dict(state, strict=True)
+
+
+def extra_records(path, kind, routes, expected, guard):
+    from .catalog_collection import plan_record
+    from .hold_collection import HOLD_CONFIG
+    from .real_slam_corrections import SOURCE_FILES as collector_files, verify_correction_evidence
+
+    before = digest(path)
+    manifest = json.loads(path.read_bytes())
+    required = dict(expected, schema='catalog-stella-policy-correction-v1', split='train', kind=kind,
+                    status='complete', goal_hold=HOLD_CONFIG, simulator_only=True,
+                    source_sha256={name: digest(Path(__file__).with_name(name)) for name in collector_files})
+    if any(manifest.get(k) != v for k, v in required.items()) or not manifest.get('episodes'):
+        raise ValueError(f'Incomplete or incompatible {kind} manifest')
+    training = {route['id']: route for route in routes if route['split'] == 'train'}
+    plan = manifest['plan']
+    planned = [r['route_id'] for r in plan]
+    outcomes = [r['route_id'] for key in ('episodes', 'skipped', 'failures') for r in manifest[key]]
+    if (len(planned) != len(set(planned)) or sorted(planned) != sorted(outcomes)
+            or any(r not in training for r in planned) or plan != [plan_record(training[r]) for r in planned]):
+        raise ValueError('Correction collection plan differs from reviewed training catalog or recorded outcomes')
+    root = path.resolve().parent
+    records = []
+    seen = set()
+    for row in manifest['episodes']:
+        guard()
+        route = training.get(row['route_id'])
+        if (not route or row['parent_sha256'] != expected['parent_sha256'] or row['directory'] != route['id']
+                or any(row.get(k) != v for k, v in plan_record(route).items())
+                or row.get('kind') != kind or row.get('physics_qualified') is not True
+                or type(row.get('n')) is not int or not 0 < row['n'] <= 3000
+                or type(row.get('takeover_step')) is not int
+                or not 0 <= row['takeover_step'] < row['n']
+                or (row['takeover_step'] == 0) != (kind == 'jitter')):
+            raise ValueError('Invalid training-only expert intervention')
+        directory = (root / row['directory']).resolve()
+        record = dict(row, source=kind, scenario=route['scenario'], disturbed_launch=kind == 'jitter')
+        for filename, path_key, sig_key, sha_key in [('data', 'path', 'signature', 'sha256'),
+                                                      ('qa', 'qa_path', 'qa_signature', 'qa_sha256')]:
+            file = (directory / f'{filename}.npz').resolve()
+            if not file.is_relative_to(root) or file in seen:
+                raise ValueError(f'Duplicate or escaping data path {file}')
+            seen.add(file)
+            sig = signature(file)
+            if digest(file) != row[sha_key] or signature(file) != sig:
+                raise ValueError(f'Changed {kind} artifact {file}')
+            record.update({path_key: file, sig_key: sig})
+        with np.load(record['path'], allow_pickle=False) as data:
+            mask = data['expert_mask']
+            if mask.dtype != np.bool_ or not np.array_equal(mask, np.arange(row['n']) >= row['takeover_step']):
+                raise ValueError('Expert-label mask differs from recorded intervention')
+        verify_correction_evidence(record, route)
+        records.append(record)
+    if digest(path) != before:
+        raise ValueError('Correction manifest changed while reading')
+    return records, before
+
+
+@dataclass(frozen=True)
+class Span:
+    record: dict
+    start: int
+    stop: int
+
+
+def epoch_plan(sources, arm, seed, batch_size, *, smoke_frames=None):
+    """Match labeled frame counts and update counts, allowing only training-route replay."""
+    total = sum(r['n'] for r in sources['original'])
+    if smoke_frames is not None:
+        if smoke_frames > total:
+            raise ValueError('Smoke budget exceeds a training epoch')
+        total = smoke_frames
+    quotas = {kind: total // 4 for kind in ARM_SOURCES[arm]}
+    quotas['original'] = total - sum(quotas.values())
+    spans = []
+    for name, quota in quotas.items():
+        if quota < 1 or not sources[name]:
+            raise ValueError('Each selected training source needs labeled controls')
+        rng = random.Random(f'{seed}/{name}')
+        while quota:
+            cycle = list(sources[name])
+            rng.shuffle(cycle)
+            for record in cycle:
+                start = record.get('takeover_step', 0)
+                size = min(quota, record['n'] - start)
+                if size <= 0:
+                    raise ValueError('Training record has no valid labels')
+                if smoke_frames is None and size < record['n'] - start:
+                    start = rng.randint(start, record['n'] - size)
+                spans.append(Span(record, start, start + size))
+                quota -= size
+                if not quota:
+                    break
+    random.Random(seed).shuffle(spans)
+    source = deque(spans)
+    lanes = []
+    for i in range(batch_size):
+        remaining = total // batch_size + int(i < total % batch_size)
+        lane = deque()
+        while remaining:
+            span = source.popleft()
+            stop = min(span.stop, span.start + remaining)
+            lane.append(Span(span.record, span.start, stop))
+            remaining -= stop - span.start
+            if stop < span.stop:
+                source.appendleft(Span(span.record, stop, span.stop))
+        lanes.append(lane)
+    return lanes, quotas
+
+
+class FlightStream:
+    """Keep a separate recurrent history for each lane. Replay every preceding observation."""
+    def __init__(self, spans):
+        self.spans = spans
+        self.span = self.episode = self.hidden = None
+        self.position = 0
+
+    def get(self, cache, model, chunk, device, guard):
+        if self.span is not None:
+            return True
+        if not self.spans:
+            return False
+        self.span = self.spans.popleft()
+        self.episode = cache.get(self.span.record)
+        self.episode['critical'] = episode_critical_mask(self.episode, self.span.record)
+        self.position = self.span.start
+        self.hidden = model.initial_state(1)
+        with torch.no_grad():
+            for i in range(0, self.position, chunk):
+                guard()
+                inputs = [self.episode[k][None, i:min(self.position, i + chunk)].to(device)
+                          for k in ('images', 'state', 'maps')]
+                _, self.hidden = model.sequence(*inputs, hidden=self.hidden)
+        return True
+
+    def advance(self, size, hidden):
+        self.position += size
+        self.hidden = hidden.detach()
+        if self.position == self.span.stop:
+            self.span = self.episode = self.hidden = None
+
+
+def empty_totals():
+    return dict(squared=np.zeros(3), critical_squared=np.zeros(3), frames=0,
+                critical_frames=0, weighted_sum=0., updates=0)
+
+
+def run_epoch(model, optimizer, cache, lanes, chunk, probability, *, guard, progress,
+              limit=None, device='mps'):
+    streams = [FlightStream(lane) for lane in lanes]
+    remaining = [sum(s.stop - s.start for s in lane) for lane in lanes]
+    budget = sum(remaining)
+    totals = empty_totals()
+    used = Counter()
+    model.train()
+    while any(remaining) and (limit is None or totals['updates'] < limit):
+        guard()
+        needed = [min(chunk, n) for n in remaining]
+        valid = sum(needed)
+        remaining = [n - k for n, k in zip(remaining, needed, strict=True)]
+        optimizer.zero_grad(set_to_none=True)
+        while any(needed):
+            guard()
+            active = [i for i, k in enumerate(needed) if k]
+            pieces = []
+            for i in active:
+                stream = streams[i]
+                if not stream.get(cache, model, chunk, device, guard):
+                    raise RuntimeError('Training lane ended before its registered frame budget')
+                size = min(needed[i], stream.span.stop - stream.position)
+                pieces.append({k: stream.episode[k][stream.position:stream.position + size]
+                               for k in ('images', 'state', 'maps', 'actions', 'critical')})
+                used[stream.span.record.get('source', 'original')] += size
+                needed[i] -= size
+            # Group by actual length to avoid padding a continuing GRU stream or
+            # recomputing stochastic activations at boundaries between flights.
+            lengths = [len(piece['actions']) for piece in pieces]
+            for steps in sorted(set(lengths)):
+                group = [j for j, size in enumerate(lengths) if size == steps]
+                tensors = {k: torch.stack([pieces[j][k] for j in group]).to(device) for k in pieces[0]}
+                hidden = torch.cat([streams[active[j]].hidden for j in group])
+                prediction, candidate = model.sequence(tensors['images'], tensors['state'], tensors['maps'], hidden=hidden)
+                errors = (prediction - tensors['actions']).square()
+                critical = tensors['critical']
+                weighted = (errors * balance_weights(critical, probability)[:, :, None]).sum()
+                loss = weighted / (3 * valid)
+                if not torch.isfinite(loss):
+                    raise RuntimeError('Nonfinite expert loss')
+                loss.backward()
+                totals['squared'] += errors.detach().sum((0, 1)).cpu().numpy()
+                totals['critical_squared'] += (errors.detach() * critical[:, :, None]).sum((0, 1)).cpu().numpy()
+                totals['critical_frames'] += int(critical.sum().item())
+                totals['weighted_sum'] += weighted.item()
+                for k, j in enumerate(group):
+                    streams[active[j]].advance(steps, candidate[k:k+1])
+        finite_gradients(model)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+        optimizer.step()
+        totals['frames'] += valid
+        totals['updates'] += 1
+        progress(totals, budget)
+    optimizer.zero_grad(set_to_none=True)
+    return dict(summarize(totals), frames_by_source=dict(used))
+
+
+def validate(model, cache, records, batch_size, chunk, probability, workers, guard, progress):
+    model.eval()
+    totals = empty_totals()
+    order = batches(records, batch_size)
+    stream = (cache.iter_batches(order, workers=workers, max_pending=workers) if workers
+              else ([cache.get(record) for record in group] for group in order))
+    budget = sum(r['n'] for r in records)
+    for group, episodes in zip(order, stream, strict=True):
+        value = train_batch(model, None, labeled_episodes(episodes, group), chunk_size=chunk,
+                            critical_probability=probability, training=False, map_dtype=torch.uint8, guard=guard)
+        for key in totals:
+            totals[key] += value[key]
+        progress(totals, budget)
+    return summarize(totals)
+
+
+def evaluate_epoch(model, routes, root, latest, *, camera, stella, mapper, factory, guard, mirror):
+    from .real_slam_evaluation import REGISTRATION, evaluate
+    from .repair_evaluation_metrics import selection_metrics
+
+    epoch = latest['epoch']
+    checksum = latest['checkpoint_sha256']
+    prior = None
+    most_rows = 0
+    attempt = 0
+    while True:
+        suffix = '' if attempt == 0 else f'-retry-{attempt:03d}'
+        path = root / f'evaluation-{epoch:03d}{suffix}.json'
+        if not path.exists():
+            evaluate(model, routes, path, checksum, epoch, slam_factory=factory, slam_size=camera['width'],
+                     mapper_config=mapper, guard=guard, resume_from=prior, engine_identity=stella)
+            result = json.loads(path.read_bytes())
+            break
+        previous = json.loads(path.read_bytes() or b'{}')
+        same = dict(epoch=epoch, checkpoint_sha256=checksum, registration=REGISTRATION, engine_identity=stella,
+                    mapper_config=mapper, map_size=model.map_size, model_contract=latest['model_contract'])
+        if all(previous.get(k) == v for k, v in same.items()):
+            if previous.get('complete') is True:
+                result = previous
+                break
+            rows = previous.get('flights', [])
+            if len(rows) > most_rows:
+                prior, most_rows = path, len(rows)
+        attempt += 1
+    mirror(path)
+    selected = {**latest, **selection_metrics(result), 'evaluation_path': str(path), 'score': result['score']}
+    selection_path = root / f'selection-{epoch:03d}.json'
+    atomic_json(selection_path, selected)
+    mirror(selection_path)
+    best = root / 'best-flight.json'
+    if not best.exists() or selected['selection_key'] > json.loads(best.read_bytes())['selection_key']:
+        atomic_json(best, selected)
+
+
+def run(args):
+    from .catalog_collection import camera_metadata, load_catalog
+    from .catalog_replay import LOSS_RECOVERY_CONFIG, make_replay_slam
+    from .real_slam_goalhold_data import HOLD_SOURCE_FILES
+
+    strict_mps()
+    torch.mps.set_per_process_memory_fraction(.35)
+    root = args.output.resolve()
+    if root.is_relative_to(Path('/Volumes')):
+        raise ValueError('Active training must be local')
+    nas = verified_nas_path(args.nas) if args.nas else None
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / 'run.lock'
+    with lock_path.open('a+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        prior_path = root / 'status.json'
+        prior_status = json.loads(prior_path.read_bytes()) if prior_path.exists() else {}
+        existing = set(root.iterdir()) - {lock_path}
+        # A process interrupted before its first durable epoch can deterministically
+        # restart in place. An explicit resume always requires its own latest checkpoint.
+        if not args.resume and existing:
+            if not args.restart_before_first_epoch or list(root.glob('epoch-*.pt')):
+                raise ValueError('Fresh run requires empty output or explicit pre-epoch restart')
+            if prior_status.get('stage') in ('complete', 'smoke_complete'):
+                raise ValueError('Preserve completed run')
+        base = dict(arm=args.arm, map_size=args.map_size, model_contract=MODEL_CONTRACTS[args.map_size],
+                    trainer_contract=CONTRACT, dataset_contract=args.dataset_contract, parent_sha256=args.parent_sha256)
+        if existing and any(prior_status.get(k) != v for k, v in base.items()):
+            raise ValueError('Previous run differs from requested arm or parent')
+        started = time.monotonic()
+        cumulative = prior_status.get('cumulative_wall_seconds', 0.) if existing else 0.
+        epoch_done = 0
+        swaps = swapouts()
+
+        def elapsed():
+            return cumulative + time.monotonic() - started
+
+        def guard():
+            if args.wall_seconds and elapsed() >= args.wall_seconds:
+                raise RuntimeError('Cumulative wall time reached')
+
+        def status(stage, **fields):
+            atomic_json(prior_path, dict(base, stage=stage, run_id=root.name, device='mps', simulator_only=True,
+                        last_complete_epoch=epoch_done, epochs=args.epochs, cumulative_wall_seconds=elapsed(),
+                        updated=time.time(), host_new_swapouts=swapouts() - swaps, **fields))
+
+        def mirror(path):
+            if nas:
+                mirror_file(path, nas)
+
+        def finalize(path, receipt):
+            nonlocal epoch_done
+            if digest(path) != receipt['checkpoint_sha256']:
+                raise ValueError('Epoch checkpoint digest mismatch')
+            mirror(path)
+            receipt_path = path.with_suffix('.json')
+            if not receipt_path.exists():
+                path.with_suffix('.pending.json').replace(receipt_path)
+            mirror(receipt_path)
+            epoch_done = receipt['epoch']
+            latest = dict(base, epoch=epoch_done, checkpoint_sha256=receipt['checkpoint_sha256'], path=str(path))
+            atomic_json(root / 'latest.json', latest)
+            best = root / 'best-validation.json'
+            mse = receipt['metrics']['validation']['mse']
+            if not best.exists() or mse < json.loads(best.read_bytes())['mse']:
+                atomic_json(best, dict(latest, mse=mse))
+            return latest
+
+        try:
+            status('preparing')
+            torch.manual_seed(args.seed)
+            np.random.seed(args.seed)
+            random.seed(args.seed)
+            torch.set_num_threads(4)
+            if digest(args.parent) != args.parent_sha256:
+                raise ValueError('Pinned parent checkpoint SHA-256 differs')
+            catalog_sha, routes = load_catalog(args.catalog)
+            if Counter(r['split'] for r in routes) != dict(train=203, validation=140, development=20):
+                raise ValueError('Require the complete disjoint reviewed catalog')
+            stella = dict(bridge_sha256=digest(args.bridge), vocabulary_sha256=digest(args.vocabulary))
+            train_manifest = json.loads((args.data / 'train' / 'manifest.json').read_bytes())
+            width = train_manifest['camera']['width']
+            if type(width) is not int or not 224 <= width <= 640:
+                raise ValueError('Invalid Stella camera width')
+            camera = camera_metadata(width)
+            mapper = LOSS_RECOVERY_CONFIG
+            records, manifests, probability, coverage = prepare(args, routes, catalog_sha, stella, camera, mapper, guard)
+            model = RealSlamPolicy(map_size=args.map_size)
+            saved_parent = torch.load(args.parent, map_location='cpu', weights_only=False)
+            verify_parent(model, saved_parent, manifests, catalog_sha, camera, stella, mapper)
+            parent_epoch = saved_parent['epoch']
+            del saved_parent
+            sources = {'original': records['train']}
+            extra_hashes = {}
+            expected = dict(parent_sha256=args.parent_sha256, catalog_sha256=catalog_sha, map_size=args.map_size,
+                            train_manifest_sha256=manifests['train'], epoch=parent_epoch, camera=camera, stella=stella, mapper_config=mapper)
+            for kind in ARM_SOURCES[args.arm]:
+                sources[kind], extra_hashes[kind] = extra_records(
+                    getattr(args, f'{kind}_manifest'), kind, routes, expected, guard)
+            all_records = [r for source in sources.values() for r in source] + records['validation']
+            cache = EpisodeCache(all_records, map_size=args.map_size, budget_bytes=int(args.episode_cache_gib * 1024**3))
+            module = Path(__file__).parent
+            files = list(SOURCE_FILES) + [Path(__file__).name, 'repair_evaluation_metrics.py', 'repair_train_monitor.py',
+                                          'real_slam_train_probe.py']
+            if args.dataset_contract == GOALHOLD_DATA_CONTRACT:
+                files.extend((*HOLD_SOURCE_FILES, 'real_slam_goalhold_data.py'))
+            if ARM_SOURCES[args.arm]:
+                files.append('real_slam_corrections.py')
+            identity = dict(base, manifests=manifests, extra_manifests=extra_hashes, catalog_sha256=catalog_sha,
+                            camera=camera, stella=stella, mapper_config=mapper, seed=args.seed, parent_epoch=parent_epoch,
+                            parent_weight_transfer='all model tensors; fresh AdamW and seeded RNG',
+                            source_sha256={name: digest(module / name) for name in files},
+                            batch_size=args.batch_size, initial_batch_epochs=args.initial_batch_epochs,
+                            chunk_size=args.chunk_size, total_epochs=50, evaluation_every=5,
+                            critical_probability=probability, critical_balance_basis='original training controls',
+                            supervised_frames_per_epoch=sum(r['n'] for r in records['train']),
+                            source_recipe='one quarter of original frame budget per active additional source',
+                            smoke_steps=args.smoke_steps)
+            identity_path = root / 'identity.json'
+            if identity_path.exists() and json.loads(identity_path.read_bytes()) != identity:
+                raise ValueError('Existing source, inputs or optimization recipe differ')
+            atomic_json(identity_path, identity)
+            mirror(identity_path)
+            coverage.update({name: dict(episodes=len(rows), available_expert_frames=sum(
+                r['n'] - r['takeover_step'] for r in rows)) for name, rows in sources.items() if name != 'original'})
+            atomic_json(root / 'dataset-coverage.json', coverage)
+            mirror(root / 'dataset-coverage.json')
+            model.to('mps')
+            optimizer = optimizer_for(model)
+            factory = partial(make_replay_slam, bridge=args.bridge, vocabulary=args.vocabulary, mapper_config=mapper)
+
+            def evaluate_latest(latest):
+                if latest['epoch'] % 5 == 0:
+                    status('evaluation', epoch=latest['epoch'])
+                    evaluate_epoch(model, routes, root, latest, camera=camera, stella=stella, mapper=mapper,
+                                   factory=factory, guard=guard, mirror=mirror)
+                    from .repair_train_monitor import evaluate_training_starts
+                    status('training_start_evaluation', epoch=latest['epoch'])
+                    evaluate_training_starts(model, args=args, epoch=latest['epoch'],
+                                             checkpoint_sha256=latest['checkpoint_sha256'], guard=guard)
+                    mirror(root / f"train-flights-{latest['epoch']:03d}.json")
+
+            if args.resume:
+                paths = sorted(root.glob('epoch-*.pt'))
+                if not paths or paths[-1].resolve() != args.resume.resolve():
+                    raise ValueError('Resume requires latest local checkpoint')
+                receipt_path = args.resume.with_suffix('.json')
+                if not receipt_path.exists():
+                    receipt_path = args.resume.with_suffix('.pending.json')
+                receipt = json.loads(receipt_path.read_bytes())
+                if digest(args.resume) != receipt['checkpoint_sha256'] or any(receipt[k] != v for k, v in base.items()):
+                    raise ValueError('Resume receipt differs from requested checkpoint')
+                saved = torch.load(args.resume, map_location='cpu', weights_only=False)
+                restore_checkpoint(saved, model, optimizer, identity)
+                if saved['epoch'] != receipt['epoch'] or saved['epoch'] > args.epochs:
+                    raise ValueError('Resume epoch differs from receipt or request')
+                cumulative = max(cumulative, saved['cumulative_wall_seconds'], receipt['cumulative_wall_seconds'])
+                del saved
+                evaluate_latest(finalize(args.resume, receipt))
+            for epoch in range(epoch_done + 1, args.epochs + 1):
+                guard()
+                batch_size = 2 if epoch <= args.initial_batch_epochs else args.batch_size
+                set_epoch_lr(optimizer, epoch)
+                smoke_frames = args.smoke_steps * batch_size * args.chunk_size if args.smoke_steps else None
+                lanes, quotas = epoch_plan(sources, args.arm, args.seed + epoch, batch_size, smoke_frames=smoke_frames)
+                last_status = 0.
+
+                def progress(split, split_start, totals, budget):
+                    nonlocal last_status
+                    now = time.monotonic()
+                    if now - last_status >= 5 or totals['frames'] == budget:
+                        status(split, epoch=epoch, frames=totals['frames'], frames_total=budget, batch_size=batch_size,
+                               optimizer_steps=totals['updates'], samples_per_second=totals['frames'] / (now - split_start))
+                        last_status = now
+
+                status('train', epoch=epoch)
+                torch.mps.synchronize()
+                if args.smoke_barrier_dir is not None:
+                    barrier = args.smoke_barrier_dir.resolve(strict=True)
+                    status('smoke_ready', epoch=epoch)
+                    atomic_json(barrier / f'{args.arm}.ready', dict(base, pid=os.getpid()))
+                    while not (barrier / 'release').exists():
+                        guard()
+                        time.sleep(.1)
+                    status('train', epoch=epoch)
+                train_wall = time.time()
+                train_start = time.monotonic()
+                train = run_epoch(model, optimizer, cache, lanes, args.chunk_size, probability, guard=guard,
+                                  progress=partial(progress, 'train', train_start), limit=args.smoke_steps)
+                torch.mps.synchronize()
+                if train['frames_by_source'] != quotas:
+                    raise RuntimeError('Training violated its registered source quotas')
+                if args.smoke_steps:
+                    if train['optimizer_steps'] != args.smoke_steps:
+                        raise ValueError('Requested smoke run exceeds available optimizer updates')
+                    smoke = dict(base, device='mps', completed_updates=train['optimizer_steps'],
+                                 supervised_frames=train['frames'], weighted_mse=train['weighted_mse'],
+                                 training_started_unix=train_wall, training_finished_unix=time.time(),
+                                 elapsed_seconds=time.monotonic() - train_start, frames_by_source=train['frames_by_source'],
+                                 mps_driver_bytes_at_finish=torch.mps.driver_allocated_memory(),
+                                 host_new_swapouts=swapouts() - swaps)
+                    atomic_json(root / 'smoke.json', smoke)
+                    status('smoke_complete', epoch=epoch)
+                    return
+                val_start = time.monotonic()
+                status('validation', epoch=epoch)
+                val = validate(model, cache, records['validation'], batch_size, args.chunk_size, probability,
+                               args.loader_workers, guard, partial(progress, 'validation', val_start))
+                dest = root / f'epoch-{epoch:03d}.pt'
+                if dest.exists():
+                    raise ValueError('Preserve existing epoch checkpoint')
+                tmp = dest.with_suffix('.tmp')
+                torch.save(checkpoint(model, optimizer, identity, epoch, elapsed()), tmp)
+                receipt = dict(base, epoch=epoch, batch_size=batch_size, metrics=dict(train=train, validation=val),
+                               checkpoint_sha256=digest(tmp), cumulative_wall_seconds=elapsed(),
+                               host_new_swapouts=swapouts() - swaps, nas_verified=nas is not None)
+                atomic_json(dest.with_suffix('.pending.json'), receipt)
+                tmp.replace(dest)
+                latest = finalize(dest, receipt)
+                print(json.dumps(receipt, allow_nan=False), flush=True)
+                evaluate_latest(latest)
+            status('complete' if epoch_done == 50 else 'stage_complete')
+        except BaseException as error:
+            status('stopped', reason=f'{type(error).__name__}: {error}')
+            raise
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    for name in ('data', 'catalog', 'output', 'parent', 'bridge', 'vocabulary'):
+        p.add_argument(f'--{name}', type=Path, required=True)
+    for name in ('nas', 'resume', 'jitter-manifest', 'recovery-manifest'):
+        p.add_argument(f'--{name}', type=Path)
+    p.add_argument('--restart-before-first-epoch', action='store_true')
+    p.add_argument('--parent-sha256', required=True)
+    p.add_argument('--arm', choices=ARM_SOURCES, required=True)
+    p.add_argument('--dataset-contract', choices=(DATA_CONTRACT, GOALHOLD_DATA_CONTRACT), default=GOALHOLD_DATA_CONTRACT)
+    p.add_argument('--map-size', type=int, choices=tuple(MODEL_CONTRACTS), default=96)
+    p.add_argument('--epochs', type=int, choices=range(1, 51), default=50)
+    p.add_argument('--seed', type=int, default=20261123)
+    p.add_argument('--batch-size', type=int, default=2)
+    p.add_argument('--chunk-size', type=int, default=32)
+    p.add_argument('--initial-batch-epochs', type=int, default=0)
+    p.add_argument('--loader-workers', type=int, choices=range(9), default=0)
+    p.add_argument('--episode-cache-gib', type=float, default=0.)
+    p.add_argument('--smoke-steps', type=int)
+    p.add_argument('--smoke-barrier-dir', type=Path)
+    p.add_argument('--wall-seconds', type=float)
+    args = p.parse_args(argv)
+    if (min(args.batch_size, args.chunk_size) <= 0 or not 0 <= args.initial_batch_epochs <= args.epochs
+            or not math.isfinite(args.episode_cache_gib) or args.episode_cache_gib < 0
+            or (args.smoke_barrier_dir is not None and args.smoke_steps is None)
+            or (args.smoke_steps is not None and (args.smoke_steps < 1 or args.resume))
+            or (args.wall_seconds is not None and (not math.isfinite(args.wall_seconds) or args.wall_seconds < 1))):
+        p.error('Invalid campaign budget, batch size, or smoke/resume combination')
+    for kind in ('jitter', 'recovery'):
+        if (getattr(args, f'{kind}_manifest') is not None) != (kind in ARM_SOURCES[args.arm]):
+            p.error(f'--{kind}-manifest presence must match the selected arm')
+    run(args)
+
+
+if __name__ == '__main__':
+    main()

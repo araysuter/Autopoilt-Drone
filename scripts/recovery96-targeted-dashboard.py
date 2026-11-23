@@ -1,8 +1,8 @@
 """Private read-only targeted learner view with independent training/eval progress."""
 import argparse
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
-import hashlib
 import json
 from pathlib import Path
 import sys
@@ -15,6 +15,12 @@ _OLD = importlib.util.module_from_spec(_SPEC); _SPEC.loader.exec_module(_OLD)
 read, finite, validate_host = _OLD.read, _OLD.finite, _OLD.validate_host
 _CACHE = {}
 _COMPARISON_CACHE = {}
+_CAMPAIGN_ARMS = ('control', 'jitter', 'recovery', 'combined')
+_CAMPAIGN_STATUS_SCHEMA = 'goalhold-training-campaign-v1'
+_CAMPAIGN_TRAINER = 'catalog-stella-four-arm-expert-replay-tbptt-v1'
+_CAMPAIGN_IDENTITY_KEYS = ('arm', 'trainer_contract', 'dataset_contract', 'model_contract', 'parent_sha256')
+_SEEN_ROUTE_IDS = ('base_train-1840000-train-00-baseline', 'base_train-1840001-train-01-baseline')
+_SEEN_OUTCOMES = ('success', 'collision', 'exit', 'timeout')
 
 
 def _verified(request, identity):
@@ -127,67 +133,94 @@ def _valid_comparison_flights(value, flights, plan, points):
     return True
 
 
+def _comparison_evaluations(run, map_size, *, epochs=50, campaign_identity=None):
+    scenarios = ('baseline', 'near-goal-overshoot', 'cross-track-late-correction')
+    points = {'success': 1., 'exit': .1, 'timeout': .05, 'collision': 0.}
+    rows = []
+    identity_keys = tuple(campaign_identity.items()) if campaign_identity else ()
+    for epoch in range(5, epochs + 1, 5):
+        paths = sorted(run.glob(f'evaluation-{epoch:03d}*.json'))
+        receipt = read(run / f'epoch-{epoch:03d}.json')
+        receipt_hash = tuple(receipt.get(key) for key in ('epoch', 'map_size', 'checkpoint_sha256', *_CAMPAIGN_IDENTITY_KEYS))
+        row = {'epoch': epoch, 'state': 'pending', 'flights': None, 'index': None}
+        for path in paths:
+            try:
+                stat = path.stat()
+                fingerprint = (stat.st_mtime_ns, stat.st_size, receipt_hash, map_size, identity_keys)
+                cached = _COMPARISON_CACHE.get(str(path))
+                if cached is not None and cached[0] == fingerprint:
+                    candidate = cached[1].copy()
+                else:
+                    value = read(path)
+                    flights, plan = value.get('flights'), value.get('registered_plan')
+                    candidate = {'epoch': epoch, 'state': 'unverified', 'flights': None, 'index': None}
+                    valid = (value.get('registration') == 'stella-full60-recovery96-task-v1'
+                        and value.get('epoch') == epoch and value.get('suite') == 'full'
+                        and value.get('map_size') == map_size and value.get('teacher_used') is False
+                        and receipt.get('map_size') == map_size
+                        and (campaign_identity is None or (
+                            all(receipt.get(key) == expected for key, expected in identity_keys)
+                            and value.get('model_contract') == campaign_identity['model_contract']
+                            and receipt.get('epoch') == epoch
+                            and value.get('simulator_only') is True
+                            and value.get('split') == 'development'
+                            and type(value.get('complete')) is bool))
+                        and value.get('checkpoint_sha256') == receipt.get('checkpoint_sha256')
+                        and _OLD._sha(receipt.get('checkpoint_sha256'))
+                        and isinstance(flights, list) and isinstance(plan, list) and len(plan) == 60
+                        and len(flights) <= 60
+                        and _valid_comparison_flights(value, flights, plan, points)
+                        and {scenario: sum(x.get('scenario') == scenario for x in plan) for scenario in scenarios}
+                            == dict.fromkeys(scenarios, 20))
+                    if valid:
+                        candidate.update(state='in progress' if not value.get('complete') else 'unverified', flights=len(flights))
+                        if value.get('complete') is True and len(flights) == 60:
+                            indices = {scenario: sum(points[f['status']] for f in flights if f['scenario'] == scenario) / 20 for scenario in scenarios}
+                            score = 100 * (.7 * indices[scenarios[0]] + .15 * indices[scenarios[1]] + .15 * indices[scenarios[2]])
+                            if campaign_identity:
+                                from drone_nav.repair_evaluation_metrics import selection_metrics
+                                try:
+                                    metrics = selection_metrics(value)
+                                except (KeyError, TypeError, ValueError):
+                                    metrics = None
+                                if metrics:
+                                    counts = metrics['counts']
+                                    baseline = metrics['counts_by_scenario']['baseline']
+                                    candidate.update(
+                                        state='complete', index=metrics['historical_score_percent'],
+                                        baseline_goals=baseline['success'], baseline_unsafe=baseline['collision'] + baseline['exit'],
+                                        recovery_goals=counts['success'] - baseline['success'],
+                                        collisions=counts['collision'], exits=counts['exit'], timeouts=counts['timeout'],
+                                    )
+                            elif finite(value.get('score_percent')) is not None and abs(value['score_percent'] - score) < 1e-6:
+                                candidate.update(state='complete', index=score)
+                    # Bound memory and retain only compact rows, never flight traces.
+                    if len(_COMPARISON_CACHE) >= 256 and str(path) not in _COMPARISON_CACHE:
+                        _COMPARISON_CACHE.pop(next(iter(_COMPARISON_CACHE), None), None)
+                    _COMPARISON_CACHE[str(path)] = (fingerprint, candidate.copy())
+                if candidate['state'] == 'complete':
+                    row = candidate
+                    break
+                if candidate['state'] == 'in progress':
+                    if row['state'] != 'in progress' or candidate['flights'] > row['flights']:
+                        row = candidate
+                elif row['state'] == 'pending':
+                    row = candidate
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                continue
+        rows.append(row)
+    return rows
+
+
 def comparison_snapshot(root):
     """Read the serial Stella experiment without mutating its run files."""
     root = Path(root)
     queue = read(root / 'training-queue.json')
     arms = []
-    scenarios = ('baseline', 'near-goal-overshoot', 'cross-track-late-correction')
-    points = {'success': 1., 'exit': .1, 'timeout': .05, 'collision': 0.}
-    for name in ('train-map96-50', 'train-map224-50'):
+    for name, map_size in (('train-map96-50', 96), ('train-map224-50', 224)):
         run = root / name
         status = read(run / 'status.json')
-        rows = []
-        for epoch in range(5, 51, 5):
-            paths = sorted(run.glob(f'evaluation-{epoch:03d}*.json'))
-            receipt = read(run / f'epoch-{epoch:03d}.json')
-            row = {'epoch': epoch, 'state': 'pending', 'flights': None, 'index': None}
-            for path in paths:
-                try:
-                    stat = path.stat()
-                    receipt_hash = hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
-                    fingerprint = (stat.st_mtime_ns, stat.st_size, receipt_hash)
-                    cached = _COMPARISON_CACHE.get(str(path))
-                    if cached is not None and cached[0] == fingerprint:
-                        candidate = cached[1].copy()
-                    else:
-                        value = read(path)
-                        flights, plan = value.get('flights'), value.get('registered_plan')
-                        candidate = {'epoch': epoch, 'state': 'unverified', 'flights': None, 'index': None}
-                        map_size = 96 if name == 'train-map96-50' else 224
-                        valid = (value.get('registration') == 'stella-full60-recovery96-task-v1'
-                            and value.get('epoch') == epoch and value.get('suite') == 'full'
-                            and value.get('map_size') == map_size and value.get('teacher_used') is False
-                            and receipt.get('map_size') == map_size
-                            and value.get('checkpoint_sha256') == receipt.get('checkpoint_sha256')
-                            and _OLD._sha(receipt.get('checkpoint_sha256'))
-                            and isinstance(flights, list) and isinstance(plan, list) and len(plan) == 60
-                            and len(flights) <= 60
-                            and _valid_comparison_flights(value, flights, plan, points)
-                            and {scenario: sum(x.get('scenario') == scenario for x in plan) for scenario in scenarios}
-                                == dict.fromkeys(scenarios, 20))
-                        if valid:
-                            candidate.update(state='in progress' if not value.get('complete') else 'unverified', flights=len(flights))
-                            if value.get('complete') is True and len(flights) == 60:
-                                indices = {scenario: sum(points[f['status']] for f in flights if f['scenario'] == scenario) / 20 for scenario in scenarios}
-                                score = 100 * (.7 * indices[scenarios[0]] + .15 * indices[scenarios[1]] + .15 * indices[scenarios[2]])
-                                if finite(value.get('score_percent')) is not None and abs(value['score_percent'] - score) < 1e-6:
-                                    candidate.update(state='complete', index=score)
-                        # Bound memory and retain only compact rows, never flight traces.
-                        if len(_COMPARISON_CACHE) >= 100 and str(path) not in _COMPARISON_CACHE:
-                            _COMPARISON_CACHE.pop(next(iter(_COMPARISON_CACHE)))
-                        _COMPARISON_CACHE[str(path)] = (fingerprint, candidate.copy())
-                    if candidate['state'] == 'complete':
-                        row = candidate
-                        break
-                    if candidate['state'] == 'in progress':
-                        if row['state'] != 'in progress' or candidate['flights'] > row['flights']:
-                            row = candidate
-                    elif row['state'] == 'pending':
-                        row = candidate
-                except (OSError, ValueError, TypeError, KeyError):
-                    continue
-            rows.append(row)
+        rows = _comparison_evaluations(run, map_size)
         public = _OLD.public_status(status)
         for k in ('flights_done', 'flights_total'):
             if type(status.get(k)) is int and status[k] >= 0: public[k] = status[k]
@@ -236,6 +269,189 @@ def goalhold_snapshot(root):
     return result
 
 
+@lru_cache(maxsize=128)
+def _seen_start_progress(path, _file_version, expected):
+    result = read(path)
+    flights = result.get('flights')
+    if (any(result.get(key) != value for key, value in expected)
+            or result.get('route_ids') != list(_SEEN_ROUTE_IDS)
+            or result.get('teacher_used') is not False or result.get('simulator_only') is not True
+            or type(result.get('complete')) is not bool or not isinstance(flights, dict)
+            or not set(flights).issubset(_SEEN_ROUTE_IDS)):
+        return ('unverified', None)
+    for route_id, flight in flights.items():
+        if not isinstance(flight, dict):
+            return ('unverified', None)
+        trace = flight.get('trace')
+        if (flight.get('route_id') != route_id or flight.get('launch') != 'exact'
+                or flight.get('split') != 'train' or flight.get('status') not in _SEEN_OUTCOMES
+                or not isinstance(trace, list) or not trace or flight.get('controls') != len(trace)):
+            return ('unverified', None)
+    if not result['complete']:
+        return ('partial', len(flights))
+    if len(flights) != len(_SEEN_ROUTE_IDS):
+        return ('unverified', None)
+    return ('complete', sum(flight['status'] == 'success' for flight in flights.values()))
+
+
+def _campaign_seen_starts(run, epoch, identity, trust):
+    path = run / f'train-flights-{epoch:03d}.json'
+    try:
+        stat = path.stat()
+    except OSError:
+        return dict(state='pending', goals=None, flights=None)
+    receipt = read(run / f'epoch-{epoch:03d}.json')
+    manifests = identity.get('manifests')
+    manifest_sha = manifests.get('train') if isinstance(manifests, dict) else None
+    catalog_sha = identity.get('catalog_sha256')
+    checkpoint_sha = receipt.get('checkpoint_sha256')
+    if (receipt.get('epoch') != epoch or receipt.get('map_size') != identity['map_size']
+            or any(receipt.get(key) != expected for key, expected in trust.items())
+            or not all(_OLD._sha(value) for value in (manifest_sha, catalog_sha, checkpoint_sha))):
+        return dict(state='unverified', goals=None, flights=None)
+    expected = dict(schema='repair4-train-monitor-v1', split='train', launch='exact', epoch=epoch,
+                    map_size=identity['map_size'], checkpoint_sha256=checkpoint_sha,
+                    catalog_sha256=catalog_sha, manifest_sha256=manifest_sha)
+    state, count = _seen_start_progress(path, (stat.st_ino, stat.st_mtime_ns, stat.st_size), tuple(expected.items()))
+    return dict(state=state, goals=count if state == 'complete' else None,
+                flights=len(_SEEN_ROUTE_IDS) if state == 'complete' else count)
+
+
+def campaign_snapshot(root):
+    root = Path(root)
+    scheduler = read(root / 'status.json')
+    if scheduler.get('schema') != _CAMPAIGN_STATUS_SCHEMA:
+        scheduler = {}
+    registered_arms = scheduler.get('arms')
+    if not isinstance(registered_arms, dict):
+        registered_arms = {}
+    epochs = scheduler.get('epochs')
+    if type(epochs) is not int or not 5 <= epochs <= 50:
+        epochs = 50
+    updated = finite(scheduler.get('updated_unix'))
+    arms = []
+    for name in _CAMPAIGN_ARMS:
+        directory = root / 'runs' / name
+        identity = read(directory / 'identity.json')
+        trust = {key: identity.get(key) for key in _CAMPAIGN_IDENTITY_KEYS}
+        map_size = identity.get('map_size')
+        identity_matches = (
+            trust['arm'] == name and trust['trainer_contract'] == _CAMPAIGN_TRAINER
+            and _OLD._sha(trust['parent_sha256']) and map_size in (96, 224)
+            and all(isinstance(value, str) and value for value in trust.values())
+        )
+        registration = registered_arms.get(name)
+        queue_state = _OLD.public_text(registration.get('status')) if isinstance(registration, dict) else None
+        status = read(directory / 'status.json')
+        public_status = _OLD.public_status(status)
+        for key in ('frames', 'samples_per_second'):
+            value = finite(status.get(key))
+            if value is not None and value >= 0:
+                public_status[key] = value
+        if identity_matches:
+            evaluations = _comparison_evaluations(directory, map_size, epochs=epochs, campaign_identity=trust)
+        else:
+            evaluations = [dict(epoch=epoch, state='pending', flights=None, index=None)
+                           for epoch in range(5, epochs + 1, 5)]
+        for row in evaluations:
+            row['seen_starts'] = (_campaign_seen_starts(directory, row['epoch'], identity, trust)
+                                  if identity_matches else dict(state='pending', goals=None, flights=None))
+        arms.append(dict(name=name, queue_state=queue_state, status=public_status, evaluations=evaluations))
+    concurrency = scheduler.get('concurrency')
+    return dict(state=_OLD.public_text(scheduler.get('state')), epochs=epochs,
+                concurrency=concurrency if type(concurrency) is int and 1 <= concurrency <= 4 else None,
+                age_seconds=max(0, time.time() - updated) if updated is not None else None, arms=arms)
+
+
+CAMPAIGN_SECTION = '''<section>
+<h2>Stella recovery training campaign</h2>
+<p id="campaign-status">Connecting…</p>
+<div class="cards" id="campaign-arms"></div>
+<h3>Full60 learned-policy simulator flights</h3>
+<p class="muted">Every five epochs. Full60 uses development routes. Seen starts use two fixed training routes. Unsafe outcomes are collisions and exits.</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Epoch</th><th scope="col">Control</th><th scope="col">Jitter</th><th scope="col">Recovery</th><th scope="col">Combined</th></tr></thead>
+<tbody id="campaign-results"></tbody>
+</table></div></section><hr>'''
+
+
+CAMPAIGN_SCRIPT = '''
+const campaignArmNames = {control: 'Control', jitter: 'Jitter', recovery: 'Recovery', combined: 'Combined'};
+
+function campaignProgress(arm, epochs) {
+    const status = arm.status;
+    const parts = [arm.queue_state || 'Waiting for scheduler'];
+    if (status.stage && status.stage !== arm.queue_state) parts.push(status.stage.replaceAll('_', ' '));
+    if (Number.isInteger(status.epoch)) parts.push('Epoch ' + status.epoch + '/' + epochs);
+    if (Number.isInteger(status.last_complete_epoch)) parts.push('Saved ' + status.last_complete_epoch + '/' + epochs);
+    if (number(status.samples_per_second)) parts.push(status.samples_per_second.toFixed(1) + ' samples/s');
+    return parts.join(' · ');
+}
+
+function campaignEvaluationCell(result) {
+    const cell = document.createElement('td');
+    if (result.state !== 'complete') {
+        const state = result.state === 'in progress' ? 'partial' : result.state;
+        cell.textContent = state + (result.flights === null ? '' : ' · ' + result.flights + '/60 flights');
+    } else {
+        const score = document.createElement('strong');
+        score.textContent = result.index.toFixed(2) + '% index';
+        const holds = document.createElement('div');
+        holds.textContent = result.baseline_goals + '/20 baseline holds · ' + result.recovery_goals + '/40 recovery holds';
+        const safety = document.createElement('div');
+        safety.className = 'muted';
+        safety.textContent = result.baseline_unsafe + ' baseline unsafe · ' + result.collisions +
+            ' collisions · ' + result.exits + ' exits · ' + result.timeouts + ' timeouts';
+        cell.append(score, holds, safety);
+    }
+    const seen = document.createElement('div');
+    const monitor = result.seen_starts;
+    seen.className = 'muted';
+    seen.textContent = 'Seen starts · ' + (monitor.state === 'complete'
+        ? monitor.goals + '/2 holds'
+        : monitor.state === 'partial' ? monitor.flights + '/2 flights recorded' : monitor.state);
+    cell.append(seen);
+    return cell;
+}
+
+async function refreshCampaign() {
+    try {
+        const response = await fetch('/api/campaign', {cache: 'no-store'});
+        if (!response.ok) throw Error(response.status);
+        const data = await response.json();
+        const progress = [data.state || 'Waiting for scheduler'];
+        if (data.concurrency !== null) progress.push('Concurrency ' + data.concurrency);
+        if (data.age_seconds !== null) progress.push('Scheduler updated ' + Math.round(data.age_seconds) + 's ago');
+        el('campaign-status').textContent = progress.join(' · ');
+        const cards = data.arms.map(arm => {
+            const card = document.createElement('div');
+            card.className = 'card';
+            const title = document.createElement('strong');
+            title.textContent = campaignArmNames[arm.name];
+            const detail = document.createElement('p');
+            detail.textContent = campaignProgress(arm, data.epochs);
+            card.append(title, detail);
+            return card;
+        });
+        const evaluations = data.arms[0].evaluations.map((evaluation, index) => {
+            const row = document.createElement('tr');
+            const epoch = document.createElement('th');
+            epoch.scope = 'row';
+            epoch.textContent = evaluation.epoch;
+            row.append(epoch, ...data.arms.map(arm => campaignEvaluationCell(arm.evaluations[index])));
+            return row;
+        });
+        el('campaign-arms').replaceChildren(...cards);
+        el('campaign-results').replaceChildren(...evaluations);
+    } catch (error) {
+        el('campaign-status').textContent = 'Campaign status unavailable. Retrying…';
+    }
+}
+refreshCampaign();
+setInterval(refreshCampaign, 5000);
+'''
+
+
 HTML='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Drone targeted recovery</title><style>'''+_OLD._STYLE+'''
 .cards{display:flex;gap:20px;flex-wrap:wrap}.card{padding:16px;background:#1b202a;border-radius:8px;flex:1;min-width:240px}.scroll{overflow:auto}
 </style><h1>Drone / targeted recovery</h1><p class="muted">Simulator only · unchanged recovery-v2 policy · finish and wall repair demonstrations · strict Studio MPS</p>
@@ -256,6 +472,7 @@ async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--comparison-root',type=Path);parser.add_argument('--goalhold-root',type=Path);parser.add_argument('--host',default='127.0.0.1');parser.add_argument('--port',type=int,default=8765)
+    parser.add_argument('--campaign-root', type=Path, help='Read-only four-arm campaign directory')
     args=parser.parse_args();validate_host(args.host)
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -275,7 +492,14 @@ def main():
                     js = HTML[start:end].replace('refreshComparison', 'refreshGoalhold').replace('/api/comparison', '/api/goalhold').replace('comparison-', 'goalhold-')
                     js = js.replace("const d=await r.json();", "const d=await r.json();el('goalhold-collection').textContent='Pipeline: '+(d.pipeline.stage||d.pipeline.state||'waiting')+' · '+d.collection.map(x=>{const p=d.pipeline_splits[x.split]||{};return x.split+': capture '+(p.capture_recorded??'—')+'/'+(p.capture_total??x.expected)+', replay '+(p.replay_recorded??x.completed??'—')+'/'+(p.replay_total??x.expected)+(p.physical_failures?' · failures '+p.physical_failures:'')}).join(' · ');")
                     page = page.replace('async function refresh(){', js + 'async function refresh(){', 1)
+                if args.campaign_root:
+                    anchor = '<section>' if '<section>' in page else '<p id="status">'
+                    page = page.replace(anchor, CAMPAIGN_SECTION + anchor, 1)
+                    page = page.replace('</script>', CAMPAIGN_SCRIPT + '</script>', 1)
                 body=page.encode();kind='text/html; charset=utf-8'
+            elif self.path == '/api/campaign' and args.campaign_root:
+                body = json.dumps(campaign_snapshot(args.campaign_root), allow_nan=False).encode()
+                kind = 'application/json'
             elif self.path=='/api/goalhold' and args.goalhold_root:body=json.dumps(goalhold_snapshot(args.goalhold_root),allow_nan=False).encode();kind='application/json'
             elif self.path=='/api/comparison' and args.comparison_root:body=json.dumps(comparison_snapshot(args.comparison_root),allow_nan=False).encode();kind='application/json'
             elif self.path=='/api/status':body=json.dumps(snapshot(args.root),allow_nan=False).encode();kind='application/json'
