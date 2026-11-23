@@ -159,7 +159,12 @@ if arm == 'jitter':
 while not (barrier / 'release').exists():
     time.sleep(.01)
 started = time.time()
-time.sleep(.12)
+(barrier / (arm + '.entered')).touch()
+while not all((barrier / (name + '.entered')).exists() for name in ('control', 'jitter')):
+    time.sleep(.01)
+if (barrier / 'evaluator.ready').exists():
+    while not (barrier / 'forward-finished').exists():
+        time.sleep(.01)
 frames = {'original': 512} if arm == 'control' else {'original': 384, 'jitter': 128}
 receipt = dict(arm=arm, device='mps', completed_updates=4, supervised_frames=512, weighted_mse=.2,
                frames_by_source=frames,
@@ -189,10 +194,12 @@ barrier = args.profile_barrier_dir
 while not (barrier / 'release').exists():
     time.sleep(.01)
 started = time.time()
-time.sleep(.05)
+while not all((barrier / (name + '.entered')).exists() for name in ('control', 'jitter')):
+    time.sleep(.01)
 fw_start = time.time()
 time.sleep(.02)
 fw_stop = time.time()
+(barrier / 'forward-finished').touch()
 receipt = dict(device='mps', flight={'status': 'timeout'}, policy_forward_unix=[[fw_start, fw_stop]],
                simulation_started_unix=started, simulation_finished_unix=time.time())
 args.profile_output.write_text(json.dumps(receipt))
