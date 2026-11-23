@@ -208,3 +208,54 @@ def test_seen_start_monitor_checks_checkpoint_catalog_and_training_manifest(tmp_
     write(run, 'train-flights-005.json', dict(monitor, flights=flights, complete=True))
     write(run, 'epoch-005.json', dict(receipt, checkpoint_sha256='2' * 64))
     assert row()['seen_starts'] == dict(state='unverified', goals=None, flights=None)
+
+
+def test_background_score_tracks_queue_worker_and_learner_independently(tmp_path):
+    run = tmp_path / 'runs' / 'control'
+    jobs = run / 'evaluation-jobs'
+    jobs.mkdir(parents=True)
+    trust = dict(arm='control', trainer_contract='catalog-stella-four-arm-expert-replay-tbptt-v1',
+                 model_contract='map96', parent_sha256='a' * 64,
+                 dataset_contract='catalog-stella-goalhold-velocity-v2')
+    checkpoint = dict(epoch=5, arm='control', checkpoint_sha256='b' * 64)
+    write(run, 'identity.json', dict(trust, map_size=96))
+    write(run, 'epoch-005.json', dict(trust, epoch=5, checkpoint_sha256=checkpoint['checkpoint_sha256'], map_size=96))
+    write(run, 'status.json', dict(stage='train', epoch=7, last_complete_epoch=6))
+    write(tmp_path, 'status.json', dict(schema='goalhold-training-campaign-v1', epochs=50, concurrency=1,
+        async_evaluations=True, state='running', evaluation_state='running', training_state='running',
+        arms={'control': {'status': 'running'}}))
+    write(tmp_path, 'async-flights.json', dict(schema='stella-repair-async-worker-v1',
+        state='running', arm='control', epoch=5, completed=0, total=40))
+
+    def score():
+        return DASH.campaign_snapshot(tmp_path)['arms'][0]['evaluations'][0]['scoring']
+
+    assert score() == {'state': 'pending'}
+    write(jobs, 'epoch-005.json', dict(checkpoint, schema='stella-repair-full60-job-v1',
+        registration='stella-full60-recovery96-task-v1', identity_sha256=digest(run / 'identity.json'),
+        receipt_sha256=digest(run / 'epoch-005.json'), run_root=str(run), path=str(run / 'epoch-005.pt')))
+    assert score() == {'state': 'queued'}
+    report = dict(checkpoint, schema='stella-repair-flight-status-v1',
+                  job_sha256=digest(jobs / 'epoch-005.json'), attempt=2)
+    write(jobs, 'status-005.json', dict(report, state='running', stage='full60'))
+    snapshot = DASH.campaign_snapshot(tmp_path)
+    assert snapshot['training_state'] == 'running'
+    assert snapshot['arms'][0]['status']['epoch'] == 7
+    assert snapshot['worker'] == dict(state='running', arm='control', epoch=5, completed=0, total=40)
+    assert score() == dict(state='running', stage='full60', attempt=2)
+
+    write(jobs, 'status-005.json', dict(report, state='failed', stage='full60', error='file /private/path missing'))
+    assert score() == dict(state='failed', stage='full60', attempt=2, error='Details are available in local logs.')
+    write(jobs, 'status-005.json', dict(report, state='complete', stage='complete'))
+    assert score() == {'state': 'unverified'}
+    row = dict(epoch=5, state='complete', seen_starts=dict(state='complete'))
+    assert DASH._background_score(run, row, digest(run / 'identity.json'), trust, 96)['state'] == 'complete'
+
+    write(jobs, 'status-005.json', dict(report, state='running', stage='full60', job_sha256='d' * 64))
+    assert score() == {'state': 'unverified'}
+
+    write(tmp_path, 'status.json', dict(schema='goalhold-training-campaign-v1', epochs=50, concurrency=1,
+        async_evaluations=True, state='running', evaluation_state='deferred', training_state='running'))
+    deferred = DASH.campaign_snapshot(tmp_path)
+    assert deferred['worker']['state'] == 'deferred'
+    assert deferred['training_state'] == 'running'

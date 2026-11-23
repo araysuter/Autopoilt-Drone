@@ -1,6 +1,7 @@
 """Private read-only targeted learner view with independent training/eval progress."""
 import argparse
 from functools import lru_cache
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
@@ -19,6 +20,10 @@ _CAMPAIGN_ARMS = ('control', 'jitter', 'recovery', 'combined')
 _CAMPAIGN_STATUS_SCHEMA = 'goalhold-training-campaign-v1'
 _CAMPAIGN_TRAINER = 'catalog-stella-four-arm-expert-replay-tbptt-v1'
 _CAMPAIGN_IDENTITY_KEYS = ('arm', 'trainer_contract', 'dataset_contract', 'model_contract', 'parent_sha256')
+_ASYNC_JOB_SCHEMA = 'stella-repair-full60-job-v1'
+_ASYNC_STATUS_SCHEMA = 'stella-repair-flight-status-v1'
+_ASYNC_WORKER_SCHEMA = 'stella-repair-async-worker-v1'
+_STELLA_REGISTRATION = 'stella-full60-recovery96-task-v1'
 _SEEN_ROUTE_IDS = ('base_train-1840000-train-00-baseline', 'base_train-1840001-train-01-baseline')
 _SEEN_OUTCOMES = ('success', 'collision', 'exit', 'timeout')
 
@@ -154,7 +159,7 @@ def _comparison_evaluations(run, map_size, *, epochs=50, campaign_identity=None)
                     value = read(path)
                     flights, plan = value.get('flights'), value.get('registered_plan')
                     candidate = {'epoch': epoch, 'state': 'unverified', 'flights': None, 'index': None}
-                    valid = (value.get('registration') == 'stella-full60-recovery96-task-v1'
+                    valid = (value.get('registration') == _STELLA_REGISTRATION
                         and value.get('epoch') == epoch and value.get('suite') == 'full'
                         and value.get('map_size') == map_size and value.get('teacher_used') is False
                         and receipt.get('map_size') == map_size
@@ -317,11 +322,90 @@ def _campaign_seen_starts(run, epoch, identity, trust):
                 flights=len(_SEEN_ROUTE_IDS) if state == 'complete' else count)
 
 
+def _read_hashed_json(path):
+    try:
+        contents = path.read_bytes()
+        value = json.loads(contents)
+    except (OSError, ValueError):
+        return {}, None
+    return (value, sha256(contents).hexdigest()) if isinstance(value, dict) else ({}, None)
+
+
+def _background_score(run, row, identity_sha, trust, map_size):
+    epoch = row['epoch']
+    directory = run / 'evaluation-jobs'
+    request_path = directory / f'epoch-{epoch:03d}.json'
+    request, job_sha = _read_hashed_json(request_path)
+    if not request:
+        return dict(state='unverified' if request_path.exists() else 'pending')
+    receipt, receipt_sha = _read_hashed_json(run / f'epoch-{epoch:03d}.json')
+    checkpoint_sha = receipt.get('checkpoint_sha256')
+    if (not identity_sha or not receipt_sha or not _OLD._sha(checkpoint_sha)
+            or any(receipt.get(key) != value for key, value in trust.items())
+            or receipt.get('epoch') != epoch or receipt.get('map_size') != map_size):
+        return dict(state='unverified')
+    expected = dict(epoch=epoch, arm=trust['arm'], checkpoint_sha256=checkpoint_sha)
+    request_identity = dict(expected, schema=_ASYNC_JOB_SCHEMA, registration=_STELLA_REGISTRATION,
+                            run_root=str(run.resolve()), path=str(run.resolve() / f'epoch-{epoch:03d}.pt'),
+                            identity_sha256=identity_sha, receipt_sha256=receipt_sha)
+    if any(request.get(key) != value for key, value in request_identity.items()):
+        return dict(state='unverified')
+    status_path = directory / f'status-{epoch:03d}.json'
+    status = read(status_path)
+    if not status:
+        return dict(state='unverified' if status_path.exists() else 'queued')
+    status_identity = dict(expected, schema=_ASYNC_STATUS_SCHEMA, job_sha256=job_sha)
+    if any(status.get(key) != value for key, value in status_identity.items()):
+        return dict(state='unverified')
+    state = status.get('state')
+    if state not in ('running', 'complete', 'failed', 'interrupted'):
+        return dict(state='unverified')
+    if state == 'complete' and (status.get('stage') != 'complete'
+            or row['state'] != 'complete' or row['seen_starts']['state'] != 'complete'):
+        return dict(state='unverified')
+    progress = dict(state=state)
+    stage = status.get('stage')
+    if stage in ('full60', 'training_starts', 'complete'):
+        progress['stage'] = stage
+    attempt = status.get('attempt')
+    if type(attempt) is int and attempt > 0:
+        progress['attempt'] = attempt
+    heartbeat = finite(status.get('updated_unix'))
+    if state == 'running' and heartbeat is not None:
+        progress['age_seconds'] = max(0, time.time() - heartbeat)
+    if state in ('failed', 'interrupted') and isinstance(status.get('error'), str):
+        progress['error'] = _OLD.public_text(status['error'])
+    return progress
+
+
+def _background_worker(record, scheduler):
+    state = record.get('state')
+    scheduler_state = _OLD.public_text(scheduler.get('evaluation_state'))
+    if (scheduler_state in ('deferred', 'failed', 'interrupted')
+            or state not in ('waiting', 'running', 'failed', 'interrupted', 'complete')):
+        state = scheduler_state
+    worker = dict(state=state)
+    completed, total = record.get('completed'), record.get('total')
+    if type(completed) is int and type(total) is int and 0 <= completed <= total <= 40:
+        worker.update(completed=completed, total=total)
+    arm, epoch = record.get('arm'), record.get('epoch')
+    if arm in _CAMPAIGN_ARMS and type(epoch) is int and 5 <= epoch <= 50 and epoch % 5 == 0:
+        worker.update(arm=arm, epoch=epoch)
+    heartbeat = finite(record.get('updated_unix'))
+    if state in ('waiting', 'running') and heartbeat is not None:
+        worker['age_seconds'] = max(0, time.time() - heartbeat)
+    return worker
+
+
 def campaign_snapshot(root):
     root = Path(root)
     scheduler = read(root / 'status.json')
     if scheduler.get('schema') != _CAMPAIGN_STATUS_SCHEMA:
         scheduler = {}
+    worker = read(root / 'async-flights.json')
+    if worker.get('schema') != _ASYNC_WORKER_SCHEMA:
+        worker = {}
+    async_scoring = scheduler.get('async_evaluations') is True or bool(worker)
     registered_arms = scheduler.get('arms')
     if not isinstance(registered_arms, dict):
         registered_arms = {}
@@ -332,7 +416,7 @@ def campaign_snapshot(root):
     arms = []
     for name in _CAMPAIGN_ARMS:
         directory = root / 'runs' / name
-        identity = read(directory / 'identity.json')
+        identity, identity_sha = _read_hashed_json(directory / 'identity.json')
         trust = {key: identity.get(key) for key in _CAMPAIGN_IDENTITY_KEYS}
         map_size = identity.get('map_size')
         identity_matches = (
@@ -356,16 +440,24 @@ def campaign_snapshot(root):
         for row in evaluations:
             row['seen_starts'] = (_campaign_seen_starts(directory, row['epoch'], identity, trust)
                                   if identity_matches else dict(state='pending', goals=None, flights=None))
+            if async_scoring:
+                row['scoring'] = (_background_score(directory, row, identity_sha, trust, map_size)
+                                  if identity_matches else dict(state='pending'))
         arms.append(dict(name=name, queue_state=queue_state, status=public_status, evaluations=evaluations))
     concurrency = scheduler.get('concurrency')
-    return dict(state=_OLD.public_text(scheduler.get('state')), epochs=epochs,
-                concurrency=concurrency if type(concurrency) is int and 1 <= concurrency <= 4 else None,
-                age_seconds=max(0, time.time() - updated) if updated is not None else None, arms=arms)
+    result = dict(state=_OLD.public_text(scheduler.get('state')), epochs=epochs,
+                  concurrency=concurrency if type(concurrency) is int and 1 <= concurrency <= 4 else None,
+                  age_seconds=max(0, time.time() - updated) if updated is not None else None, arms=arms)
+    if async_scoring:
+        result['training_state'] = _OLD.public_text(scheduler.get('training_state'))
+        result['worker'] = _background_worker(worker, scheduler)
+    return result
 
 
 CAMPAIGN_SECTION = '''<section>
 <h2>Stella recovery training campaign</h2>
 <p id="campaign-status">Connecting…</p>
+<p id="campaign-worker" hidden></p>
 <div class="cards" id="campaign-arms"></div>
 <h3>Full60 learned-policy simulator flights</h3>
 <p class="muted">Every five epochs. Full60 uses development routes. Seen starts use two fixed training routes. Unsafe outcomes are collisions and exits.</p>
@@ -377,10 +469,11 @@ CAMPAIGN_SECTION = '''<section>
 
 CAMPAIGN_SCRIPT = '''
 const campaignArmNames = {control: 'Control', jitter: 'Jitter', recovery: 'Recovery', combined: 'Combined'};
+const scoringPhaseNames = {full60: 'Full60', training_starts: 'seen starts'};
 
 function campaignProgress(arm, epochs) {
     const status = arm.status;
-    const parts = [arm.queue_state || 'Waiting for scheduler'];
+    const parts = [arm.queue_state?.replaceAll('_', ' ') || 'Waiting for scheduler'];
     if (status.stage && status.stage !== arm.queue_state) parts.push(status.stage.replaceAll('_', ' '));
     if (Number.isInteger(status.epoch)) parts.push('Epoch ' + status.epoch + '/' + epochs);
     if (Number.isInteger(status.last_complete_epoch)) parts.push('Saved ' + status.last_complete_epoch + '/' + epochs);
@@ -392,7 +485,8 @@ function campaignEvaluationCell(result) {
     const cell = document.createElement('td');
     if (result.state !== 'complete') {
         const state = result.state === 'in progress' ? 'partial' : result.state;
-        cell.textContent = state + (result.flights === null ? '' : ' · ' + result.flights + '/60 flights');
+        cell.textContent = (result.scoring ? 'Full60 · ' : '') + state +
+            (result.flights === null ? '' : ' · ' + result.flights + '/60 flights');
     } else {
         const score = document.createElement('strong');
         score.textContent = result.index.toFixed(2) + '% index';
@@ -411,7 +505,40 @@ function campaignEvaluationCell(result) {
         ? monitor.goals + '/2 holds'
         : monitor.state === 'partial' ? monitor.flights + '/2 flights recorded' : monitor.state);
     cell.append(seen);
+    if (result.scoring) {
+        const job = result.scoring;
+        const line = document.createElement('div');
+        const parts = ['Scoring ' + job.state];
+        if (job.state === 'running' && scoringPhaseNames[job.stage]) parts.push(scoringPhaseNames[job.stage]);
+        if (job.attempt > 1) parts.push('attempt ' + job.attempt);
+        if (job.state === 'running' && job.age_seconds >= 45) parts.push('last update ' + Math.round(job.age_seconds) + 's ago');
+        line.textContent = parts.join(' · ');
+        if (job.error) line.title = job.error;
+        cell.append(line);
+    }
     return cell;
+}
+
+function campaignWorkerProgress(data) {
+    const detail = el('campaign-worker');
+    const worker = data.worker;
+    detail.hidden = !worker;
+    if (!worker) return;
+    const parts = ['Checkpoint scoring ' + (worker.state || 'waiting for worker')];
+    if (worker.state === 'deferred') parts.push('Waiting for memory pressure to ease');
+    if (Number.isInteger(worker.completed)) parts.push(worker.completed + '/' + worker.total + ' checkpoints scored');
+    if (worker.state === 'running' && worker.arm) {
+        const arm = data.arms.find(candidate => candidate.name === worker.arm);
+        const active = arm?.evaluations.find(row => row.epoch === worker.epoch);
+        parts.push(campaignArmNames[worker.arm] + ' epoch ' + worker.epoch);
+        if (active?.scoring?.stage === 'training_starts') {
+            parts.push((active.seen_starts.flights ?? 0) + '/2 seen starts');
+        } else if (active) {
+            parts.push((active.flights ?? 0) + '/60 Full60 flights');
+        }
+    }
+    if (number(worker.age_seconds)) parts.push('worker updated ' + Math.round(worker.age_seconds) + 's ago');
+    detail.textContent = parts.join(' · ');
 }
 
 async function refreshCampaign() {
@@ -419,10 +546,12 @@ async function refreshCampaign() {
         const response = await fetch('/api/campaign', {cache: 'no-store'});
         if (!response.ok) throw Error(response.status);
         const data = await response.json();
-        const progress = [data.state || 'Waiting for scheduler'];
-        if (data.concurrency !== null) progress.push('Concurrency ' + data.concurrency);
+        const progress = [data.worker ? 'Training ' + (data.training_state?.replaceAll('_', ' ') || 'waiting')
+            : data.state || 'Waiting for scheduler'];
+        if (data.concurrency !== null) progress.push((data.worker ? 'Learner concurrency ' : 'Concurrency ') + data.concurrency);
         if (data.age_seconds !== null) progress.push('Scheduler updated ' + Math.round(data.age_seconds) + 's ago');
         el('campaign-status').textContent = progress.join(' · ');
+        campaignWorkerProgress(data);
         const cards = data.arms.map(arm => {
             const card = document.createElement('div');
             card.className = 'card';

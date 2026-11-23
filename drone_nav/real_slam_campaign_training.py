@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import random
+from tempfile import NamedTemporaryFile
 import time
 
 import numpy as np
@@ -26,6 +27,8 @@ from .slam96_training import (balance_weights, checkpoint, finite_gradients, opt
 from .velocity_training import mirror_file, strict_mps, verified_nas_path
 
 CONTRACT = 'catalog-stella-four-arm-expert-replay-tbptt-v1'
+JOB_SCHEMA = 'stella-repair-full60-job-v1'
+SYNC_TRAINER_SHA256 = 'd8a5d3f75b308152b0e293ba4c1f674e58ba84f2c26643518f3a8b3ef78d5539'
 ARM_SOURCES = dict(control=(), jitter=('jitter',), recovery=('recovery',), combined=('jitter', 'recovery'))
 
 
@@ -265,7 +268,7 @@ def validate(model, cache, records, batch_size, chunk, probability, workers, gua
     return summarize(totals)
 
 
-def evaluate_epoch(model, routes, root, latest, *, camera, stella, mapper, factory, guard, mirror):
+def evaluate_epoch(model, routes, root, latest, *, camera, stella, mapper, factory, guard, mirror, verify_result=None):
     from .real_slam_evaluation import REGISTRATION, evaluate
     from .repair_evaluation_metrics import selection_metrics
 
@@ -293,14 +296,99 @@ def evaluate_epoch(model, routes, root, latest, *, camera, stella, mapper, facto
             if len(rows) > most_rows:
                 prior, most_rows = path, len(rows)
         attempt += 1
+    if verify_result is not None:
+        verify_result(result)
     mirror(path)
     selected = {**latest, **selection_metrics(result), 'evaluation_path': str(path), 'score': result['score']}
     selection_path = root / f'selection-{epoch:03d}.json'
     atomic_json(selection_path, selected)
     mirror(selection_path)
+    publish_best_flight(root, selected)
+
+
+def publish_best_flight(root, selected):
+    # Workers can complete different epochs out of order. Reconcile the mutable
+    # pointer under a per-arm lock and retain the earliest epoch at equal rank.
     best = root / 'best-flight.json'
-    if not best.exists() or selected['selection_key'] > json.loads(best.read_bytes())['selection_key']:
-        atomic_json(best, selected)
+    with (root / 'selection.lock').open('a+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        incumbent = json.loads(best.read_bytes()) if best.exists() else None
+        def rank(item):
+            return (item['selection_key'], -item['epoch'])
+        if incumbent is None or rank(selected) > rank(incumbent):
+            atomic_json(best, selected)
+
+
+def publish_evaluation_job(root, latest, identity, args, nas):
+    """Publish a fully formed immutable job for the completed local checkpoint."""
+    from .real_slam_evaluation import REGISTRATION
+
+    epoch = latest['epoch']
+    if type(epoch) is not int or epoch not in range(5, 51, 5):
+        raise ValueError('Only registered fifth epochs can queue a Full60')
+    path = root / f'epoch-{epoch:03d}.pt'
+    receipt_path = path.with_suffix('.json')
+    disk_identity = root / 'identity.json'
+    if Path(latest['path']).resolve() != path or not path.is_file():
+        raise ValueError('Evaluation job checkpoint must be the published epoch in this run')
+    receipt = json.loads(receipt_path.read_bytes())
+    fields = ('arm', 'epoch', 'checkpoint_sha256', 'map_size', 'model_contract',
+              'trainer_contract', 'dataset_contract', 'parent_sha256')
+    if (any(receipt.get(key) != latest[key] for key in fields)
+            or json.loads(disk_identity.read_bytes()) != identity
+            or any(identity.get(key) != latest[key] for key in fields if key not in ('epoch', 'checkpoint_sha256'))
+            or identity.get('evaluation_job_schema') != JOB_SCHEMA):
+        raise ValueError('Evaluation job identity differs from finalized checkpoint receipt')
+    job = dict(latest, path=str(path), schema=JOB_SCHEMA, registration=REGISTRATION,
+               run_root=str(root), identity_sha256=digest(disk_identity), receipt_sha256=digest(receipt_path),
+               catalog=str(args.catalog.resolve()), data=str(args.data.resolve()), bridge=str(args.bridge.resolve()),
+               vocabulary=str(args.vocabulary.resolve()), nas=str(nas) if nas else None,
+               catalog_sha256=identity['catalog_sha256'], train_manifest_sha256=identity['manifests']['train'],
+               camera=identity['camera'], stella=identity['stella'], mapper_config=identity['mapper_config'])
+    directory = root / 'evaluation-jobs'
+    directory.mkdir(exist_ok=True)
+    destination = directory / f'epoch-{epoch:03d}.json'
+    # The worker only scans final JSON names. Hard linking publishes atomically and
+    # cannot replace a job already observed by a worker, even after a trainer retry.
+    with NamedTemporaryFile(mode='w', dir=directory, prefix='.job-', delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            json.dump(job, handle, indent=2, allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+            try:
+                os.link(temp, destination)
+            except FileExistsError:
+                if json.loads(destination.read_bytes()) != job:
+                    raise ValueError(f'Conflicting immutable evaluation job for epoch {epoch}') from None
+        finally:
+            temp.unlink(missing_ok=True)
+    return destination
+
+
+def reconcile_evaluation_jobs(root, through_epoch, base, identity, args, nas):
+    """Recover historical queue entries on resume without rehashing intact checkpoints."""
+    for epoch in range(5, through_epoch + 1, 5):
+        checkpoint_path = root / f'epoch-{epoch:03d}.pt'
+        receipt = json.loads(checkpoint_path.with_suffix('.json').read_bytes())
+        job_path = root / 'evaluation-jobs' / f'epoch-{epoch:03d}.json'
+        if not job_path.exists() and digest(checkpoint_path) != receipt['checkpoint_sha256']:
+            raise ValueError(f'Cannot recover job for changed checkpoint at epoch {epoch}')
+        latest = dict(base, epoch=epoch, path=str(checkpoint_path), checkpoint_sha256=receipt['checkpoint_sha256'])
+        publish_evaluation_job(root, latest, identity, args, nas)
+
+
+def compatible_run_identity(previous, current):
+    """Allow the previous synchronous trainer when its complete learning recipe is identical."""
+    if previous == current:
+        return previous
+    name = Path(__file__).name
+    if ('evaluation_execution' not in current and 'evaluation_execution' not in previous
+            and previous.get('source_sha256', {}).get(name) == SYNC_TRAINER_SHA256):
+        original_sources = dict(current['source_sha256'], **{name: SYNC_TRAINER_SHA256})
+        if previous == dict(current, source_sha256=original_sources):
+            return previous
+    raise ValueError('Existing source, inputs or optimization recipe differ')
 
 
 def run(args):
@@ -332,6 +420,9 @@ def run(args):
                     trainer_contract=CONTRACT, dataset_contract=args.dataset_contract, parent_sha256=args.parent_sha256)
         if existing and any(prior_status.get(k) != v for k, v in base.items()):
             raise ValueError('Previous run differs from requested arm or parent')
+        execution = {'evaluation_execution': 'asynchronous_checkpoint_jobs'} if args.async_evaluations else {}
+        if existing and prior_status.get('evaluation_execution') != execution.get('evaluation_execution'):
+            raise ValueError('Use separate runs for synchronous and asynchronous evaluation')
         started = time.monotonic()
         cumulative = prior_status.get('cumulative_wall_seconds', 0.) if existing else 0.
         epoch_done = 0
@@ -346,7 +437,7 @@ def run(args):
 
         def status(stage, **fields):
             atomic_json(prior_path, dict(base, stage=stage, run_id=root.name, device='mps', simulator_only=True,
-                        last_complete_epoch=epoch_done, epochs=args.epochs, cumulative_wall_seconds=elapsed(),
+                        last_complete_epoch=epoch_done, epochs=args.epochs, cumulative_wall_seconds=elapsed(), **execution,
                         updated=time.time(), host_new_swapouts=swapouts() - swaps, **fields))
 
         def mirror(path):
@@ -409,6 +500,8 @@ def run(args):
                                           'real_slam_train_probe.py']
             if args.dataset_contract == GOALHOLD_DATA_CONTRACT:
                 files.extend((*HOLD_SOURCE_FILES, 'real_slam_goalhold_data.py'))
+            if args.async_evaluations:
+                files.append('real_slam_async_flights.py')
             if ARM_SOURCES[args.arm]:
                 files.append('real_slam_corrections.py')
             identity = dict(base, manifests=manifests, extra_manifests=extra_hashes, catalog_sha256=catalog_sha,
@@ -421,9 +514,11 @@ def run(args):
                             supervised_frames_per_epoch=sum(r['n'] for r in records['train']),
                             source_recipe='one quarter of original frame budget per active additional source',
                             smoke_steps=args.smoke_steps)
+            if args.async_evaluations:
+                identity.update(**execution, evaluation_job_schema=JOB_SCHEMA)
             identity_path = root / 'identity.json'
-            if identity_path.exists() and json.loads(identity_path.read_bytes()) != identity:
-                raise ValueError('Existing source, inputs or optimization recipe differ')
+            if identity_path.exists():
+                identity = compatible_run_identity(json.loads(identity_path.read_bytes()), identity)
             atomic_json(identity_path, identity)
             mirror(identity_path)
             coverage.update({name: dict(episodes=len(rows), available_expert_frames=sum(
@@ -436,6 +531,9 @@ def run(args):
 
             def evaluate_latest(latest):
                 if latest['epoch'] % 5 == 0:
+                    if args.async_evaluations:
+                        publish_evaluation_job(root, latest, identity, args, nas)
+                        return
                     status('evaluation', epoch=latest['epoch'])
                     evaluate_epoch(model, routes, root, latest, camera=camera, stella=stella, mapper=mapper,
                                    factory=factory, guard=guard, mirror=mirror)
@@ -461,7 +559,11 @@ def run(args):
                     raise ValueError('Resume epoch differs from receipt or request')
                 cumulative = max(cumulative, saved['cumulative_wall_seconds'], receipt['cumulative_wall_seconds'])
                 del saved
-                evaluate_latest(finalize(args.resume, receipt))
+                resumed = finalize(args.resume, receipt)
+                if args.async_evaluations:
+                    reconcile_evaluation_jobs(root, resumed['epoch'], base, identity, args, nas)
+                else:
+                    evaluate_latest(resumed)
             for epoch in range(epoch_done + 1, args.epochs + 1):
                 guard()
                 batch_size = 2 if epoch <= args.initial_batch_epochs else args.batch_size
@@ -524,7 +626,8 @@ def run(args):
                 latest = finalize(dest, receipt)
                 print(json.dumps(receipt, allow_nan=False), flush=True)
                 evaluate_latest(latest)
-            status('complete' if epoch_done == 50 else 'stage_complete')
+            complete = 'weights_complete' if args.async_evaluations else 'complete'
+            status(complete if epoch_done == 50 else 'stage_complete')
         except BaseException as error:
             status('stopped', reason=f'{type(error).__name__}: {error}')
             raise
@@ -536,6 +639,8 @@ def main(argv=None):
         p.add_argument(f'--{name}', type=Path, required=True)
     for name in ('nas', 'resume', 'jitter-manifest', 'recovery-manifest'):
         p.add_argument(f'--{name}', type=Path)
+    p.add_argument('--async-evaluations', action='store_true',
+                   help='Publish immutable Full60 and training-start jobs every five epochs for an independent worker')
     p.add_argument('--restart-before-first-epoch', action='store_true')
     p.add_argument('--parent-sha256', required=True)
     p.add_argument('--arm', choices=ARM_SOURCES, required=True)

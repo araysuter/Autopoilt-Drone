@@ -31,6 +31,7 @@ def campaign(tmp_path, monkeypatch):
     args = SimpleNamespace(root=root, arms=tuple(queue.ARM_DATA), smoke=False,
                            concurrency=1, through_epoch=50, batch_size=4, chunk_size=32,
                            eval_workers=1, smoke_steps=4, profile_timeout_seconds=3,
+                           async_evaluations=False,
                            parent_sha256='a' * 64,
                            jitter_manifest=tmp_path / 'jitter.json', recovery_manifest=tmp_path / 'recovery.json')
     for name in ('data', 'catalog', 'bridge', 'vocabulary', 'parent'):
@@ -135,9 +136,11 @@ def test_parallel_requires_exact_profile_and_propagates_worker_failure(campaign,
     assert status['arms']['jitter']['returncode'] == -signal.SIGTERM
 
 
-def test_profile_releases_both_workers_and_binds_exact_correction_manifest(campaign, monkeypatch):
+@pytest.mark.parametrize('with_evaluator', [False, True])
+def test_profile_releases_both_workers_and_binds_exact_correction_manifest(campaign, monkeypatch, with_evaluator):
     args, lock = campaign
     args.arms, args.concurrency, args.smoke = ['control', 'jitter'], 2, True
+    args.async_evaluations = with_evaluator
     profile = args.root / 'profiles' / 'fixture'
     profile.mkdir(parents=True)
     worker = profile / 'fixture-worker.py'
@@ -168,10 +171,38 @@ receipt = dict(arm=arm, device='mps', completed_updates=4, supervised_frames=512
     monkeypatch.setattr(scheduler, 'command', lambda arm: [
         sys.executable, str(worker), arm, str(profile / 'runs' / arm)
     ])
+    scorer = profile / 'fixture-scorer.py'
+    scorer.write_text("""
+import argparse
+import json
+from pathlib import Path
+import time
+
+p = argparse.ArgumentParser()
+p.add_argument('--profile-parent')
+p.add_argument('--profile-parent-sha256')
+p.add_argument('--profile-output', type=Path)
+p.add_argument('--profile-barrier-dir', type=Path)
+args = p.parse_args()
+barrier = args.profile_barrier_dir
+(barrier / 'evaluator.ready').touch()
+while not (barrier / 'release').exists():
+    time.sleep(.01)
+started = time.time()
+time.sleep(.05)
+fw_start = time.time()
+time.sleep(.02)
+fw_stop = time.time()
+receipt = dict(device='mps', flight={'status': 'timeout'}, policy_forward_unix=[[fw_start, fw_stop]],
+               simulation_started_unix=started, simulation_finished_unix=time.time())
+args.profile_output.write_text(json.dumps(receipt))
+""")
+    monkeypatch.setattr(scheduler, 'evaluation_command', lambda: [sys.executable, str(scorer)])
     assert scheduler.run() == 0
     receipt = queue.read(profile / 'profile-receipt.json')
     assert receipt['groups'][0]['concurrent_training_seconds'] > 0
     assert receipt['groups'][0]['new_swapouts'] == 0
+    assert bool(receipt['groups'][0]['profile_evaluation']) == with_evaluator
 
     args.smoke = False
     production = queue.Campaign(args, args.root, scheduler.identity, lock)
@@ -211,3 +242,123 @@ def test_collector_revision_only_changes_treatment_identity(campaign, tmp_path, 
     assert old['collector_source'] != new['collector_source']
     assert old['jitter'] == new['jitter']
     assert queue.base_identity(args) == before
+
+
+def test_async_weights_require_all_job_registrations_but_no_flight_results(campaign):
+    args, _lock = campaign
+    output = args.root / 'runs' / 'control'
+    fixture_stage(output, 50, full60=False)
+    status = queue.read(output / 'status.json')
+    queue.atomic(output / 'status.json', dict(status, stage='weights_complete'))
+    assert queue.verified_stage(output, 50, async_evaluations=True) is None
+    jobs = output / 'evaluation-jobs'
+    jobs.mkdir()
+    for epoch in range(5, 51, 5):
+        path = output / f'epoch-{epoch:03d}.pt'
+        path.write_bytes(f'epoch {epoch}'.encode())
+        receipt = dict(epoch=epoch, checkpoint_sha256=queue.digest(path))
+        queue.atomic(path.with_suffix('.json'), receipt)
+        queue.atomic(jobs / f'epoch-{epoch:03d}.json',
+                     dict(**receipt, schema='stella-repair-full60-job-v1', registration=queue.REGISTRATION,
+                          arm='control', run_root=str(output), path=str(path),
+                          receipt_sha256=queue.digest(path.with_suffix('.json'))))
+    queue.atomic(output / 'latest.json', receipt)
+    assert queue.verified_stage(output, 50, async_evaluations=True) == 50
+
+
+@pytest.mark.parametrize('evaluator_exit', [0, 9])
+def test_async_evaluator_never_serializes_waves_or_cancels_learners(campaign, monkeypatch, evaluator_exit):
+    args, lock = campaign
+    args.async_evaluations = True
+    args.concurrency = 2
+    correction(args.recovery_manifest, 'recovery')
+    scheduler = queue.Campaign(args, args.root, {}, lock)
+    monkeypatch.setattr(scheduler, 'find_profile', lambda wave, host: 'matching fixture profile')
+    worker = args.root / 'evaluator.py'
+    worker.write_text("""
+import argparse
+import json
+import os
+from pathlib import Path
+import time
+
+p = argparse.ArgumentParser()
+p.add_argument('root', type=Path)
+p.add_argument('exit_code', type=int)
+p.add_argument('--through-epoch', type=int)
+p.add_argument('--arms', nargs='+')
+args = p.parse_args()
+if args.exit_code:
+    raise SystemExit(args.exit_code)
+while not all((args.root / 'runs' / arm / 'fixture-trained').exists() for arm in args.arms):
+    time.sleep(.01)
+time.sleep(.20)
+total = len(args.arms) * (args.through_epoch // 5)
+report = dict(state='complete', pid=os.getpid(), arms=args.arms,
+              through_epoch=args.through_epoch, total=total, completed=total)
+(args.root / 'async-flights.json').write_text(json.dumps(report))
+""")
+    monkeypatch.setattr(scheduler, 'evaluation_command',
+                        lambda: [sys.executable, str(worker), str(args.root), str(evaluator_exit)])
+    learner = args.root / 'learner.py'
+    learner.write_text("""
+from pathlib import Path
+import sys
+import time
+
+root = Path(sys.argv[1])
+root.mkdir(parents=True)
+time.sleep(.10)
+(root / 'fixture-trained').touch()
+""")
+    monkeypatch.setattr(scheduler, 'command',
+                        lambda arm: [sys.executable, str(learner), str(args.root / 'runs' / arm)])
+    monkeypatch.setattr(scheduler, 'verify_weights',
+                        lambda output: 50 if (output / 'fixture-trained').is_file() else None)
+    assert scheduler.run() == (1 if evaluator_exit else 0)
+    result = queue.read(args.root / 'status.json')
+    assert result['training_state'] == 'weights_complete'
+    assert all((args.root / 'runs' / arm / 'fixture-trained').exists() for arm in queue.ARM_DATA)
+    if evaluator_exit:
+        assert result['state'] == 'eval_failed'
+        assert result['evaluation_state'] == 'failed'
+        assert all(arm['status'] == 'eval_pending' for arm in result['arms'].values())
+    else:
+        assert result['state'] == 'complete'
+        assert result['evaluation_state'] == 'complete'
+        assert result['verified_evaluations'] == 40
+
+
+def test_live_swap_pressure_defers_only_evaluator_then_restarts_it(campaign, monkeypatch):
+    args, lock = campaign
+    args.async_evaluations = True
+    scheduler = queue.Campaign(args, args.root, {}, lock)
+    worker = SimpleNamespace(pid=123, returncode=-signal.SIGTERM)
+    scheduler.evaluator = worker
+    samples = iter([100, 101, 101, 102, 103, 104, 104, 104, 104])
+    monkeypatch.setattr(queue, 'swapouts', lambda: next(samples))
+    stopped, restarted = [], []
+    monkeypatch.setattr(queue, 'process_stop', lambda children: stopped.append(children))
+    monkeypatch.setattr(scheduler, 'start_evaluator', lambda: restarted.append(True))
+
+    for _ in range(5):
+        scheduler.watch_memory_pressure(4)
+    assert not stopped
+    scheduler.watch_memory_pressure(4)
+    assert stopped == [{'evaluator': worker}]
+    assert scheduler.state['evaluation_state'] == 'deferred'
+    assert scheduler.evaluator is None
+    for _ in range(3):
+        scheduler.watch_memory_pressure(4)
+    assert restarted == [True]
+
+
+def test_sustained_pressure_without_evaluator_requests_narrower_wave(campaign, monkeypatch):
+    args, lock = campaign
+    scheduler = queue.Campaign(args, args.root, {}, lock)
+    samples = iter([100, 101, 102, 103])
+    monkeypatch.setattr(queue, 'swapouts', lambda: next(samples))
+    for _ in range(3):
+        scheduler.watch_memory_pressure(4)
+    with pytest.raises(queue.ResourcePressureError, match='memory pressure'):
+        scheduler.watch_memory_pressure(4)

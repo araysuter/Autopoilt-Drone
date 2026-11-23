@@ -20,6 +20,7 @@ import time
 
 SOURCE = Path(__file__).resolve().parents[2]
 TRAINER = 'drone_nav.real_slam_campaign_training'
+EVALUATOR = 'drone_nav.real_slam_async_flights'
 SCHEMA = 'goalhold-training-campaign-v1'
 DATA_CONTRACT = 'catalog-stella-goalhold-velocity-v2'
 CORRECTION_CONTRACT = 'catalog-stella-policy-correction-v1'
@@ -27,6 +28,7 @@ REGISTRATION = 'stella-full60-recovery96-task-v1'
 EPOCHS = 50
 LIVE_POLL_SECONDS = 5
 PROFILE_POLL_SECONDS = 1
+PRESSURE_SAMPLES = 3
 ARM_DATA = {'control': (), 'jitter': ('jitter',), 'recovery': ('recovery',),
             'combined': ('jitter', 'recovery')}
 SPLIT_COUNTS = {'train': 203, 'validation': 140, 'development': 20}
@@ -40,6 +42,10 @@ SHARED_TRAINING_FILES = (
     'velocity_model.py', 'velocity_training.py', 'velocity_control.py', 'planner_sim.py', 'attitude_sim.py',
     'scene_suite.py', 'scenes.py', 'sim.py', 'levit_training.py', 'levit_control_model.py', 'attitude_collection.py',
 )
+
+
+class ResourcePressureError(RuntimeError):
+    """Sustained host pressure requires a narrower live wave."""
 
 
 def read(path):
@@ -92,6 +98,9 @@ def base_identity(args):
                 or len(manifest.get('episodes', [])) != count):
             raise ValueError(f'Expected a complete {split} GoalHold v2 split with {count} episodes')
         splits[split] = digest(path)
+    sources = SHARED_TRAINING_FILES
+    if args.async_evaluations:
+        sources += ('real_slam_async_flights.py',)
     return {
         'paths': {name: str(getattr(args, name)) for name in
                   ('data', 'catalog', 'bridge', 'vocabulary', 'parent', 'jitter_manifest', 'recovery_manifest')},
@@ -100,7 +109,8 @@ def base_identity(args):
         'vocabulary_sha256': digest(args.vocabulary),
         'dataset_contract': DATA_CONTRACT, 'epochs': EPOCHS, 'map_size': 96,
         'batch_size': args.batch_size, 'chunk_size': args.chunk_size, 'eval_workers': args.eval_workers,
-        'source_sha256': {name: digest(SOURCE / 'drone_nav' / name) for name in SHARED_TRAINING_FILES},
+        **({'async_evaluations': True} if args.async_evaluations else {}),
+        'source_sha256': {name: digest(SOURCE / 'drone_nav' / name) for name in sources},
     }
 
 
@@ -119,10 +129,12 @@ def correction_identity(args, arm):
     return result, None
 
 
-def verified_stage(output, target):
+def verified_stage(output, target, *, async_evaluations=False):
     status = read(output / 'status.json')
     epoch = status.get('last_complete_epoch', 0)
-    expected_stage = 'complete' if epoch == EPOCHS else 'stage_complete'
+    expected_stage = 'stage_complete'
+    if epoch == EPOCHS:
+        expected_stage = 'weights_complete' if async_evaluations else 'complete'
     if status.get('stage') != expected_stage or epoch < target:
         return None
     checkpoint = output / f'epoch-{epoch:03d}.pt'
@@ -136,6 +148,21 @@ def verified_stage(output, target):
         raise ValueError(f'{output} claims completion without consistent MPS checkpoint receipts')
     if digest(checkpoint) != sha:
         raise ValueError(f'{output} checkpoint SHA-256 differs from the epoch receipt')
+    if async_evaluations:
+        for milestone in range(5, epoch + 1, 5):
+            filename = f'epoch-{milestone:03d}'
+            job = read(output / 'evaluation-jobs' / f'{filename}.json')
+            job_receipt = output / f'{filename}.json'
+            if not job or not job_receipt.is_file():
+                return None
+            job_checkpoint = output / f'{filename}.pt'
+            if (job.get('schema') != 'stella-repair-full60-job-v1' or job.get('registration') != REGISTRATION
+                    or job.get('arm') != output.name or job.get('epoch') != milestone
+                    or job.get('run_root') != str(output) or job.get('path') != str(job_checkpoint)
+                    or job.get('checkpoint_sha256') != read(job_receipt).get('checkpoint_sha256')
+                    or job.get('receipt_sha256') != digest(job_receipt) or not job_checkpoint.is_file()):
+                raise ValueError(f'{output} has inconsistent evaluation job registration for epoch {milestone}')
+        return epoch
     if epoch % 5:
         return epoch
     for path in sorted(output.glob(f'evaluation-{epoch:03d}*.json')):
@@ -165,6 +192,19 @@ def verified_smoke(output, arm, steps):
     return receipt
 
 
+def profile_flight(path):
+    receipt = read(path)
+    started = receipt.get('simulation_started_unix')
+    finished = receipt.get('simulation_finished_unix')
+    if (receipt.get('device') != 'mps' or receipt.get('flight', {}).get('status')
+            not in {'success', 'collision', 'exit', 'timeout'}
+            or not isinstance(started, (int, float)) or not isinstance(finished, (int, float))
+            or not math.isfinite(started) or not math.isfinite(finished) or started >= finished
+            or not receipt.get('policy_forward_unix')):
+        raise ValueError(f'{path} lacks a completed standalone MPS + Stella profile flight')
+    return receipt
+
+
 def process_stop(children):
     for process in children.values():
         try:
@@ -188,6 +228,11 @@ class Campaign:
         self.args, self.directory, self.identity, self.lock = args, directory, identity, lock
         self.campaign_id = args.root.name
         self.corrections = {}
+        self.evaluator = None
+        self.evaluation_arms = []
+        self.last_swapouts = None
+        self.rising_samples = 0
+        self.quiet_samples = 0
         self.environment = {**os.environ, 'PYTHONUNBUFFERED': '1', 'PYTORCH_ENABLE_MPS_FALLBACK': '0',
                             'OMP_NUM_THREADS': '2', 'OPENBLAS_NUM_THREADS': '1',
                             'DRONE_FULL60_WORKERS': str(args.eval_workers)}
@@ -211,6 +256,10 @@ class Campaign:
                               identity=identity, created_unix=time.time())
         self.state.update(pid=os.getpid(), concurrency=args.concurrency, state='checking',
                           through_epoch=args.through_epoch)
+        if args.async_evaluations:
+            self.state.update(async_evaluations=True, training_state='checking', evaluation_state='idle',
+                              evaluation_status=str(args.root / 'async-flights.json'))
+            self.state.pop('evaluator_pid', None)
 
     def save(self):
         self.state['updated_unix'] = time.time()
@@ -233,14 +282,22 @@ class Campaign:
             if reason:
                 entry.update(status='blocked', reason=reason)
             else:
-                epoch = None if self.args.smoke else verified_stage(output, self.args.through_epoch)
+                epoch = None if self.args.smoke else self.verify_weights(output)
                 if epoch:
-                    entry.update(status='complete' if epoch == EPOCHS else 'staged')
+                    entry.update(status=self.completed_arm_status(epoch))
                 else:
                     self.corrections[arm] = inputs
                     entry.update(status='queued')
                     pending.append(arm)
         return pending
+
+    def verify_weights(self, output):
+        return verified_stage(output, self.args.through_epoch, async_evaluations=self.args.async_evaluations)
+
+    def completed_arm_status(self, epoch):
+        if epoch < EPOCHS:
+            return 'staged'
+        return 'eval_pending' if self.args.async_evaluations else 'complete'
 
     def command(self, arm):
         args, entry = self.args, self.state['arms'][arm]
@@ -267,7 +324,133 @@ class Campaign:
             cmd.extend(['--resume', str(checkpoint)])
         if args.smoke:
             cmd.extend(['--smoke-steps', str(args.smoke_steps)])
+        if args.async_evaluations:
+            cmd.append('--async-evaluations')
         return cmd
+
+    def evaluation_command(self):
+        args = self.args
+        cmd = [sys.executable, '-u', '-m', EVALUATOR, '--root', str(args.root),
+               '--coordinator-pid', str(os.getpid())]
+        for name in ('data', 'catalog', 'bridge', 'vocabulary'):
+            cmd.extend([f'--{name}', str(getattr(args, name))])
+        return cmd
+
+    def spawn(self, command, log_path, *, evaluation=False):
+        env = dict(self.environment, DRONE_FULL60_WORKERS='1') if evaluation else self.environment
+        with log_path.open('a') as log:
+            log.write(f'\n--- Launch at {time.time()} ---\n')
+            log.flush()
+            return subprocess.Popen(command, cwd=SOURCE, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                    start_new_session=True, pass_fds=(self.lock.fileno(),))
+
+    def start_evaluator(self):
+        if self.args.through_epoch < 5:
+            return
+        self.evaluation_arms = [
+            arm for arm, entry in self.state['arms'].items()
+            if ((arm in self.args.arms and entry['status'] != 'blocked')
+                or entry['status'] in ('complete', 'eval_pending'))
+        ]
+        if not self.evaluation_arms:
+            return
+        path = self.directory / 'async-flights.log'
+        cmd = self.evaluation_command() + [
+            '--through-epoch', str(self.args.through_epoch), '--arms', *self.evaluation_arms,
+        ]
+        self.state.update(evaluation_arms=self.evaluation_arms, evaluation_log=str(path))
+        self.state.pop('evaluation_error', None)
+        try:
+            self.evaluator = self.spawn(cmd, path, evaluation=True)
+            self.state.update(evaluation_state='running', evaluator_pid=self.evaluator.pid)
+        except OSError as exc:
+            self.state.update(evaluation_state='failed', evaluation_error=str(exc))
+
+    def observe_evaluator(self):
+        if self.evaluator is None or self.evaluator.poll() is None:
+            return
+        child, self.evaluator = self.evaluator, None
+        self.state.pop('evaluator_pid', None)
+        self.state['evaluator_returncode'] = child.returncode
+        try:
+            report = read(Path(self.state['evaluation_status']))
+            if not isinstance(report, dict):
+                raise ValueError('Invalid independent evaluation status')
+            total = len(self.evaluation_arms) * (self.args.through_epoch // 5)
+            if (child.returncode or report.get('state') != 'complete'
+                    or report.get('arms') != self.evaluation_arms or report.get('pid') != child.pid
+                    or report.get('through_epoch') != self.args.through_epoch
+                    or report.get('completed') != total or report.get('total') != total):
+                reason = report.get('error') if report.get('pid') == child.pid else None
+                reason = reason or f'No matching verified receipt, exit code {child.returncode}'
+                raise ValueError(f'{reason}. See {self.state["evaluation_log"]}')
+        except (OSError, ValueError) as exc:
+            if child.returncode and self.rising_samples >= PRESSURE_SAMPLES - 1:
+                self.defer_evaluation(f'Evaluator exited during sustained host swap activity. {exc}')
+            else:
+                self.state.update(evaluation_state='failed', evaluation_error=str(exc))
+        else:
+            self.state.update(evaluation_state='complete', verified_evaluations=total)
+        self.save()
+
+    def defer_evaluation(self, reason):
+        if self.evaluator is not None:
+            process_stop({'evaluator': self.evaluator})
+            self.state['evaluator_returncode'] = self.evaluator.returncode
+            self.evaluator = None
+        self.state.pop('evaluator_pid', None)
+        self.state.update(evaluation_state='deferred', evaluation_error=reason,
+                          pressure_deferrals=self.state.get('pressure_deferrals', 0) + 1,
+                          resource_event_unix=time.time())
+        self.rising_samples = self.quiet_samples = 0
+
+    def watch_memory_pressure(self, active_learners):
+        deferred = self.state.get('evaluation_state') == 'deferred'
+        if not active_learners or (active_learners == 1 and self.evaluator is None and not deferred):
+            return
+        try:
+            current = swapouts()
+        except (OSError, ValueError, IndexError, subprocess.CalledProcessError) as exc:
+            self.rising_samples = self.quiet_samples = 0
+            self.state['resource_sample_error'] = str(exc)
+            return
+        before, self.last_swapouts = self.last_swapouts, current
+        self.state.pop('resource_sample_error', None)
+        if before is None:
+            return
+        self.rising_samples = self.rising_samples + 1 if current > before else 0
+        self.quiet_samples = self.quiet_samples + 1 if current == before else 0
+        if self.rising_samples >= PRESSURE_SAMPLES:
+            if self.evaluator is not None:
+                self.defer_evaluation('Sustained host memory pressure. Learners are continuing without scoring.')
+            elif active_learners > 1:
+                raise ResourcePressureError(
+                    f'Sustained host memory pressure with {active_learners} learners and no scorer. '
+                    'Resume the campaign with fewer concurrent learners.')
+        elif deferred and self.quiet_samples >= PRESSURE_SAMPLES:
+            self.start_evaluator()
+
+    def drain_evaluator(self):
+        statuses = [entry['status'] for entry in self.state['arms'].values()]
+        ready = all(status in ('complete', 'eval_pending') for status in statuses)
+        self.state['training_state'] = 'weights_complete' if ready else 'partial'
+        if self.state.get('evaluation_state') == 'deferred':
+            self.start_evaluator()
+        while self.evaluator is not None:
+            self.observe_evaluator()
+            if self.evaluator is not None:
+                self.state['state'] = 'eval_pending'
+                self.save()
+                time.sleep(LIVE_POLL_SECONDS)
+        if self.state['evaluation_state'] == 'complete' and self.args.through_epoch == EPOCHS:
+            for arm in self.evaluation_arms:
+                entry = self.state['arms'][arm]
+                if entry['status'] == 'eval_pending':
+                    entry['status'] = 'complete'
+        if self.state['evaluation_state'] == 'failed':
+            self.state['state'] = 'eval_failed'
+            return False
+        return True
 
     def find_profile(self, wave, host):
         expected = {arm: self.corrections[arm] for arm in wave}
@@ -279,20 +462,30 @@ class Campaign:
             for group in receipt['groups']:
                 inputs = group['corrections_sha256']
                 if (group['new_swapouts'] == 0 and group['concurrent_training_seconds'] > 0
+                        and (not self.args.async_evaluations or group.get('profile_evaluation'))
                         and all(arm in inputs and inputs[arm] == expected[arm] for arm in wave)):
                     return str(path)
-        raise RuntimeError(f'Profile these {len(wave)} concurrent arms on this Studio boot: {", ".join(wave)}')
+        extra = ' and one Stella evaluator' if self.args.async_evaluations else ''
+        raise RuntimeError(f'Profile these {len(wave)} concurrent arms{extra} on this Studio boot: {", ".join(wave)}')
 
     def run_wave(self, wave):
         children, receipts = {}, {}
         arms = self.state['arms']
         started = time.monotonic()
-        before = swapouts() if self.args.smoke or len(wave) > 1 else None
+        before = swapouts() if self.args.smoke else None
         barrier = None
-        if self.args.smoke and len(wave) > 1:
+        scorer, scorer_path, scorer_receipt = None, None, None
+        if self.args.smoke and (len(wave) > 1 or self.args.async_evaluations):
             barrier = self.directory / ('barrier-' + '-'.join(wave))
             barrier.mkdir()
         try:
+            if self.args.smoke and self.args.async_evaluations:
+                scorer_path = barrier / 'profile-flight.json'
+                command = self.evaluation_command() + [
+                    '--profile-parent', str(self.args.parent), '--profile-parent-sha256', self.args.parent_sha256,
+                    '--profile-output', str(scorer_path), '--profile-barrier-dir', str(barrier),
+                ]
+                scorer = self.spawn(command, barrier / 'profile-flight.log', evaluation=True)
             for arm in wave:
                 entry = arms[arm]
                 current, reason = correction_identity(self.args, arm)
@@ -304,16 +497,12 @@ class Campaign:
                 entry.update(status='starting', attempts=entry['attempts'] + 1, returncode=None,
                              corrections_sha256=current)
                 self.save()
-                with Path(entry['log']).open('a') as log:
-                    log.write(f'\n--- Attempt {entry["attempts"]} at {time.time()} ---\n')
-                    log.flush()
-                    child = subprocess.Popen(command, cwd=SOURCE, env=self.environment, stdout=log,
-                                             stderr=subprocess.STDOUT, start_new_session=True,
-                                             pass_fds=(self.lock.fileno(),))
+                child = self.spawn(command, Path(entry['log']))
                 children[arm] = child
                 entry.update(status='running', pid=child.pid)
                 self.save()
-            while children:
+            while children or scorer is not None:
+                self.observe_evaluator()
                 for arm, child in list(children.items()):
                     if child.poll() is None:
                         continue
@@ -328,28 +517,38 @@ class Campaign:
                         if self.args.smoke:
                             receipts[arm] = verified_smoke(output, arm, self.args.smoke_steps)
                         else:
-                            epoch = verified_stage(output, self.args.through_epoch)
+                            epoch = self.verify_weights(output)
                             if not epoch:
                                 raise RuntimeError(f'{arm} exited before completing epoch {self.args.through_epoch}')
-                            if epoch < EPOCHS:
-                                entry_status = 'staged'
+                            entry_status = self.completed_arm_status(epoch)
                     except Exception as exc:
                         entry.update(status='failed', reason=str(exc))
                         raise
                     entry.update(status=entry_status)
                     del children[arm]
-                if barrier is not None and all((barrier / f'{arm}.ready').is_file() for arm in wave):
+                if scorer is not None and scorer.poll() is not None:
+                    if scorer.returncode:
+                        raise RuntimeError(f'Profile evaluator exited {scorer.returncode}; see {scorer_path.parent / "profile-flight.log"}')
+                    scorer_receipt = profile_flight(scorer_path)
+                    scorer = None
+                participants = [*wave, 'evaluator'] if self.args.async_evaluations else wave
+                if barrier is not None and all((barrier / f'{name}.ready').is_file() for name in participants):
                     (barrier / 'release').touch()
                     barrier = None
                 if before is not None and swapouts() != before:
                     raise RuntimeError('Host swapouts increased while running this wave')
-                if children and self.args.smoke and time.monotonic() - started > self.args.profile_timeout_seconds:
+                if not self.args.smoke:
+                    self.watch_memory_pressure(len(children))
+                active = bool(children) or scorer is not None
+                if active and self.args.smoke and time.monotonic() - started > self.args.profile_timeout_seconds:
                     raise TimeoutError('Profile exceeded its per-wave time limit')
                 self.save()
-                if children:
+                if active:
                     time.sleep(PROFILE_POLL_SECONDS if self.args.smoke else LIVE_POLL_SECONDS)
         finally:
             process_stop(children)
+            if scorer is not None:
+                process_stop({'profile evaluator': scorer})
             for arm, child in children.items():
                 arms[arm].pop('pid', None)
                 if arms[arm]['status'] != 'failed':
@@ -359,16 +558,24 @@ class Campaign:
                     entry.update(status='failed', reason='Trainer failed to start')
             self.save()
         if self.args.smoke:
-            overlap = min(r['training_finished_unix'] for r in receipts.values()) - max(
-                r['training_started_unix'] for r in receipts.values())
+            starts = [r['training_started_unix'] for r in receipts.values()]
+            finishes = [r['training_finished_unix'] for r in receipts.values()]
+            if scorer_receipt is not None:
+                starts.append(scorer_receipt['simulation_started_unix'])
+                finishes.append(scorer_receipt['simulation_finished_unix'])
+            overlap = min(finishes) - max(starts)
             if overlap <= 0:
                 raise RuntimeError(f'No synchronized training overlap for {", ".join(wave)}')
+            if scorer_receipt is not None and not any(
+                    max(max(starts), start) < min(min(finishes), finish)
+                    for start, finish in scorer_receipt['policy_forward_unix']):
+                raise RuntimeError('No synchronized MPS policy forward overlapped all learner loops')
             new_swapouts = swapouts() - before
             if new_swapouts:
                 raise RuntimeError('Host swapouts increased during the profile')
             return dict(arms=list(wave), concurrent_training_seconds=overlap, new_swapouts=new_swapouts,
                         corrections_sha256={arm: arms[arm]['corrections_sha256'] for arm in wave},
-                        smoke=receipts)
+                        smoke=receipts, profile_evaluation=str(scorer_path) if scorer_receipt else None)
         return None
 
     def run(self):
@@ -380,11 +587,15 @@ class Campaign:
             profiles = {}
             if not self.args.smoke:
                 for wave in waves:
-                    if len(wave) > 1:
+                    if len(wave) > 1 or (self.args.async_evaluations and self.args.through_epoch >= 5):
                         receipt = self.find_profile(wave, host)
                         profiles.update(dict.fromkeys(wave, receipt))
             self.state.update(state='running', concurrency_profiles=profiles)
             self.state.pop('error', None)
+            async_training = self.args.async_evaluations and not self.args.smoke
+            if async_training:
+                self.state['training_state'] = 'running'
+                self.start_evaluator()
             self.save()
             groups = []
             for wave in waves:
@@ -394,20 +605,38 @@ class Campaign:
                     atomic(self.directory / 'profile-receipt.json',
                            dict(schema=SCHEMA, identity=self.identity, studio=host,
                                 created_unix=time.time(), groups=groups))
+            if async_training and not self.drain_evaluator():
+                return 1
             selected = [self.state['arms'][arm]['status'] for arm in self.args.arms]
             if 'blocked' in selected:
                 self.state['state'] = 'blocked'
                 return 2
             statuses = selected if self.args.smoke else [entry['status'] for entry in self.state['arms'].values()]
-            self.state['state'] = 'complete' if all(status == 'complete' for status in statuses) else 'partial'
+            all_complete = all(status == 'complete' for status in statuses)
+            if async_training:
+                all_complete &= (self.state.get('verified_evaluations') == len(ARM_DATA) * (EPOCHS // 5))
+            self.state['state'] = 'complete' if all_complete else 'partial'
             return 0
         except (KeyboardInterrupt, InterruptedError):
             self.state['state'] = 'interrupted'
+            if self.args.async_evaluations and self.state['training_state'] in ('checking', 'running'):
+                self.state['training_state'] = 'interrupted'
+            raise
+        except ResourcePressureError as exc:
+            self.state.update(state='resource_pressure', error=str(exc))
+            if self.args.async_evaluations:
+                self.state['training_state'] = 'interrupted_resource_pressure'
             raise
         except Exception as exc:
             self.state.update(state='failed', error=f'{type(exc).__name__}: {exc}')
+            if self.args.async_evaluations and self.state['training_state'] in ('checking', 'running'):
+                self.state['training_state'] = 'failed'
             raise
         finally:
+            if self.evaluator is not None:
+                process_stop({'evaluator': self.evaluator})
+                self.state.update(evaluation_state='interrupted', evaluator_returncode=self.evaluator.returncode)
+                self.state.pop('evaluator_pid', None)
             self.save()
 
 
@@ -425,6 +654,8 @@ def main(argv=None):
     parser.add_argument('--batch-size', type=int, default=4)
     parser.add_argument('--chunk-size', type=int, default=32)
     parser.add_argument('--eval-workers', type=int, choices=range(1, 5), default=1)
+    parser.add_argument('--async-evaluations', action='store_true',
+                        help='Run one independent MPS + Stella evaluation worker alongside learning')
     parser.add_argument('--through-epoch', type=int, choices=range(1, EPOCHS + 1), default=EPOCHS,
                         metavar='1..50', help='Stop at a verified epoch on the unchanged 50-epoch schedule')
     parser.add_argument('--smoke', action='store_true', help='Run bounded MPS profiling in a separate directory')
@@ -439,6 +670,8 @@ def main(argv=None):
         parser.error('Require a lowercase SHA-256, positive sizes and time limit, and unique arms')
     if args.smoke and args.through_epoch != EPOCHS:
         parser.error('--through-epoch controls durable training stages and cannot be combined with --smoke')
+    if args.async_evaluations and args.eval_workers != 1:
+        parser.error('Asynchronous evaluation uses one simulator worker')
     for name, value in vars(args).items():
         if isinstance(value, Path):
             setattr(args, name, value.resolve())
