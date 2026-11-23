@@ -33,6 +33,8 @@ RESERVED_SEEDS = range(2934000, 2934020)
 ROLES = ('parent', 'finalist')
 ARM_NAMES = ('control', 'jitter', 'recovery', 'combined')
 DEVELOPMENT_EPOCHS = tuple(range(5, 51, 5))
+ASYNC_TRAINING = dict(evaluation_execution='asynchronous_checkpoint_jobs',
+                      evaluation_job_schema='stella-repair-full60-job-v1')
 SOURCE_FILES = (
     'repair_finalist_audit.py', 'repair_evaluation_metrics.py', 'real_slam_evaluation.py',
     'real_slam_model.py', 'recovery96_model.py', 'slam96_model.py', 'slam_model.py', 'velocity_model.py',
@@ -85,21 +87,53 @@ def _checkpoint_evidence(checkpoint, evaluation, *, expected_epoch=None, expecte
                 development=evaluation_info, development_metrics=metrics), result
 
 
-def _arm_evidence(arm, catalog_sha, engine):
+def _async_completion(arm, epoch, selection_receipt):
+    from .real_slam_async_flights import verify_completion
+
+    verified = verify_completion(arm, epoch)
+    saved, receipt = _read_json_receipt(arm / 'evaluation-jobs' / f'status-{epoch:03d}.json')
+    if saved != verified or verified['selection_sha256'] != selection_receipt['sha256']:
+        raise ValueError(f'Completed async selection changed while reading epoch {epoch}: {arm}')
+    return receipt
+
+
+def _completed_campaign(path, arms):
+    status = json.loads(path.read_bytes())
+    expected = dict(schema='goalhold-training-campaign-v1', mode='training', simulator_only=True,
+                    device='mps', epochs=50, through_epoch=50, state='complete', training_state='weights_complete',
+                    evaluation_state='complete', async_evaluations=True,
+                    verified_evaluations=len(ARM_NAMES) * len(DEVELOPMENT_EPOCHS))
+    if any(status.get(key) != value for key, value in expected.items()):
+        raise ValueError('Async campaign must finish all weights and independent evaluations before the audit')
+    entries = status.get('arms', {})
+    if (tuple(arm.name for arm in arms) != ARM_NAMES or set(entries) != set(ARM_NAMES)
+            or any(entries[arm.name].get('status') != 'complete'
+                   or entries[arm.name].get('output') != str(arm.resolve()) for arm in arms)):
+        raise ValueError('Async campaign completion does not match the four registered arms')
+    # A coordinator can refresh its PID and timestamps without changing completed work.
+    return dict(expected, path=str(path.resolve()), campaign_id=status.get('campaign_id'),
+                identity=status.get('identity'), arm_paths={arm.name: str(arm.resolve()) for arm in arms})
+
+
+def _arm_evidence(arm, catalog_sha, engine, *, asynchronous=False):
     status_path = arm / 'status.json'
     best_path = arm / 'best-flight.json'
     status, status_info = _read_json_receipt(status_path)
-    if (status.get('stage') != 'complete' or status.get('device') != 'mps'
+    stage = 'weights_complete' if asynchronous else 'complete'
+    if (status.get('stage') != stage or status.get('device') != 'mps'
             or status.get('simulator_only') is not True or status.get('last_complete_epoch') != 50
             or status.get('epochs') != 50):
         raise ValueError(f'Arm has not completed all scheduled epochs: {arm}')
     training, training_info = _read_json_receipt(arm / 'identity.json')
     base = dict(arm=arm.name, parent_sha256=PARENT_SHA256, map_size=96, model_contract=MODEL_CONTRACTS[96])
     expected = dict(base, catalog_sha256=catalog_sha, stella=engine, total_epochs=50, evaluation_every=5)
+    if asynchronous:
+        expected.update(ASYNC_TRAINING)
     if (any(training.get(key) != value for key, value in expected.items())
             or any(status.get(key) != value for key, value in base.items())):
         raise ValueError(f'Arm must use the pinned parent, reviewed catalog and matched runtime: {arm}')
     selections = []
+    async_completions = []
     for epoch in DEVELOPMENT_EPOCHS:
         selection, receipt = _read_json_receipt(arm / f'selection-{epoch:03d}.json')
         key = selection.get('selection_key')
@@ -110,6 +144,8 @@ def _arm_evidence(arm, catalog_sha, engine):
                 or not re.fullmatch(r'[0-9a-f]{64}', str(selection.get('checkpoint_sha256', '')))
                 or any(selection.get(k) != value for k, value in base.items())):
             raise ValueError(f'Invalid registered epoch {epoch} selection receipt: {arm}')
+        if asynchronous:
+            async_completions.append(_async_completion(arm, epoch, receipt))
         selections.append((selection, receipt))
     best, best_info = _read_json_receipt(best_path)
     if best != max((selection for selection, _ in selections), key=lambda selection: selection['selection_key']):
@@ -122,8 +158,11 @@ def _arm_evidence(arm, catalog_sha, engine):
             or training.get('camera') != camera_metadata(result['slam_size'])
             or any(best.get(key) != value for key, value in entry['development_metrics'].items())):
         raise ValueError(f'Arm best was not selected by the registered development rule: {arm}')
-    return dict(entry, arm=arm.name, completion=status_info, best_development=best_info,
-                training_identity=training_info, evaluated_checkpoints=[receipt for _, receipt in selections]), result
+    evidence = dict(entry, arm=arm.name, completion=status_info, best_development=best_info,
+                    training_identity=training_info, evaluated_checkpoints=[receipt for _, receipt in selections])
+    if asynchronous:
+        evidence['async_completions'] = async_completions
+    return evidence, result
 
 
 def select_finalist(candidates):
@@ -133,8 +172,15 @@ def select_finalist(candidates):
 
 
 def freeze_identity(args, workers):
+    campaign_path = getattr(args, 'completed_campaign', None)
+    campaign = _completed_campaign(campaign_path, args.arm) if campaign_path else None
     engines = dict(bridge_sha256=file_hash(args.bridge), vocabulary_sha256=file_hash(args.vocabulary))
     catalog_sha, routes = load_catalog(args.catalog)
+    if campaign is not None:
+        expected = dict(engines, parent_sha256=PARENT_SHA256, catalog_sha256=catalog_sha, async_evaluations=True)
+        scheduler_identity = campaign.get('identity')
+        if not isinstance(scheduler_identity, dict) or any(scheduler_identity.get(k) != v for k, v in expected.items()):
+            raise ValueError('Completed scheduler used a different parent, catalog or Stella runtime')
     catalogs = [{'path': str(args.catalog.resolve()), 'sha256': catalog_sha}]
     excluded = {route['seed'] for route in routes}
     for path in args.exclude_catalog:
@@ -146,7 +192,7 @@ def freeze_identity(args, workers):
                                      expected_sha256=PARENT_SHA256)
     if parent['map_size'] != 96:
         raise ValueError('The audit parent must use the 96 map')
-    arms = [_arm_evidence(path, catalog_sha, engines) for path in args.arm]
+    arms = [_arm_evidence(path, catalog_sha, engines, asynchronous=campaign is not None) for path in args.arm]
     candidates = [entry for entry, _ in arms]
     finalist = select_finalist(candidates)
     first = arms[0][1]
@@ -165,15 +211,20 @@ def freeze_identity(args, workers):
                 or any(evaluation.get(key) != first.get(key) for key in ('mapper_config', 'slam_size', 'route_ids'))):
             raise ValueError(f'Arms must share development routes and the audit Stella runtime: {entry["arm"]}')
     module_dir = Path(__file__).resolve().parent
-    return dict(registration=REGISTRATION, split='heldout', simulator_only=True, teacher_used=False,
-                selection_scope='completed-arm development Full60 only', tie_rule='first arm in registered order',
-                arm_order=list(ARM_NAMES),
-                used_for_training=False, automatic_promotion=False, device='mps', plan=cases,
-                layout_suite=DIVERSE_SUITE, host_platform=platform.platform(), torch_version=str(torch.__version__),
-                workers=workers, source_sha256={name: file_hash(module_dir / name) for name in SOURCE_FILES},
-                excluded_catalogs=catalogs, excluded_seed_count=len(excluded), candidates=candidates,
-                policies={'parent': parent, 'finalist': finalist}, engine_identity=engines,
-                mapper_config=mapper_config, camera=camera_metadata(slam_size))
+    identity = dict(registration=REGISTRATION, split='heldout', simulator_only=True, teacher_used=False,
+                    selection_scope='completed-arm development Full60 only', tie_rule='first arm in registered order',
+                    arm_order=list(ARM_NAMES), used_for_training=False, automatic_promotion=False,
+                    device='mps', plan=cases, layout_suite=DIVERSE_SUITE, host_platform=platform.platform(),
+                    torch_version=str(torch.__version__), workers=workers,
+                    source_sha256={name: file_hash(module_dir / name) for name in SOURCE_FILES},
+                    excluded_catalogs=catalogs, excluded_seed_count=len(excluded), candidates=candidates,
+                    policies={'parent': parent, 'finalist': finalist}, engine_identity=engines,
+                    mapper_config=mapper_config, camera=camera_metadata(slam_size))
+    if campaign is not None:
+        identity['async_campaign'] = campaign
+        filename = 'real_slam_async_flights.py'
+        identity['source_sha256'][filename] = file_hash(module_dir / filename)
+    return identity
 
 
 def _load_policy(entry):
@@ -330,6 +381,8 @@ def main(argv=None):
         parser.add_argument(f'--{name}', type=Path, required=True)
     parser.add_argument('--arm', type=Path, action='append', required=True,
                         help='Four completed training directories in scheduler order')
+    parser.add_argument('--completed-campaign', type=Path,
+                        help='Completed scheduler status.json for asynchronous development flights')
     parser.add_argument('--exclude-catalog', type=Path, action='append', default=[],
                         help='Additional training, validation or development route catalogs')
     parser.add_argument('--wall-seconds', type=float, default=9000.)
