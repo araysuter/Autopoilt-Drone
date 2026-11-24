@@ -33,6 +33,19 @@ def _unpack(entry):
     return episode
 
 
+def _inputs(record):
+    from .real_slam_data import GROUND_GOAL_DATA_CONTRACT, LIVE_GOAL_DATA_CONTRACT
+
+    if record.get('dataset_contract') in (LIVE_GOAL_DATA_CONTRACT, GROUND_GOAL_DATA_CONTRACT):
+        return ((record['path'], record['signature']), (record['qa_path'], record['qa_signature']))
+    return ((record['path'], record['signature']),)
+
+
+def _identity(record):
+    return (_inputs(record), record.get('dataset_contract'), record.get('camera_pitch_deg'),
+            record.get('ground_camera_json'), record.get('_prepared_ground_goal_state'))
+
+
 class EpisodeCache:
     def __init__(self, records, *, map_size, budget_bytes, loader=None, signature=None):
         if map_size not in (96, 224) or type(budget_bytes) is not int or budget_bytes < 0:
@@ -50,7 +63,7 @@ class EpisodeCache:
             key = str(Path(record['path']).resolve())
             if key in self._records:
                 raise ValueError('Duplicate cache record')
-            self._records[key] = record['signature']
+            self._records[key] = _identity(record)
             n = record['n']
             if type(n) is not int or n < 1:
                 raise ValueError('Invalid flight length')
@@ -69,10 +82,12 @@ class EpisodeCache:
 
     def get(self, record):
         key = str(Path(record['path']).resolve())
-        if key not in self._records or record['signature'] != self._records[key]:
+        identity = _identity(record)
+        if self._records.get(key) != identity:
             raise ValueError('Record is outside the validated cache set')
-        if self.signature(record['path']) != self._records[key]:
-            raise ValueError('Flight changed after validation')
+        for path, expected in identity[0]:
+            if self.signature(path) != expected:
+                raise ValueError(f'Flight input changed after validation: {path}')
         with self._lock:
             entry = self._entries.get(key)
             if entry is not None:

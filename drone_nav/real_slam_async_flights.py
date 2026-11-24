@@ -132,7 +132,7 @@ def mps_setup():
 
 def load_policy(path, checksum, epoch, registered=None):
     import torch
-    from .real_slam_model import RealSlamPolicy
+    from .real_slam_model import policy_from_identity
 
     # Deserialize precisely the object hashed on this descriptor, even across an accidental rename.
     with path.open('rb') as stream:
@@ -147,7 +147,7 @@ def load_policy(path, checksum, epoch, registered=None):
     identity = saved['identity']
     if registered is not None and identity != registered:
         raise ValueError('Checkpoint and registered training identity differ')
-    model = RealSlamPolicy(map_size=identity['map_size'])
+    model = policy_from_identity(identity)
     check(saved, dict(metadata=model.metadata(), trained=True, epoch=epoch), path)
     for key, expected in model.state_dict().items():
         actual = saved['model'][key]
