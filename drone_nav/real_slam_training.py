@@ -15,14 +15,19 @@ import torch
 
 from .levit_training import atomic_json, digest, swapouts
 from .real_slam_cache import EpisodeCache
-from .real_slam_data import DATA_CONTRACT, GOALHOLD_DATA_CONTRACT, load_episode, manifest_records, verify_replay_qa
-from .real_slam_model import MAP_PREPROCESSING, MODEL_CONTRACTS, PARENT_SHA256, RealSlamPolicy, load_warmstart
+from .real_slam_data import (DATA_CONTRACT, GOALHOLD_DATA_CONTRACT, GROUND_GOAL_DATA_CONTRACT, LIVE_GOAL_DATA_CONTRACT,
+                             load_episode, manifest_records, retain_prepared_ground_goal_state, verify_replay_qa)
+from .real_slam_model import (GROUND_MODEL_CONTRACTS, LIVE_GOAL_MODEL_CONTRACTS, MAP_PREPROCESSING, MODEL_CONTRACTS,
+                              PARENT_SHA256, RealSlamPolicy, estimator_identity, load_warmstart)
 from .slam96_training import (checkpoint, critical_mask, optimizer_for, restore_checkpoint,
                               resume_preflight, set_epoch_lr, summarize, train_batch)
 from .velocity_training import mirror_file, strict_mps, verified_nas_path
 
 TRAINER_CONTRACT = 'catalog-stella-recovery96-weight-fork-tbptt-warmcos50-v1'
 GOALHOLD_TRAINER_CONTRACT = 'catalog-stella-goalhold-recovery96-weight-fork-tbptt-warmcos50-v2'
+LIVE_GOAL_TRAINER_CONTRACT = 'catalog-stella-livegoal-recovery96-weight-fork-tbptt-warmcos50-v3'
+GROUND_TRAINER_CONTRACT = 'catalog-stella-groundgoal-recovery96-weight-fork-tbptt-warmcos50-v4'
+GOAL_DATA_CONTRACTS = (LIVE_GOAL_DATA_CONTRACT, GROUND_GOAL_DATA_CONTRACT)
 SOURCE_FILES = (
     'real_slam_training.py', 'real_slam_cache.py', 'real_slam_data.py', 'real_slam_model.py', 'real_slam_evaluation.py',
     'catalog_collection.py', 'catalog_replay.py', 'visual_slam.py', 'slam96_training.py', 'slam_training.py',
@@ -45,12 +50,16 @@ def prepare(args, routes, catalog_sha, stella, camera, mapper_config, guard):
                                                     dataset_contract=args.dataset_contract)
         if split != 'development':
             records[split] = split_records
-        lineage_changes = nonzero_maps = 0
+        lineage_changes = nonzero_maps = valid_goal_controls = 0
         for record in split_records:
             guard()
             episode = load_episode(record)
             lineage_changes += verify_replay_qa(record)
+            if split != 'development' and args.dataset_contract == GROUND_GOAL_DATA_CONTRACT:
+                retain_prepared_ground_goal_state(record, episode)
             nonzero_maps += int(episode['maps'].flatten(1).any(dim=1).sum())
+            if args.dataset_contract in GOAL_DATA_CONTRACTS:
+                valid_goal_controls += int(episode['state'][:, 8].count_nonzero())
             if split == 'train':
                 labels = episode_critical_mask(episode, record)
                 critical += int(labels.sum())
@@ -58,7 +67,9 @@ def prepare(args, routes, catalog_sha, stella, camera, mapper_config, guard):
         coverage[split] = dict(by_scenario=measured, lineage_changes=lineage_changes,
                                nonzero_map_controls=nonzero_maps,
                                blank_map_controls=measured['all']['controls'] - nonzero_maps)
-        if args.dataset_contract == GOALHOLD_DATA_CONTRACT:
+        if args.dataset_contract in GOAL_DATA_CONTRACTS:
+            coverage[split]['valid_goal_controls'] = valid_goal_controls
+        if args.dataset_contract in (GOALHOLD_DATA_CONTRACT, *GOAL_DATA_CONTRACTS):
             coverage[split]['disturbed_launch_flights'] = sum(r['disturbed_launch'] for r in split_records)
             coverage[split]['stationary_nonbaseline_flights'] = sum(
                 not r['disturbed_launch'] and r['scenario'] != 'baseline' for r in split_records)
@@ -89,7 +100,7 @@ def checkpoint_identity(saved, current):
     """Allow known scheduler predecessors when every training input still matches."""
     if saved['identity'] == current:
         return current
-    if current.get('trainer_contract') == GOALHOLD_TRAINER_CONTRACT:
+    if current.get('trainer_contract') in (GOALHOLD_TRAINER_CONTRACT, LIVE_GOAL_TRAINER_CONTRACT, GROUND_TRAINER_CONTRACT):
         raise ValueError('Stopped-goal checkpoint source, data or optimization settings differ')
     sources = dict(current['source_sha256'])
     sources.update({
@@ -144,15 +155,26 @@ def run(args):
     from .catalog_replay import LOSS_RECOVERY_CONFIG, make_replay_slam
     from .real_slam_evaluation import evaluate
 
-    model_contract = MODEL_CONTRACTS[args.map_size]
+    ground_goal = args.dataset_contract == GROUND_GOAL_DATA_CONTRACT
+    live_goal = args.dataset_contract in GOAL_DATA_CONTRACTS
+    contracts, trainer_contract = {
+        DATA_CONTRACT: (MODEL_CONTRACTS, TRAINER_CONTRACT),
+        GOALHOLD_DATA_CONTRACT: (MODEL_CONTRACTS, GOALHOLD_TRAINER_CONTRACT),
+        LIVE_GOAL_DATA_CONTRACT: (LIVE_GOAL_MODEL_CONTRACTS, LIVE_GOAL_TRAINER_CONTRACT),
+        GROUND_GOAL_DATA_CONTRACT: (GROUND_MODEL_CONTRACTS, GROUND_TRAINER_CONTRACT),
+    }[args.dataset_contract]
+    model_contract = contracts[args.map_size]
     map_preprocessing = MAP_PREPROCESSING[args.map_size]
-    held = args.dataset_contract == GOALHOLD_DATA_CONTRACT
-    trainer_contract = GOALHOLD_TRAINER_CONTRACT if held else TRAINER_CONTRACT
+    held = args.dataset_contract != DATA_CONTRACT
     dataset_identity = {'dataset_contract': args.dataset_contract} if held else {}
     source_files = SOURCE_FILES
     if held:
         from .real_slam_goalhold_data import HOLD_SOURCE_FILES
         source_files += (*HOLD_SOURCE_FILES, 'real_slam_goalhold_data.py')
+    if live_goal:
+        source_files += ('goal_estimator.py', 'real_slam_live_goal_data.py')
+    if ground_goal:
+        source_files += ('ground_odometry.py',)
     strict_mps()
     torch.mps.set_per_process_memory_fraction(.35)
     if args.nas is not None:
@@ -228,6 +250,7 @@ def run(args):
             previous = json.loads(artifact.read_text() or '{}')
             matches = (previous.get('epoch') == epoch and previous.get('checkpoint_sha256') == sha
                     and previous.get('model_contract') == model_contract
+                    and previous.get('goal_estimator') == dataset_identity.get('goal_estimator')
                     and previous.get('registration') == 'stella-full60-recovery96-task-v1'
                     and previous.get('mapper_config') == mapper_config
                     and previous.get('map_size', 224) == args.map_size)
@@ -262,6 +285,8 @@ def run(args):
         runtime_status = args.output / 'status.json'
         if args.resume and runtime_status.exists():
             prior = json.loads(runtime_status.read_text())
+        if live_goal:
+            dataset_identity['goal_estimator'] = estimator_identity(ground_goal)
         status('preparing')
         torch.manual_seed(args.seed)
         np.random.seed(args.seed)
@@ -300,7 +325,7 @@ def run(args):
                         chunk_size=args.chunk_size,
                         critical_probability=probability, total_epochs=50, evaluation_every=5,
                         nas_mirror_requested=args.nas is not None, **dataset_identity)
-        model = RealSlamPolicy(map_size=args.map_size)
+        model = RealSlamPolicy(map_size=args.map_size, live_goal=live_goal, ground_goal=ground_goal)
         load_warmstart(model, torch.load(args.parent, map_location='cpu', weights_only=False))
         if not all(parameter.requires_grad for parameter in model.parameters()):
             raise RuntimeError('Every model parameter must be trainable')
@@ -398,7 +423,7 @@ def main(argv=None):
         parser.add_argument(f'--{name}', type=Path, required=True)
     parser.add_argument('--nas', type=Path)
     parser.add_argument('--resume', type=Path)
-    parser.add_argument('--dataset-contract', choices=(DATA_CONTRACT, GOALHOLD_DATA_CONTRACT), default=DATA_CONTRACT)
+    parser.add_argument('--dataset-contract', choices=(DATA_CONTRACT, GOALHOLD_DATA_CONTRACT, *GOAL_DATA_CONTRACTS), default=DATA_CONTRACT)
     parser.add_argument('--map-size', type=int, choices=tuple(MODEL_CONTRACTS), default=224)
     parser.add_argument('--epochs', type=int, default=50)
     parser.add_argument('--seed', type=int, default=20261119)

@@ -43,3 +43,17 @@ The two v2 training arms start independently from the historical 60.25 checkpoin
 V2 also verifies initial position, yaw, linear velocity and angular velocity against the approved launch record. The trainer uses measured nonzero motion or yaw to determine which opening controls receive disturbance weighting. The action-based emphasis on braking and turning still applies throughout each flight. Physics and hold counters are supervision and QA data only.
 
 Held-flight replay schedules each 448×448 exposure against a monotonic 20 Hz deadline. The split manifests record achieved cadence and missed 50 ms deadlines, alongside the actual tracking outcome. The learner receives the observed raster, including blank frames when Stella is unavailable.
+
+## Live goal inputs from the stopped-goal archive
+
+The live-goal loaders reuse the original v2 manifests and checksums. The training CLI selects the loader with `--dataset-contract catalog-stella-goalhold-live-goal-v3` or `--dataset-contract catalog-stella-goalhold-ground-goal-v4`. Both replay each route from its first control at 20 Hz. They replace the three launch-frame goal slots with signed remaining forward, left, and up metres in the current heading frame. Slot 8 reports estimate validity, and slot 12 reports the vector's Euclidean range. The same estimators and slot layout run during closed-loop evaluation.
+
+V3 uses the archived timed IMU and Stella poses, tracking statuses, and map lineages. V4 also decodes the exact 448×448 camera JPEG fed to Stella and passes it to the estimator with the corresponding pose and IMU sample. Ground scale assumes the commissioned level floor, known target elevation above that floor, and the launch mission's vertical offset. The camera intrinsics and fixed mount come from the simulator camera configuration. The estimator may report unavailable when ground or pose support is insufficient. Prepare records count valid controls for each split. V4 is experimental coarse guidance. The stopping criterion requires 0.22 m terminal accuracy.
+
+V4 additionally imports OpenCV. The Studio Python 3.10 runtime can use `opencv-python-headless==4.11.0.86` in a separate dependency directory on `PYTHONPATH` alongside the existing model dependencies.
+
+Archive and QA fingerprints are checked before and after conversion and before returning a cached episode. The goal adapter reads only named sensor fields and the command supplied at launch. The approved train and validation splits provide supervised episodes, while development data supplies provenance checks. Original archives and historical checkpoint observation contracts retain their original format.
+
+For v4, preparation also retains the checked train and validation scalar states in memory. Subsequent epochs verify the original data and QA fingerprints and reuse those states while loading the regular image and map inputs. This avoids repeating full-resolution visual odometry each epoch.
+
+For measured coverage, goal-vector errors, sensor requirements and the three-backend replay comparison, see [the live goal benchmark](LIVE_GOAL_BENCHMARK.md).

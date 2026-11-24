@@ -17,9 +17,9 @@ import numpy as np
 import torch
 
 from .attitude_collection import atomic_json
-from .catalog_collection import CatalogVelocityEnv, PolicyInertialState, reviewed_geometry
+from .catalog_collection import CatalogVelocityEnv, PolicyInertialState, camera_metadata, reviewed_geometry
 from .planner_sim import PlannerEnv
-from .real_slam_model import MAP_SHAPE, RealSlamPolicy, policy_raster
+from .real_slam_model import MAP_SHAPE, RealSlamPolicy, estimator_identity, policy_raster
 from .recovery96_env import RecoveryEnv, recovery_scenario
 from .recovery96_evaluation import OUTCOME_POINTS, SCENARIOS, evaluation_plan
 
@@ -50,9 +50,20 @@ class Full60Env(CatalogVelocityEnv):
 
 
 
-def fly(case, act, *, env, slam_factory, guard, map_size=224):
+def fly(case, act, *, env, slam_factory, guard, map_size=224, live_goal=False, ground_goal=False):
     obs = env.reset_case(case)
     inertial = PolicyInertialState(env)
+    estimator = None
+    if ground_goal:
+        from .goal_estimator import GroundGoalEstimator, ground_launch_height
+
+        launch_goal = np.asarray(inertial.mission_target, dtype=np.float32)
+        estimator = GroundGoalEstimator(launch_goal, camera_metadata=camera_metadata(env.slam_size),
+                                        launch_body_height_m=ground_launch_height(launch_goal))
+    elif live_goal:
+        from .goal_estimator import GoalEstimator
+        launch_goal = np.asarray(inertial.mission_target, dtype=np.float32)
+        estimator = GoalEstimator(launch_goal, camera_pitch_deg=camera_metadata(env.slam_size)['pitch_deg'])
     trace = []
     outcome = 'timeout'
     with slam_factory(env) as slam:
@@ -75,6 +86,13 @@ def fly(case, act, *, env, slam_factory, guard, map_size=224):
             if vision.raster.shape != MAP_SHAPE or vision.raster.dtype != np.uint8:
                 raise ValueError('Development Stella raster contract differs')
             state = inertial.update(obs)
+            if estimator is not None:
+                goal_started = time.perf_counter_ns()
+                if ground_goal:
+                    state = estimator.update_state(stamp, state, vision, rgb=env.slam_frame)
+                else:
+                    state = estimator.update_state(stamp, state, vision)
+                goal_elapsed_ms = (time.perf_counter_ns() - goal_started) / 1e6
             action = np.asarray(act(frame, state, policy_raster(vision.raster, map_size)), dtype=np.float32)
             if action.shape != (3,) or not np.isfinite(action).all() or np.any(np.abs(action) > 1.000001):
                 raise ValueError('Invalid autonomous action')
@@ -90,6 +108,12 @@ def fly(case, act, *, env, slam_factory, guard, map_size=224):
                                   timestamp=float(obs['timestamp']), world_position=position.tolist(),
                                   success=bool(info['success']), collision=bool(info['collision']),
                                   goal_hold_steps=info['goal_hold_steps'])))
+            if estimator is not None:
+                trace[-1]['goal_estimate'] = dict(
+                    forward_left_up_m=state[:3].tolist(), valid=bool(state[8]), distance_m=float(state[12]),
+                    computation_ms=goal_elapsed_ms)
+            if ground_goal:
+                trace[-1]['goal_estimate']['source'] = estimator.source
             if done or truncated:
                 if info.get('collision'):
                     outcome = 'collision'
@@ -122,7 +146,8 @@ def policy_flight(model, case, *, slam_factory, slam_size, guard):
 
     env = Full60Env(slam_size=slam_size, max_steps=1200 if case['scenario'] == 'baseline' else 400)
     try:
-        return fly(case, act, env=env, slam_factory=slam_factory, guard=guard, map_size=model.map_size)
+        return fly(case, act, env=env, slam_factory=slam_factory, guard=guard, map_size=model.map_size,
+                   live_goal=model.live_goal, ground_goal=model.ground_goal)
     finally:
         env.close()
 
@@ -131,11 +156,13 @@ _worker_policy = None
 _worker_settings = None
 
 
-def _initialize_worker(snapshot, device, slam_factory, slam_size, map_size):
+def _initialize_worker(snapshot, device, slam_factory, slam_size, map_size, goal_identity, ground_goal):
     global _worker_policy, _worker_settings
     torch.set_num_threads(1)
     torch.mps.set_per_process_memory_fraction(.20)
-    _worker_policy = RealSlamPolicy(map_size=map_size)
+    if goal_identity is not None and estimator_identity(ground_goal) != goal_identity:
+        raise ValueError('Full60 worker goal estimator differs from parent')
+    _worker_policy = RealSlamPolicy(map_size=map_size, live_goal=goal_identity is not None, ground_goal=ground_goal)
     _worker_policy.load_state_dict(torch.load(snapshot, map_location='cpu', weights_only=True), strict=True)
     _worker_policy.to(device).eval()
     _worker_settings = dict(slam_factory=slam_factory, slam_size=slam_size)
@@ -156,7 +183,9 @@ def _parallel_flights(model, cases, workers, slam_factory, slam_size, guard):
         context = multiprocessing.get_context('spawn')
         executor = ProcessPoolExecutor(max_workers=min(workers, len(cases)), mp_context=context,
                                        initializer=_initialize_worker,
-                                       initargs=(snapshot, device, slam_factory, slam_size, model.map_size))
+                                       initargs=(snapshot, device, slam_factory, slam_size, model.map_size,
+                                                 estimator_identity(model.ground_goal) if model.live_goal else None,
+                                                 model.ground_goal))
         pending = set()
         try:
             for case in cases:
@@ -231,6 +260,7 @@ def _resume_flights(path, result, plan):
             'registration', 'suite', 'registered_plan', 'route_ids', 'mapper_config',
             'mapper_realtime_target_fps', 'outcome_points'))
             or any(key in previous and previous[key] != result[key] for key in ('engine_identity', 'slam_size'))
+            or previous.get('goal_estimator') != result.get('goal_estimator')
             or previous.get('complete') is not False):
         raise ValueError('Interrupted Full60 artifact identity differs')
     cases = {case['episode_id']: case for case in plan}
@@ -269,6 +299,8 @@ def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, s
               'flights': [], 'complete': False, 'score': None,
               'score_definition': '0.7 baseline + 0.15 overshoot + 0.15 cross-track outcome index',
               'outcome_points': OUTCOME_POINTS}
+    if getattr(model, 'live_goal', False):
+        result['goal_estimator'] = estimator_identity(model.ground_goal)
     rows = {}
     if resume_from is not None:
         if Path(resume_from).resolve() == output.resolve():
@@ -320,3 +352,29 @@ def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, s
         model.train(was_training)
         atomic_json(output, result)
     return {key: value for key, value in result.items() if key != 'flights'}
+
+
+def main(argv=None):
+    """Run the registered Full60 directly against one completed checkpoint."""
+    import argparse
+    from .real_slam_async_flights import load_policy, simulator_inputs
+    from .velocity_training import strict_mps
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('checkpoint', 'data', 'catalog', 'bridge', 'vocabulary', 'output'):
+        parser.add_argument(f'--{name}', type=Path, required=True)
+    parser.add_argument('--resume-from', type=Path)
+    args = parser.parse_args(argv)
+    strict_mps()
+    torch.mps.set_per_process_memory_fraction(.35)
+    receipt = json.loads(args.checkpoint.with_suffix('.json').read_text())
+    checksum, epoch = receipt['checkpoint_sha256'], receipt['epoch']
+    model, identity = load_policy(args.checkpoint, checksum, epoch)
+    routes, factory = simulator_inputs(args, identity)
+    return evaluate(model, routes, args.output, checksum, epoch, slam_factory=factory,
+                    slam_size=identity['camera']['width'], mapper_config=identity['mapper_config'],
+                    engine_identity=identity['stella'], resume_from=args.resume_from, guard=lambda: None)
+
+
+if __name__ == '__main__':
+    main()

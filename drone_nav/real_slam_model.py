@@ -1,6 +1,9 @@
 """Simulator RGB224 and Stella VSLAM raster policy, warm-started from Recovery96."""
 from __future__ import annotations
 
+from pathlib import Path
+import hashlib
+
 import numpy as np
 import torch
 from torch.nn import functional as F
@@ -10,6 +13,14 @@ from .visual_slam import MAP_CHANNELS, MAP_CONTRACT, MAP_SHAPE
 
 MODEL_CONTRACT = 'stella-rgb224-map3x224-gru512-imu13-bodyxyyaw20hz-v1'
 MODEL_CONTRACTS = {96: 'stella-rgb224-map3x96-gru512-imu13-bodyxyyaw20hz-v1', 224: MODEL_CONTRACT}
+LIVE_GOAL_MODEL_CONTRACTS = {
+    size: f'stella-rgb224-map3x{size}-gru512-imu13-livegoal-bodyxyyaw20hz-v3'
+    for size in MODEL_CONTRACTS
+}
+GROUND_MODEL_CONTRACTS = {
+    size: f'stella-rgb224-map3x{size}-gru512-imu13-groundgoal-bodyxyyaw20hz-v4'
+    for size in MODEL_CONTRACTS
+}
 MAP_PREPROCESSING = {96: 'nonoverlapping binary presence pooling over native extent', 224: 'native raster'}
 _BIN_STARTS_96 = np.arange(96) * 224 // 96
 STATE_SCALE = (4., 4., 2., 9.81, 9.81, 9.81, 3.14159, 3.14159, 3.14159, 4., 4., 4., 2.)
@@ -18,6 +29,9 @@ STATE_ORDER = ('launch_goal_x_m', 'launch_goal_y_m', 'launch_goal_z_m',
                'specific_force_body_z_m_s2', 'estimated_roll_rad', 'estimated_pitch_rad',
                'masked_yaw', 'gyro_body_x_rad_s', 'gyro_body_y_rad_s', 'gyro_body_z_rad_s',
                'masked_altitude')
+GOAL_STATE_ORDER = ('remaining_forward_m', 'remaining_left_m', 'remaining_up_m',
+                    *STATE_ORDER[3:8], 'goal_estimate_valid', *STATE_ORDER[9:12], 'remaining_distance_m')
+GOAL_STATE_SCALE = (*STATE_SCALE[:8], 1., *STATE_SCALE[9:12], 4.)
 PARENT_SHA256 = 'b4c3840e7500985bb25192a425f9359c1c0d62ed967b674817cb81c15a3ff0ac'
 
 
@@ -36,13 +50,15 @@ def policy_raster(native, map_size):
 class RealSlamPolicy(RecoveryPolicy):
     """Preserve every learned tensor while resampling the larger encoded map grid."""
 
-    def __init__(self, *, map_size=224, pretrained=False, backbone=None):
+    def __init__(self, *, map_size=224, pretrained=False, backbone=None, live_goal=False, ground_goal=False):
         if map_size not in MODEL_CONTRACTS:
             raise ValueError('Policy map size must be 96 or 224')
         super().__init__(pretrained=pretrained, backbone=backbone)
+        self.ground_goal = ground_goal
+        self.live_goal = live_goal or ground_goal
         self.map_size = map_size
         self.map_shape = (3, map_size, map_size)
-        self.state_scale.copy_(self.state_scale.new_tensor(STATE_SCALE))
+        self.state_scale.copy_(self.state_scale.new_tensor(GOAL_STATE_SCALE if self.live_goal else STATE_SCALE))
 
     def encode_map(self, maps):
         if maps.ndim != 4 or tuple(maps.shape[1:]) != self.map_shape:
@@ -79,14 +95,21 @@ class RealSlamPolicy(RecoveryPolicy):
         metadata = super().metadata()
         for old_key in ('ablation', 'map_resolution_m', 'map_extent_m', 'map_axes'):
             metadata.pop(old_key, None)
-        return {**metadata, 'model_contract': MODEL_CONTRACTS[self.map_size], 'map_shape': list(self.map_shape),
+        contracts = LIVE_GOAL_MODEL_CONTRACTS if self.live_goal else MODEL_CONTRACTS
+        if self.ground_goal:
+            contracts = GROUND_MODEL_CONTRACTS
+            metadata['goal_validity_definition'] = 'coarse registration available; no terminal accuracy bound'
+            metadata['goal_source'] = 'metric Stella registered to level-floor optical odometry with source-tagged fallback'
+        return {**metadata, 'model_contract': contracts[self.map_size], 'map_shape': list(self.map_shape),
                 'native_map_shape': list(MAP_SHAPE), 'map_preprocessing': MAP_PREPROCESSING[self.map_size],
                 'map_dtype': 'uint8 binary 0/1', 'map_normalization': 'cast to float32',
                 'map_projection': ('native 12x12 learned features' if self.map_size == 96
                                    else 'learned 28x28 features resampled to 12x12 before projection'),
                 'map_channels': list(MAP_CHANNELS), 'map_contract': MAP_CONTRACT,
-                'state_order': list(STATE_ORDER), 'state_scale': list(STATE_SCALE),
-                'state_frame': 'fixed launch-frame mission command and body IMU; masked yaw and altitude',
+                'state_order': list(GOAL_STATE_ORDER if self.live_goal else STATE_ORDER),
+                'state_scale': list(GOAL_STATE_SCALE if self.live_goal else STATE_SCALE),
+                'state_frame': ('estimated remaining target in current heading axes, metric validity and body IMU'
+                                if self.live_goal else 'fixed launch-frame mission command and body IMU; masked yaw and altitude'),
                 'map_source': 'Stella VSLAM monocular egocentric nonmetric raster',
                 'sensor_profile': 'simulated RGB through Stella VSLAM',
                 'warmstart_contract': PARENT_CONTRACT}
@@ -105,4 +128,37 @@ def load_warmstart(model, saved):
         if (not isinstance(value, torch.Tensor) or value.shape != target.shape
                 or value.dtype != target.dtype or not torch.isfinite(value).all()):
             raise ValueError(f'Parent tensor differs: {name}')
-    model.load_state_dict({**incoming, "state_scale": model.state_scale.new_tensor(STATE_SCALE)}, strict=True)
+    model.load_state_dict({**incoming, "state_scale": model.state_scale.detach().clone()}, strict=True)
+
+
+def policy_from_identity(identity):
+    size = identity['map_size']
+    contract = identity['model_contract']
+    if size not in MODEL_CONTRACTS or contract not in (
+            MODEL_CONTRACTS[size], LIVE_GOAL_MODEL_CONTRACTS[size], GROUND_MODEL_CONTRACTS[size]):
+        raise ValueError('Checkpoint model contract and map size differ')
+    ground_goal = contract == GROUND_MODEL_CONTRACTS[size]
+    live_goal = ground_goal or contract == LIVE_GOAL_MODEL_CONTRACTS[size]
+    if live_goal and identity.get('goal_estimator') != estimator_identity(ground_goal):
+        raise ValueError('Checkpoint goal estimator differs from runtime')
+    return RealSlamPolicy(map_size=size, live_goal=live_goal, ground_goal=ground_goal)
+
+
+def estimator_identity(ground_goal=False):
+    from .goal_estimator import CONTRACT, library_sha256
+
+    crate = Path(__file__).resolve().parents[1] / 'native' / 'goal_estimator'
+    rust_files = sorted(p.relative_to(crate).as_posix() for p in (crate / 'src').rglob('*.rs'))
+    sources = {name: hashlib.sha256((crate / name).read_bytes()).hexdigest()
+               for name in ('Cargo.toml', 'Cargo.lock', *rust_files)}
+    package = Path(__file__).resolve().parent
+    sources['goal_estimator.py'] = hashlib.sha256((package / 'goal_estimator.py').read_bytes()).hexdigest()
+    identity = dict(contract=CONTRACT, library_sha256=library_sha256(), source_sha256=sources)
+    if ground_goal:
+        import cv2
+        from .goal_estimator import GROUND_CALIBRATION, GROUND_CONTRACT
+
+        sources['ground_odometry.py'] = hashlib.sha256((package / 'ground_odometry.py').read_bytes()).hexdigest()
+        identity.update(contract=GROUND_CONTRACT, calibration=GROUND_CALIBRATION,
+                        opencv_version=cv2.__version__)
+    return identity

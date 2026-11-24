@@ -15,7 +15,7 @@ from .catalog_collection import launch_conditions, load_catalog, plan_record
 from .catalog_replay import LOSS_RECOVERY_CONFIG, make_replay_slam
 from .hold_collection import HoldEnv
 from .real_slam_evaluation import fly
-from .real_slam_model import RealSlamPolicy
+from .real_slam_model import policy_from_identity
 from .velocity_training import strict_mps
 
 
@@ -99,7 +99,8 @@ def probe_flight(model, route, launch, *, slam_factory, slam_size, teacher_contr
                                   velocity_world_xyz=velocity.tolist(), angular_velocity_world_xyz=angular.tolist()),
                 goal_world_xyz=[*route['goal'], 1.], max_steps=limit, teacher_controls=teacher_controls)
     with ProbeEnv(route, slam_size=slam_size, max_steps=limit) as env:
-        flight = fly(case, act, env=env, slam_factory=slam_factory, guard=guard, map_size=model.map_size)
+        flight = fly(case, act, env=env, slam_factory=slam_factory, guard=guard, map_size=model.map_size,
+                     live_goal=model.live_goal, ground_goal=model.ground_goal)
     positions = [s['post_action_privileged_diagnostic']['world_position'] for s in flight['trace']]
     distances = np.linalg.norm(np.asarray([position.tolist(), *positions]) - case['goal_world_xyz'], axis=1)
     flight.update(controls=len(positions), nearest_goal_m=float(distances.min()),
@@ -136,7 +137,7 @@ def run(args):
             raise ValueError(f'Frozen checkpoint source differs: {name}')
     selected = choose_routes(routes, manifest, args.count, args.route_id)
     records = {r['route_id']: r for r in manifest['episodes']}
-    model = RealSlamPolicy(map_size=identity['map_size'])
+    model = policy_from_identity(identity)
     if saved['metadata']['model_contract'] != model.metadata()['model_contract']:
         raise ValueError('Policy model contract differs')
     model.load_state_dict(saved['model'], strict=True)

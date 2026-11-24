@@ -13,15 +13,25 @@ from .real_slam_model import MAP_SHAPE, policy_raster
 
 DATA_CONTRACT = 'catalog-stella-velocity-v1'
 GOALHOLD_DATA_CONTRACT = 'catalog-stella-goalhold-velocity-v2'
+LIVE_GOAL_DATA_CONTRACT = 'catalog-stella-goalhold-live-goal-v3'
+GROUND_GOAL_DATA_CONTRACT = 'catalog-stella-goalhold-ground-goal-v4'
 
 
 def load_episode(record, *, map_size=224):
     path = record['path']
+    contract = record.get('dataset_contract')
+    retained_ground_state = record.get('_prepared_ground_goal_state')
     if signature(path) != record['signature']:
         raise ValueError(f'Changed flight data: {path}')
     with np.load(path, allow_pickle=False) as data:
         frames, states, maps, actions, timestamps, statuses = (
             data[name] for name in ('frames', 'state', 'slam_raster', 'actions', 'timestamps', 'slam_status'))
+        if contract == GROUND_GOAL_DATA_CONTRACT and retained_ground_state is None:
+            ground_inputs = {
+                'frames': frames, 'state': states, 'actions': actions, 'timestamps': timestamps,
+                'slam_frame_jpeg_bytes': data['slam_frame_jpeg_bytes'],
+                'slam_frame_jpeg_offsets': data['slam_frame_jpeg_offsets'],
+            }
     if signature(path) != record['signature']:
         raise ValueError(f'Changed flight during read: {path}')
     n = record['n']
@@ -40,8 +50,33 @@ def load_episode(record, *, map_size=224):
         raise ValueError(f'Unexpected dynamic mission target or unavailable telemetry: {path}')
     if maps.max() > 1 or any(np.any(frame) for frame, state in zip(maps, statuses) if state != 'tracked'):
         raise ValueError(f'Stale Stella raster: {path}')
+    if contract in (LIVE_GOAL_DATA_CONTRACT, GROUND_GOAL_DATA_CONTRACT):
+        from .real_slam_live_goal_data import replay_goal_states, replay_ground_goal_states
+
+        qa_path = record['qa_path']
+        if signature(qa_path) != record['qa_signature']:
+            raise ValueError(f'Changed flight QA: {qa_path}')
+        if contract == GROUND_GOAL_DATA_CONTRACT:
+            if retained_ground_state is None:
+                states = replay_ground_goal_states(ground_inputs, json.loads(record['ground_camera_json']),
+                                                   statuses, qa_path)
+            else:
+                states = np.frombuffer(retained_ground_state, dtype=np.float32).reshape(states.shape).copy()
+        else:
+            states = replay_goal_states(states, timestamps, statuses, qa_path,
+                                        camera_pitch_deg=record['camera_pitch_deg'])
+        if not np.isfinite(states).all() or not np.isin(states[:, 8], (0., 1.)).all():
+            raise ValueError(f'Invalid live goal replay features: {path}')
+        if signature(qa_path) != record['qa_signature'] or signature(path) != record['signature']:
+            raise ValueError(f'Changed flight inputs during goal replay: {path}')
     return {name: torch.from_numpy(value) for name, value in
             (('images', frames), ('state', states), ('maps', policy_raster(maps, map_size)), ('actions', actions))}
+
+
+def retain_prepared_ground_goal_state(record, episode):
+    """Keep the checked conversion in memory across epochs, without caching the JPEGs."""
+    if record.get('dataset_contract') == GROUND_GOAL_DATA_CONTRACT:
+        record['_prepared_ground_goal_state'] = episode['state'].numpy().tobytes()
 
 
 def verify_replay_qa(record):
@@ -100,13 +135,16 @@ def manifest_records(path, split, routes, catalog_hash, stella, camera, mapper_c
     from .catalog_collection import STATE_FIELDS, TRACKING_GATE, plan_record
     from .catalog_replay import REPLAY_VERSION, coverage
 
-    if dataset_contract not in (DATA_CONTRACT, GOALHOLD_DATA_CONTRACT):
+    if dataset_contract not in (DATA_CONTRACT, GOALHOLD_DATA_CONTRACT, LIVE_GOAL_DATA_CONTRACT,
+                                GROUND_GOAL_DATA_CONTRACT):
         raise ValueError('Unknown learner dataset contract')
-    if dataset_contract == GOALHOLD_DATA_CONTRACT:
+    goalhold = dataset_contract != DATA_CONTRACT
+    archive_schema = GOALHOLD_DATA_CONTRACT if goalhold else DATA_CONTRACT
+    if goalhold:
         from .hold_replay import REPLAY_VERSION, SOURCE_NAMES
         from .real_slam_goalhold_data import verify_goalhold_evidence, verify_goalhold_manifest
     manifest = json.loads(path.read_text())
-    if (split not in ('train', 'validation', 'development') or manifest.get('schema') != dataset_contract
+    if (split not in ('train', 'validation', 'development') or manifest.get('schema') != archive_schema
             or manifest.get('split') != split or manifest.get('catalog_sha256') != catalog_hash
             or manifest.get('status') != 'complete' or manifest.get('physics_only') is not False
             or manifest.get('capture_only') is not False or manifest.get('replay_realtime') is not True
@@ -118,13 +156,15 @@ def manifest_records(path, split, routes, catalog_hash, stella, camera, mapper_c
     if manifest.get('plan') != plan:
         raise ValueError(f'Collection plan differs from the reviewed catalogue: {path}')
     expected = {row['route_id']: row for row in plan}
-    if dataset_contract == GOALHOLD_DATA_CONTRACT:
+    if goalhold:
         goalhold_routes = {route['id']: route for route in routes if route['split'] == split}
+    if dataset_contract == GROUND_GOAL_DATA_CONTRACT:
+        ground_camera_json = json.dumps(camera, sort_keys=True)
     source_hashes = manifest.get('source_hashes', {})
     module_dir = Path(__file__).parent
     names = ('catalog_collection.py', 'catalog_replay.py', 'planner_sim.py', 'attitude_sim.py', 'velocity_control.py',
              'sim.py', 'scene_suite.py', 'scenes.py', 'visual_slam.py')
-    if dataset_contract == GOALHOLD_DATA_CONTRACT:
+    if goalhold:
         verify_goalhold_manifest(manifest)
         names = SOURCE_NAMES
     if any(source_hashes.get(name) != digest(module_dir / name) for name in names):
@@ -167,9 +207,15 @@ def manifest_records(path, split, routes, catalog_hash, stella, camera, mapper_c
             raise ValueError(f'Flight or replay QA checksum differs: {source}')
         records.append({**row, 'path': source, 'signature': before, 'qa_path': qa, 'qa_signature': qa_before})
         records[-1].pop('disturbed_launch', None)
-        if dataset_contract == GOALHOLD_DATA_CONTRACT:
+        if goalhold:
             records[-1]['disturbed_launch'] = verify_goalhold_evidence(
                 records[-1], route=goalhold_routes[row['route_id']])
+        if dataset_contract == LIVE_GOAL_DATA_CONTRACT:
+            records[-1]['dataset_contract'] = dataset_contract
+            records[-1]['camera_pitch_deg'] = camera['pitch_deg']
+        elif dataset_contract == GROUND_GOAL_DATA_CONTRACT:
+            records[-1]['dataset_contract'] = dataset_contract
+            records[-1]['ground_camera_json'] = ground_camera_json
     if not records or len({record['path'] for record in records}) != len(records):
         raise ValueError(f'Missing flight arrays or shared paths: {path}')
     measured = coverage(accepted)
