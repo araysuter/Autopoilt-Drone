@@ -9,6 +9,7 @@ import torch
 from torch.nn import functional as F
 
 from .recovery96_model import MODEL_CONTRACT as PARENT_CONTRACT, RecoveryPolicy
+from . import simulator_gps
 from .visual_slam import MAP_CHANNELS, MAP_CONTRACT, MAP_SHAPE
 
 MODEL_CONTRACT = 'stella-rgb224-map3x224-gru512-imu13-bodyxyyaw20hz-v1'
@@ -50,15 +51,18 @@ def policy_raster(native, map_size):
 class RealSlamPolicy(RecoveryPolicy):
     """Preserve every learned tensor while resampling the larger encoded map grid."""
 
-    def __init__(self, *, map_size=224, pretrained=False, backbone=None, live_goal=False, ground_goal=False):
+    def __init__(self, *, map_size=224, pretrained=False, backbone=None, live_goal=False, ground_goal=False, gps_goal=False):
         if map_size not in MODEL_CONTRACTS:
             raise ValueError('Policy map size must be 96 or 224')
         super().__init__(pretrained=pretrained, backbone=backbone)
+        if gps_goal and (live_goal or ground_goal):
+            raise ValueError("Select one goal sensor contract")
+        self.gps_goal = gps_goal
         self.ground_goal = ground_goal
         self.live_goal = live_goal or ground_goal
         self.map_size = map_size
         self.map_shape = (3, map_size, map_size)
-        self.state_scale.copy_(self.state_scale.new_tensor(GOAL_STATE_SCALE if self.live_goal else STATE_SCALE))
+        self.state_scale.copy_(self.state_scale.new_tensor(GOAL_STATE_SCALE if self.live_goal or self.gps_goal else STATE_SCALE))
 
     def encode_map(self, maps):
         if maps.ndim != 4 or tuple(maps.shape[1:]) != self.map_shape:
@@ -100,16 +104,24 @@ class RealSlamPolicy(RecoveryPolicy):
             contracts = GROUND_MODEL_CONTRACTS
             metadata['goal_validity_definition'] = 'coarse registration available; no terminal accuracy bound'
             metadata['goal_source'] = 'metric Stella registered to level-floor optical odometry with source-tagged fallback'
+        order = GOAL_STATE_ORDER if self.live_goal else STATE_ORDER
+        frame = ('estimated remaining target in current heading axes, metric validity and body IMU'
+                 if self.live_goal else 'fixed launch-frame mission command and body IMU; masked yaw and altitude')
+        if self.gps_goal:
+            contracts = simulator_gps.MODEL_CONTRACTS
+            order = (*simulator_gps.FIELDS[:3], *STATE_ORDER[3:8], simulator_gps.FIELDS[3],
+                     *STATE_ORDER[9:12], simulator_gps.FIELDS[4])
+            frame = 'ideal local simulator position and heading, relative goal, horizontal ground speed, body IMU'
+            metadata['goal_source'] = simulator_gps.DATA_CONTRACT
         return {**metadata, 'model_contract': contracts[self.map_size], 'map_shape': list(self.map_shape),
                 'native_map_shape': list(MAP_SHAPE), 'map_preprocessing': MAP_PREPROCESSING[self.map_size],
                 'map_dtype': 'uint8 binary 0/1', 'map_normalization': 'cast to float32',
                 'map_projection': ('native 12x12 learned features' if self.map_size == 96
                                    else 'learned 28x28 features resampled to 12x12 before projection'),
                 'map_channels': list(MAP_CHANNELS), 'map_contract': MAP_CONTRACT,
-                'state_order': list(GOAL_STATE_ORDER if self.live_goal else STATE_ORDER),
-                'state_scale': list(GOAL_STATE_SCALE if self.live_goal else STATE_SCALE),
-                'state_frame': ('estimated remaining target in current heading axes, metric validity and body IMU'
-                                if self.live_goal else 'fixed launch-frame mission command and body IMU; masked yaw and altitude'),
+                'state_order': list(order),
+                'state_scale': list(GOAL_STATE_SCALE if self.live_goal or self.gps_goal else STATE_SCALE),
+                'state_frame': frame,
                 'map_source': 'Stella VSLAM monocular egocentric nonmetric raster',
                 'sensor_profile': 'simulated RGB through Stella VSLAM',
                 'warmstart_contract': PARENT_CONTRACT}
@@ -134,6 +146,10 @@ def load_warmstart(model, saved):
 def policy_from_identity(identity):
     size = identity['map_size']
     contract = identity['model_contract']
+    if size in MODEL_CONTRACTS and contract == simulator_gps.MODEL_CONTRACTS[size]:
+        if identity.get('goal_sensor') != simulator_gps.identity():
+            raise ValueError('Simulator GPS checkpoint sensor identity differs')
+        return RealSlamPolicy(map_size=size, gps_goal=True)
     if size not in MODEL_CONTRACTS or contract not in (
             MODEL_CONTRACTS[size], LIVE_GOAL_MODEL_CONTRACTS[size], GROUND_MODEL_CONTRACTS[size]):
         raise ValueError('Checkpoint model contract and map size differ')

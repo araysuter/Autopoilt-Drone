@@ -100,7 +100,7 @@ def probe_flight(model, route, launch, *, slam_factory, slam_size, teacher_contr
                 goal_world_xyz=[*route['goal'], 1.], max_steps=limit, teacher_controls=teacher_controls)
     with ProbeEnv(route, slam_size=slam_size, max_steps=limit) as env:
         flight = fly(case, act, env=env, slam_factory=slam_factory, guard=guard, map_size=model.map_size,
-                     live_goal=model.live_goal, ground_goal=model.ground_goal)
+                     live_goal=model.live_goal, ground_goal=model.ground_goal, gps_goal=model.gps_goal)
     positions = [s['post_action_privileged_diagnostic']['world_position'] for s in flight['trace']]
     distances = np.linalg.norm(np.asarray([position.tolist(), *positions]) - case['goal_world_xyz'], axis=1)
     flight.update(controls=len(positions), nearest_goal_m=float(distances.min()),

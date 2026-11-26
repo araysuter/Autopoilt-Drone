@@ -43,7 +43,7 @@ def _inputs(record):
 
 def _identity(record):
     return (_inputs(record), record.get('dataset_contract'), record.get('camera_pitch_deg'),
-            record.get('ground_camera_json'), record.get('_prepared_ground_goal_state'))
+            record.get('ground_camera_json'), record.get('_prepared_ground_goal_state'), record.get('gps_features'))
 
 
 class EpisodeCache:
