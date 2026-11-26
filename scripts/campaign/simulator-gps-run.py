@@ -13,6 +13,8 @@ from drone_nav.simulator_gps import DATA_CONTRACT, identity
 
 
 def check(config, paths):
+    if config.get('map_size', 96) not in (96, 224):
+        raise ValueError('Select a 96 or 224 pixel policy map')
     index_file = paths['gps_dataset'] / 'index.json'
     index = json.loads(index_file.read_bytes())
     if (digest(index_file) != config['index_sha256'] or index['sensor'] != identity()
@@ -34,7 +36,7 @@ def check(config, paths):
     for package in ('torch', 'numpy', 'timm', 'pybullet', 'gym_pybullet_drones'):
         if importlib.util.find_spec(package) is None:
             raise ValueError(f'Missing runtime dependency {package}')
-    print(json.dumps(dict(status='inputs_verified', episodes_and_frames=counts, index_sha256=config['index_sha256'])), flush=True)
+    print(json.dumps(dict(status='inputs_verified', map_size=config.get('map_size', 96), episodes_and_frames=counts, index_sha256=config['index_sha256'])), flush=True)
 
 
 def commands(config, paths, root):
@@ -43,7 +45,7 @@ def commands(config, paths, root):
     python = [sys.executable, '-u', '-m']
     train = python + ['drone_nav.real_slam_campaign_training', *common, '--output', str(run),
                       '--arm', 'combined', '--parent-sha256', config['parent_sha256'], '--dataset-contract', DATA_CONTRACT,
-                      '--async-evaluations', '--map-size', '96', '--epochs', '50', '--batch-size', '2',
+                      '--async-evaluations', '--map-size', str(config.get('map_size', 96)), '--epochs', '50', '--batch-size', '2',
                       '--chunk-size', '32', '--loader-workers', '0', '--episode-cache-gib', '0']
     for key in ('parent', 'gps_dataset', 'jitter_manifest', 'recovery_manifest'):
         train.extend(('--' + key.replace('_', '-'), str(paths[key])))
