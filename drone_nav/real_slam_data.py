@@ -8,6 +8,7 @@ import re
 import numpy as np
 import torch
 
+from . import simulator_gps
 from .levit_training import digest
 from .real_slam_model import MAP_SHAPE, policy_raster
 
@@ -50,6 +51,9 @@ def load_episode(record, *, map_size=224):
         raise ValueError(f'Unexpected dynamic mission target or unavailable telemetry: {path}')
     if maps.max() > 1 or any(np.any(frame) for frame, state in zip(maps, statuses) if state != 'tracked'):
         raise ValueError(f'Stale Stella raster: {path}')
+    if contract == simulator_gps.DATA_CONTRACT:
+        features = np.frombuffer(record['gps_features'], dtype=np.float32).reshape(n, 5)
+        states = simulator_gps.policy_state(states, features)
     if contract in (LIVE_GOAL_DATA_CONTRACT, GROUND_GOAL_DATA_CONTRACT):
         from .real_slam_live_goal_data import replay_goal_states, replay_ground_goal_states
 

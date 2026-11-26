@@ -5,6 +5,7 @@ import argparse
 from collections import Counter, deque
 from dataclasses import dataclass
 import fcntl
+import hashlib
 from functools import partial
 import json
 import math
@@ -17,10 +18,12 @@ import time
 import numpy as np
 import torch
 
+from . import simulator_gps
+from .prepare_gps_dataset import CORRECTION_MANIFESTS, bind_records
 from .levit_training import atomic_json, digest, swapouts
 from .real_slam_cache import EpisodeCache
 from .real_slam_data import DATA_CONTRACT, GOALHOLD_DATA_CONTRACT, signature
-from .real_slam_model import MODEL_CONTRACTS, RealSlamPolicy
+from .real_slam_model import MODEL_CONTRACTS, PARENT_SHA256, RealSlamPolicy, load_warmstart
 from .real_slam_training import SOURCE_FILES, batches, episode_critical_mask, labeled_episodes, prepare
 from .slam96_training import (balance_weights, checkpoint, finite_gradients, optimizer_for,
                               restore_checkpoint, set_epoch_lr, summarize, train_batch)
@@ -49,7 +52,7 @@ def verify_parent(model, saved, manifests, catalog, camera, stella, mapper):
     model.load_state_dict(state, strict=True)
 
 
-def extra_records(path, kind, routes, expected, guard):
+def extra_records(path, kind, routes, expected, guard, *, original_manifest_sha=None):
     from .catalog_collection import plan_record
     from .hold_collection import HOLD_CONFIG
     from .real_slam_corrections import SOURCE_FILES as collector_files, verify_correction_evidence
@@ -59,6 +62,12 @@ def extra_records(path, kind, routes, expected, guard):
     required = dict(expected, schema='catalog-stella-policy-correction-v1', split='train', kind=kind,
                     status='complete', goal_hold=HOLD_CONFIG, simulator_only=True,
                     source_sha256={name: digest(Path(__file__).with_name(name)) for name in collector_files})
+    if original_manifest_sha is not None:
+        if before != CORRECTION_MANIFESTS[kind] or before != original_manifest_sha:
+            raise ValueError('GPS conversion requires the pinned original correction manifest')
+        # The pinned manifest authenticates the original collector source and policy identity.
+        for key in ('source_sha256', 'parent_sha256', 'epoch', 'map_size'):
+            required[key] = manifest[key]
     if any(manifest.get(k) != v for k, v in required.items()) or not manifest.get('episodes'):
         raise ValueError(f'Incomplete or incompatible {kind} manifest')
     training = {route['id']: route for route in routes if route['split'] == 'train'}
@@ -74,7 +83,7 @@ def extra_records(path, kind, routes, expected, guard):
     for row in manifest['episodes']:
         guard()
         route = training.get(row['route_id'])
-        if (not route or row['parent_sha256'] != expected['parent_sha256'] or row['directory'] != route['id']
+        if (not route or row['parent_sha256'] != required['parent_sha256'] or row['directory'] != route['id']
                 or any(row.get(k) != v for k, v in plan_record(route).items())
                 or row.get('kind') != kind or row.get('physics_qualified') is not True
                 or type(row.get('n')) is not int or not 0 < row['n'] <= 3000
@@ -416,8 +425,10 @@ def run(args):
                 raise ValueError('Fresh run requires empty output or explicit pre-epoch restart')
             if prior_status.get('stage') in ('complete', 'smoke_complete'):
                 raise ValueError('Preserve completed run')
-        base = dict(arm=args.arm, map_size=args.map_size, model_contract=MODEL_CONTRACTS[args.map_size],
-                    trainer_contract=CONTRACT, dataset_contract=args.dataset_contract, parent_sha256=args.parent_sha256)
+        gps = args.dataset_contract == simulator_gps.DATA_CONTRACT
+        model_contract = (simulator_gps.MODEL_CONTRACTS if gps else MODEL_CONTRACTS)[args.map_size]
+        base = dict(arm=args.arm, map_size=args.map_size, model_contract=model_contract,
+                    trainer_contract='stella-sim-gps-expert-replay-v5' if gps else CONTRACT, dataset_contract=args.dataset_contract, parent_sha256=args.parent_sha256)
         if existing and any(prior_status.get(k) != v for k, v in base.items()):
             raise ValueError('Previous run differs from requested arm or parent')
         execution = {'evaluation_execution': 'asynchronous_checkpoint_jobs'} if args.async_evaluations else {}
@@ -480,10 +491,23 @@ def run(args):
                 raise ValueError('Invalid Stella camera width')
             camera = camera_metadata(width)
             mapper = LOSS_RECOVERY_CONFIG
+            if gps:
+                index_bytes = (args.gps_dataset/'index.json').read_bytes()
+                gps_index_hash = hashlib.sha256(index_bytes).hexdigest()
+                args.gps_index = json.loads(index_bytes)
+                if (args.gps_index['contract'] != simulator_gps.DATA_CONTRACT
+                        or args.gps_index['sensor'] != simulator_gps.identity()
+                        or args.gps_index['catalog_sha256'] != catalog_sha):
+                    raise ValueError('GPS data and runtime contract differ')
             records, manifests, probability, coverage = prepare(args, routes, catalog_sha, stella, camera, mapper, guard)
-            model = RealSlamPolicy(map_size=args.map_size)
+            model = RealSlamPolicy(map_size=args.map_size, gps_goal=True) if gps else RealSlamPolicy(map_size=args.map_size)
             saved_parent = torch.load(args.parent, map_location='cpu', weights_only=False)
-            verify_parent(model, saved_parent, manifests, catalog_sha, camera, stella, mapper)
+            if gps:
+                if args.parent_sha256 != PARENT_SHA256:
+                    raise ValueError('GPS warm start requires the pinned 60.25 checkpoint')
+                load_warmstart(model, saved_parent)
+            else:
+                verify_parent(model, saved_parent, manifests, catalog_sha, camera, stella, mapper)
             parent_epoch = saved_parent['epoch']
             del saved_parent
             sources = {'original': records['train']}
@@ -492,13 +516,18 @@ def run(args):
                             train_manifest_sha256=manifests['train'], epoch=parent_epoch, camera=camera, stella=stella, mapper_config=mapper)
             for kind in ARM_SOURCES[args.arm]:
                 sources[kind], extra_hashes[kind] = extra_records(
-                    getattr(args, f'{kind}_manifest'), kind, routes, expected, guard)
+                    getattr(args, f'{kind}_manifest'), kind, routes, expected, guard,
+                    **({'original_manifest_sha': args.gps_index['sources'][kind]['manifest_sha256']} if gps else {}))
+                if gps:
+                    bind_records(args.gps_dataset, args.gps_index, kind, sources[kind], extra_hashes[kind])
             all_records = [r for source in sources.values() for r in source] + records['validation']
             cache = EpisodeCache(all_records, map_size=args.map_size, budget_bytes=int(args.episode_cache_gib * 1024**3))
             module = Path(__file__).parent
             files = list(SOURCE_FILES) + [Path(__file__).name, 'repair_evaluation_metrics.py', 'repair_train_monitor.py',
                                           'real_slam_train_probe.py']
-            if args.dataset_contract == GOALHOLD_DATA_CONTRACT:
+            if gps:
+                files.extend(('simulator_gps.py', 'prepare_gps_dataset.py'))
+            if gps or args.dataset_contract == GOALHOLD_DATA_CONTRACT:
                 files.extend((*HOLD_SOURCE_FILES, 'real_slam_goalhold_data.py'))
             if args.async_evaluations:
                 files.append('real_slam_async_flights.py')
@@ -516,6 +545,9 @@ def run(args):
                             smoke_steps=args.smoke_steps)
             if args.async_evaluations:
                 identity.update(**execution, evaluation_job_schema=JOB_SCHEMA)
+            if gps:
+                identity.update(goal_sensor=simulator_gps.identity(), gps_index_sha256=gps_index_hash,
+                                parent_weight_transfer='60.25 weights; GPS state normalization; fresh optimizer')
             identity_path = root / 'identity.json'
             if identity_path.exists():
                 identity = compatible_run_identity(json.loads(identity_path.read_bytes()), identity)
@@ -642,9 +674,10 @@ def main(argv=None):
     p.add_argument('--async-evaluations', action='store_true',
                    help='Publish immutable Full60 and training-start jobs every five epochs for an independent worker')
     p.add_argument('--restart-before-first-epoch', action='store_true')
+    p.add_argument('--gps-dataset', type=Path)
     p.add_argument('--parent-sha256', required=True)
     p.add_argument('--arm', choices=ARM_SOURCES, required=True)
-    p.add_argument('--dataset-contract', choices=(DATA_CONTRACT, GOALHOLD_DATA_CONTRACT), default=GOALHOLD_DATA_CONTRACT)
+    p.add_argument('--dataset-contract', choices=(DATA_CONTRACT, GOALHOLD_DATA_CONTRACT, simulator_gps.DATA_CONTRACT), default=GOALHOLD_DATA_CONTRACT)
     p.add_argument('--map-size', type=int, choices=tuple(MODEL_CONTRACTS), default=96)
     p.add_argument('--epochs', type=int, choices=range(1, 51), default=50)
     p.add_argument('--seed', type=int, default=20261123)
@@ -657,6 +690,8 @@ def main(argv=None):
     p.add_argument('--smoke-barrier-dir', type=Path)
     p.add_argument('--wall-seconds', type=float)
     args = p.parse_args(argv)
+    if (args.gps_dataset is not None) != (args.dataset_contract == simulator_gps.DATA_CONTRACT):
+        p.error('Supply --gps-dataset with the simulator GPS contract')
     if (min(args.batch_size, args.chunk_size) <= 0 or not 0 <= args.initial_batch_epochs <= args.epochs
             or not math.isfinite(args.episode_cache_gib) or args.episode_cache_gib < 0
             or (args.smoke_barrier_dir is not None and args.smoke_steps is None)

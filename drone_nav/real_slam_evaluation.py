@@ -19,6 +19,7 @@ import torch
 from .attitude_collection import atomic_json
 from .catalog_collection import CatalogVelocityEnv, PolicyInertialState, camera_metadata, reviewed_geometry
 from .planner_sim import PlannerEnv
+from . import simulator_gps
 from .real_slam_model import MAP_SHAPE, RealSlamPolicy, estimator_identity, policy_raster
 from .recovery96_env import RecoveryEnv, recovery_scenario
 from .recovery96_evaluation import OUTCOME_POINTS, SCENARIOS, evaluation_plan
@@ -50,7 +51,7 @@ class Full60Env(CatalogVelocityEnv):
 
 
 
-def fly(case, act, *, env, slam_factory, guard, map_size=224, live_goal=False, ground_goal=False):
+def fly(case, act, *, env, slam_factory, guard, map_size=224, live_goal=False, ground_goal=False, gps_goal=False):
     obs = env.reset_case(case)
     inertial = PolicyInertialState(env)
     estimator = None
@@ -93,6 +94,9 @@ def fly(case, act, *, env, slam_factory, guard, map_size=224, live_goal=False, g
                 else:
                     state = estimator.update_state(stamp, state, vision)
                 goal_elapsed_ms = (time.perf_counter_ns() - goal_started) / 1e6
+            if gps_goal:
+                features = simulator_gps.gps_features(env.raw[:3], env.raw[9], env.raw[10:13], env.goal)
+                state = simulator_gps.policy_state(state, features)
             action = np.asarray(act(frame, state, policy_raster(vision.raster, map_size)), dtype=np.float32)
             if action.shape != (3,) or not np.isfinite(action).all() or np.any(np.abs(action) > 1.000001):
                 raise ValueError('Invalid autonomous action')
@@ -108,6 +112,10 @@ def fly(case, act, *, env, slam_factory, guard, map_size=224, live_goal=False, g
                                   timestamp=float(obs['timestamp']), world_position=position.tolist(),
                                   success=bool(info['success']), collision=bool(info['collision']),
                                   goal_hold_steps=info['goal_hold_steps'])))
+            if gps_goal:
+                trace[-1]['simulator_gps'] = dict(forward_left_up_m=state[:3].tolist(),
+                                                 horizontal_ground_speed_m_s=float(state[8]),
+                                                 distance_m=float(state[12]))
             if estimator is not None:
                 trace[-1]['goal_estimate'] = dict(
                     forward_left_up_m=state[:3].tolist(), valid=bool(state[8]), distance_m=float(state[12]),
@@ -147,7 +155,7 @@ def policy_flight(model, case, *, slam_factory, slam_size, guard):
     env = Full60Env(slam_size=slam_size, max_steps=1200 if case['scenario'] == 'baseline' else 400)
     try:
         return fly(case, act, env=env, slam_factory=slam_factory, guard=guard, map_size=model.map_size,
-                   live_goal=model.live_goal, ground_goal=model.ground_goal)
+                   live_goal=model.live_goal, ground_goal=model.ground_goal, gps_goal=model.gps_goal)
     finally:
         env.close()
 
@@ -156,13 +164,13 @@ _worker_policy = None
 _worker_settings = None
 
 
-def _initialize_worker(snapshot, device, slam_factory, slam_size, map_size, goal_identity, ground_goal):
+def _initialize_worker(snapshot, device, slam_factory, slam_size, map_size, goal_identity, ground_goal, gps_goal=False):
     global _worker_policy, _worker_settings
     torch.set_num_threads(1)
     torch.mps.set_per_process_memory_fraction(.20)
     if goal_identity is not None and estimator_identity(ground_goal) != goal_identity:
         raise ValueError('Full60 worker goal estimator differs from parent')
-    _worker_policy = RealSlamPolicy(map_size=map_size, live_goal=goal_identity is not None, ground_goal=ground_goal)
+    _worker_policy = RealSlamPolicy(map_size=map_size, live_goal=goal_identity is not None, ground_goal=ground_goal, gps_goal=gps_goal)
     _worker_policy.load_state_dict(torch.load(snapshot, map_location='cpu', weights_only=True), strict=True)
     _worker_policy.to(device).eval()
     _worker_settings = dict(slam_factory=slam_factory, slam_size=slam_size)
@@ -185,7 +193,7 @@ def _parallel_flights(model, cases, workers, slam_factory, slam_size, guard):
                                        initializer=_initialize_worker,
                                        initargs=(snapshot, device, slam_factory, slam_size, model.map_size,
                                                  estimator_identity(model.ground_goal) if model.live_goal else None,
-                                                 model.ground_goal))
+                                                 model.ground_goal, model.gps_goal))
         pending = set()
         try:
             for case in cases:
@@ -261,6 +269,7 @@ def _resume_flights(path, result, plan):
             'mapper_realtime_target_fps', 'outcome_points'))
             or any(key in previous and previous[key] != result[key] for key in ('engine_identity', 'slam_size'))
             or previous.get('goal_estimator') != result.get('goal_estimator')
+            or previous.get('goal_sensor') != result.get('goal_sensor')
             or previous.get('complete') is not False):
         raise ValueError('Interrupted Full60 artifact identity differs')
     cases = {case['episode_id']: case for case in plan}
@@ -299,6 +308,8 @@ def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, s
               'flights': [], 'complete': False, 'score': None,
               'score_definition': '0.7 baseline + 0.15 overshoot + 0.15 cross-track outcome index',
               'outcome_points': OUTCOME_POINTS}
+    if getattr(model, 'gps_goal', False):
+        result['goal_sensor'] = simulator_gps.identity()
     if getattr(model, 'live_goal', False):
         result['goal_estimator'] = estimator_identity(model.ground_goal)
     rows = {}

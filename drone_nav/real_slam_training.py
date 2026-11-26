@@ -13,6 +13,7 @@ import time
 import numpy as np
 import torch
 
+from . import simulator_gps
 from .levit_training import atomic_json, digest, swapouts
 from .real_slam_cache import EpisodeCache
 from .real_slam_data import (DATA_CONTRACT, GOALHOLD_DATA_CONTRACT, GROUND_GOAL_DATA_CONTRACT, LIVE_GOAL_DATA_CONTRACT,
@@ -42,12 +43,17 @@ SOURCE_FILES = (
 def prepare(args, routes, catalog_sha, stella, camera, mapper_config, guard):
     records, manifests, coverage = {}, {}, {}
     critical = total = 0
+    archive_contract = (GOALHOLD_DATA_CONTRACT if args.dataset_contract == simulator_gps.DATA_CONTRACT
+                        else args.dataset_contract)
     for split in ('train', 'validation', 'development'):
         manifest = args.data / split / 'manifest.json'
         manifests[split] = digest(manifest)
         split_records, measured = manifest_records(manifest, split, routes, catalog_sha, stella,
                                                     camera, mapper_config, guard,
-                                                    dataset_contract=args.dataset_contract)
+                                                    dataset_contract=archive_contract)
+        if args.dataset_contract == simulator_gps.DATA_CONTRACT:
+            from .prepare_gps_dataset import bind_records
+            bind_records(args.gps_dataset, args.gps_index, split, split_records, manifests[split])
         if split != 'development':
             records[split] = split_records
         lineage_changes = nonzero_maps = valid_goal_controls = 0
@@ -69,7 +75,7 @@ def prepare(args, routes, catalog_sha, stella, camera, mapper_config, guard):
                                blank_map_controls=measured['all']['controls'] - nonzero_maps)
         if args.dataset_contract in GOAL_DATA_CONTRACTS:
             coverage[split]['valid_goal_controls'] = valid_goal_controls
-        if args.dataset_contract in (GOALHOLD_DATA_CONTRACT, *GOAL_DATA_CONTRACTS):
+        if archive_contract in (GOALHOLD_DATA_CONTRACT, *GOAL_DATA_CONTRACTS):
             coverage[split]['disturbed_launch_flights'] = sum(r['disturbed_launch'] for r in split_records)
             coverage[split]['stationary_nonbaseline_flights'] = sum(
                 not r['disturbed_launch'] and r['scenario'] != 'baseline' for r in split_records)
