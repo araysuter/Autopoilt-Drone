@@ -12,6 +12,8 @@ from threading import Lock
 import numpy as np
 import torch
 
+from . import simulator_goal_velocity
+
 
 def episode_bytes(episode):
     return sum(v.nbytes if isinstance(v, np.ndarray) else v.numel() * v.element_size()
@@ -43,7 +45,8 @@ def _inputs(record):
 
 def _identity(record):
     return (_inputs(record), record.get('dataset_contract'), record.get('camera_pitch_deg'),
-            record.get('ground_camera_json'), record.get('_prepared_ground_goal_state'), record.get('gps_features'))
+            record.get('ground_camera_json'), record.get('_prepared_ground_goal_state'), record.get('gps_features'),
+            record.get('velocity_features'))
 
 
 class EpisodeCache:
@@ -67,7 +70,8 @@ class EpisodeCache:
             n = record['n']
             if type(n) is not int or n < 1:
                 raise ValueError('Invalid flight length')
-            estimate = n * (224 * 224 * 3 + 13 * 4 + 3 * 4) + (n * 3 * map_size * map_size + 7) // 8
+            width = 15 if record.get('dataset_contract') == simulator_goal_velocity.DATA_CONTRACT else 13
+            estimate = n * (224 * 224 * 3 + width * 4 + 3 * 4) + (n * 3 * map_size * map_size + 7) // 8
             if reserved + estimate <= budget_bytes:
                 self._admitted.add(key)
                 reserved += estimate
