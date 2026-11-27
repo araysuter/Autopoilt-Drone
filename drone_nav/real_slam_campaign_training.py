@@ -18,7 +18,7 @@ import time
 import numpy as np
 import torch
 
-from . import simulator_gps
+from . import simulator_goal_velocity, simulator_gps
 from .prepare_gps_dataset import CORRECTION_MANIFESTS, bind_records
 from .levit_training import atomic_json, digest, swapouts
 from .real_slam_cache import EpisodeCache
@@ -121,7 +121,7 @@ class Span:
     stop: int
 
 
-def epoch_plan(sources, arm, seed, batch_size, *, smoke_frames=None):
+def epoch_plan(sources, arm, seed, batch_size, *, smoke_frames=None, cap_correction_replay=False):
     """Match labeled frame counts and update counts, allowing only training-route replay."""
     total = sum(r['n'] for r in sources['original'])
     if smoke_frames is not None:
@@ -129,6 +129,12 @@ def epoch_plan(sources, arm, seed, batch_size, *, smoke_frames=None):
             raise ValueError('Smoke budget exceeds a training epoch')
         total = smoke_frames
     quotas = {kind: total // 4 for kind in ARM_SOURCES[arm]}
+    if cap_correction_replay:
+        # Allocate unused correction slots to independent demonstrations. Each correction
+        # suffix can contribute at most once, including spans split between batch lanes.
+        for kind, quota in quotas.items():
+            available = sum(row['n'] - row['takeover_step'] for row in sources[kind])
+            quotas[kind] = min(quota, available)
     quotas['original'] = total - sum(quotas.values())
     spans = []
     for name, quota in quotas.items():
@@ -426,9 +432,17 @@ def run(args):
             if prior_status.get('stage') in ('complete', 'smoke_complete'):
                 raise ValueError('Preserve completed run')
         gps = args.dataset_contract == simulator_gps.DATA_CONTRACT
-        model_contract = (simulator_gps.MODEL_CONTRACTS if gps else MODEL_CONTRACTS)[args.map_size]
-        base = dict(arm=args.arm, map_size=args.map_size, model_contract=model_contract,
-                    trainer_contract='stella-sim-gps-expert-replay-v5' if gps else CONTRACT, dataset_contract=args.dataset_contract, parent_sha256=args.parent_sha256)
+        if args.goal_velocity:
+            contracts = simulator_goal_velocity.MODEL_CONTRACTS
+            trainer_contract = 'stella-sim-gps-signed-velocity-v6'
+            observation_contract = simulator_goal_velocity.DATA_CONTRACT
+        else:
+            contracts = simulator_gps.MODEL_CONTRACTS if gps else MODEL_CONTRACTS
+            trainer_contract = 'stella-sim-gps-expert-replay-v5' if gps else CONTRACT
+            observation_contract = args.dataset_contract
+        base = dict(arm=args.arm, map_size=args.map_size, model_contract=contracts[args.map_size],
+                    trainer_contract=trainer_contract, dataset_contract=observation_contract,
+                    parent_sha256=args.parent_sha256)
         if existing and any(prior_status.get(k) != v for k, v in base.items()):
             raise ValueError('Previous run differs from requested arm or parent')
         execution = {'evaluation_execution': 'asynchronous_checkpoint_jobs'} if args.async_evaluations else {}
@@ -500,7 +514,10 @@ def run(args):
                         or args.gps_index['catalog_sha256'] != catalog_sha):
                     raise ValueError('GPS data and runtime contract differ')
             records, manifests, probability, coverage = prepare(args, routes, catalog_sha, stella, camera, mapper, guard)
-            model = RealSlamPolicy(map_size=args.map_size, gps_goal=True) if gps else RealSlamPolicy(map_size=args.map_size)
+            if gps:
+                model = RealSlamPolicy(map_size=args.map_size, gps_goal=True, goal_velocity=args.goal_velocity)
+            else:
+                model = RealSlamPolicy(map_size=args.map_size)
             saved_parent = torch.load(args.parent, map_location='cpu', weights_only=False)
             if gps:
                 if args.parent_sha256 != PARENT_SHA256:
@@ -520,6 +537,8 @@ def run(args):
                     **({'original_manifest_sha': args.gps_index['sources'][kind]['manifest_sha256']} if gps else {}))
                 if gps:
                     bind_records(args.gps_dataset, args.gps_index, kind, sources[kind], extra_hashes[kind])
+                    if args.goal_velocity:
+                        simulator_goal_velocity.bind_velocity_records(sources[kind])
             all_records = [r for source in sources.values() for r in source] + records['validation']
             cache = EpisodeCache(all_records, map_size=args.map_size, budget_bytes=int(args.episode_cache_gib * 1024**3))
             module = Path(__file__).parent
@@ -527,6 +546,8 @@ def run(args):
                                           'real_slam_train_probe.py']
             if gps:
                 files.extend(('simulator_gps.py', 'prepare_gps_dataset.py'))
+            if args.goal_velocity:
+                files.append('simulator_goal_velocity.py')
             if gps or args.dataset_contract == GOALHOLD_DATA_CONTRACT:
                 files.extend((*HOLD_SOURCE_FILES, 'real_slam_goalhold_data.py'))
             if args.async_evaluations:
@@ -543,11 +564,17 @@ def run(args):
                             supervised_frames_per_epoch=sum(r['n'] for r in records['train']),
                             source_recipe='one quarter of original frame budget per active additional source',
                             smoke_steps=args.smoke_steps)
+            if args.cap_correction_replay:
+                identity['source_recipe'] = 'one pass maximum per correction suffix; remaining budget uses original flights'
             if args.async_evaluations:
                 identity.update(**execution, evaluation_job_schema=JOB_SCHEMA)
             if gps:
                 identity.update(goal_sensor=simulator_gps.identity(), gps_index_sha256=gps_index_hash,
                                 parent_weight_transfer='60.25 weights; GPS state normalization; fresh optimizer')
+            if args.goal_velocity:
+                identity.update(goal_velocity_sensor=simulator_goal_velocity.identity(),
+                                base_dataset_contract=simulator_gps.DATA_CONTRACT,
+                                parent_weight_transfer='60.25 weights; two new velocity inputs start with zero influence')
             identity_path = root / 'identity.json'
             if identity_path.exists():
                 identity = compatible_run_identity(json.loads(identity_path.read_bytes()), identity)
@@ -601,7 +628,8 @@ def run(args):
                 batch_size = 2 if epoch <= args.initial_batch_epochs else args.batch_size
                 set_epoch_lr(optimizer, epoch)
                 smoke_frames = args.smoke_steps * batch_size * args.chunk_size if args.smoke_steps else None
-                lanes, quotas = epoch_plan(sources, args.arm, args.seed + epoch, batch_size, smoke_frames=smoke_frames)
+                lanes, quotas = epoch_plan(sources, args.arm, args.seed + epoch, batch_size, smoke_frames=smoke_frames,
+                                           cap_correction_replay=args.cap_correction_replay)
                 last_status = 0.
 
                 def progress(split, split_start, totals, budget):
@@ -674,6 +702,9 @@ def main(argv=None):
     p.add_argument('--async-evaluations', action='store_true',
                    help='Publish immutable Full60 and training-start jobs every five epochs for an independent worker')
     p.add_argument('--restart-before-first-epoch', action='store_true')
+    p.add_argument('--cap-correction-replay', action='store_true',
+                   help='Use each expert correction at most once per epoch and transfer spare slots to original routes')
+    p.add_argument('--goal-velocity', action='store_true', help='Append signed closing and lateral velocity to the GPS observation')
     p.add_argument('--gps-dataset', type=Path)
     p.add_argument('--parent-sha256', required=True)
     p.add_argument('--arm', choices=ARM_SOURCES, required=True)
@@ -690,6 +721,10 @@ def main(argv=None):
     p.add_argument('--smoke-barrier-dir', type=Path)
     p.add_argument('--wall-seconds', type=float)
     args = p.parse_args(argv)
+    if args.cap_correction_replay and (not ARM_SOURCES[args.arm] or args.dataset_contract != simulator_gps.DATA_CONTRACT):
+        p.error('Capped correction replay requires a simulator GPS run with correction data')
+    if args.goal_velocity and args.dataset_contract != simulator_gps.DATA_CONTRACT:
+        p.error('Signed goal velocity requires the simulator GPS archive')
     if (args.gps_dataset is not None) != (args.dataset_contract == simulator_gps.DATA_CONTRACT):
         p.error('Supply --gps-dataset with the simulator GPS contract')
     if (min(args.batch_size, args.chunk_size) <= 0 or not 0 <= args.initial_batch_epochs <= args.epochs

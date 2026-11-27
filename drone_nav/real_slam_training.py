@@ -54,6 +54,9 @@ def prepare(args, routes, catalog_sha, stella, camera, mapper_config, guard):
         if args.dataset_contract == simulator_gps.DATA_CONTRACT:
             from .prepare_gps_dataset import bind_records
             bind_records(args.gps_dataset, args.gps_index, split, split_records, manifests[split])
+            if getattr(args, 'goal_velocity', False):
+                from .simulator_goal_velocity import bind_velocity_records
+                bind_velocity_records(split_records)
         if split != 'development':
             records[split] = split_records
         lineage_changes = nonzero_maps = valid_goal_controls = 0

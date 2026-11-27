@@ -246,3 +246,16 @@ def test_resume_recovers_older_missing_job_and_rejects_corrupt_weights(tmp_path)
     with pytest.raises(ValueError, match='changed checkpoint'):
         reconcile()
     assert not first.exists()
+
+
+def test_capped_replay_reassigns_duplicate_controls_to_distinct_originals():
+    sources = dict(original=[dict(n=31, route_id='o1'), dict(n=33, route_id='o2')],
+                   jitter=[dict(n=5, takeover_step=0, route_id='j')],
+                   recovery=[dict(n=9, takeover_step=3, route_id='r')])
+    lanes, quotas = epoch_plan(sources, 'combined', 42, 3, cap_correction_replay=True)
+    assert quotas == dict(original=53, jitter=5, recovery=6)
+    frames = [(s.record['route_id'], i) for lane in lanes for s in lane for i in range(s.start, s.stop)]
+    assert len(frames) == len(set(frames)) == 64
+    assert {i for rid, i in frames if rid == 'r'} == set(range(3, 9))
+    assert {i for rid, i in frames if rid == 'j'} == set(range(5))
+    assert epoch_plan(sources, 'combined', 42, 3)[1] == dict(original=32, jitter=16, recovery=16)
