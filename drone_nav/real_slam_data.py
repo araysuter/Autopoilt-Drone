@@ -8,7 +8,7 @@ import re
 import numpy as np
 import torch
 
-from . import simulator_goal_velocity, simulator_gps
+from . import simulator_goal_history, simulator_goal_velocity, simulator_gps
 from .levit_training import digest
 from .real_slam_model import MAP_SHAPE, policy_raster
 
@@ -21,6 +21,11 @@ GROUND_GOAL_DATA_CONTRACT = 'catalog-stella-goalhold-ground-goal-v4'
 def load_episode(record, *, map_size=224):
     path = record['path']
     contract = record.get('dataset_contract')
+    from . import dense_stella
+
+    dense = contract in (dense_stella.DATA_CONTRACT, dense_stella.HISTORY_DATA_CONTRACT)
+    if dense != ('dense_maps_path' in record) or (dense and map_size != 96):
+        raise ValueError('Dense Stella map source or output size disagrees with episode contract')
     retained_ground_state = record.get('_prepared_ground_goal_state')
     if signature(path) != record['signature']:
         raise ValueError(f'Changed flight data: {path}')
@@ -51,12 +56,16 @@ def load_episode(record, *, map_size=224):
         raise ValueError(f'Unexpected dynamic mission target or unavailable telemetry: {path}')
     if maps.max() > 1 or any(np.any(frame) for frame, state in zip(maps, statuses) if state != 'tracked'):
         raise ValueError(f'Stale Stella raster: {path}')
-    if contract in (simulator_gps.DATA_CONTRACT, simulator_goal_velocity.DATA_CONTRACT):
+    if dense or contract in (simulator_gps.DATA_CONTRACT, simulator_goal_velocity.DATA_CONTRACT, simulator_goal_history.DATA_CONTRACT):
         features = np.frombuffer(record['gps_features'], dtype=np.float32).reshape(n, 5)
         states = simulator_gps.policy_state(states, features)
-        if contract == simulator_goal_velocity.DATA_CONTRACT:
+        if dense or contract in (simulator_goal_velocity.DATA_CONTRACT, simulator_goal_history.DATA_CONTRACT):
             velocity = np.frombuffer(record['velocity_features'], dtype=np.float32).reshape(n, 2)
             states = simulator_goal_velocity.append_state(states, velocity)
+        if contract in (simulator_goal_history.DATA_CONTRACT, dense_stella.HISTORY_DATA_CONTRACT):
+            history = simulator_goal_history.ExposureHistory()
+            rates = np.stack([history.update(t, gps) for t, gps in zip(timestamps, features)])
+            states = np.concatenate((states, rates), axis=1)
     if contract in (LIVE_GOAL_DATA_CONTRACT, GROUND_GOAL_DATA_CONTRACT):
         from .real_slam_live_goal_data import replay_goal_states, replay_ground_goal_states
 
@@ -76,8 +85,19 @@ def load_episode(record, *, map_size=224):
             raise ValueError(f'Invalid live goal replay features: {path}')
         if signature(qa_path) != record['qa_signature'] or signature(path) != record['signature']:
             raise ValueError(f'Changed flight inputs during goal replay: {path}')
+    if dense:
+        from .dense_stella_data import load_dense_maps
+        sidecar = record['dense_maps_path']
+        if signature(sidecar) != record['dense_maps_signature']:
+            raise ValueError('Dense Stella episode changed')
+        policy_maps = load_dense_maps(sidecar)
+        if (policy_maps.shape != (n, 3, 96, 96) or policy_maps.dtype != np.uint8
+                or np.any(policy_maps > 1) or signature(sidecar) != record['dense_maps_signature']):
+            raise ValueError('Invalid dense Stella map frames')
+    else:
+        policy_maps = policy_raster(maps, map_size)
     return {name: torch.from_numpy(value) for name, value in
-            (('images', frames), ('state', states), ('maps', policy_raster(maps, map_size)), ('actions', actions))}
+            (('images', frames), ('state', states), ('maps', policy_maps), ('actions', actions))}
 
 
 def retain_prepared_ground_goal_state(record, episode):

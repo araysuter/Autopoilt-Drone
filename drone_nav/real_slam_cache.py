@@ -12,7 +12,7 @@ from threading import Lock
 import numpy as np
 import torch
 
-from . import simulator_goal_velocity
+from . import dense_stella, simulator_goal_history, simulator_goal_velocity
 
 
 def episode_bytes(episode):
@@ -38,6 +38,10 @@ def _unpack(entry):
 def _inputs(record):
     from .real_slam_data import GROUND_GOAL_DATA_CONTRACT, LIVE_GOAL_DATA_CONTRACT
 
+    if 'dense_maps_path' in record:
+        if record.get('dataset_contract') not in (dense_stella.DATA_CONTRACT, dense_stella.HISTORY_DATA_CONTRACT):
+            raise ValueError('Dense maps require their dedicated episode contract')
+        return ((record['path'], record['signature']), (record['dense_maps_path'], record['dense_maps_signature']))
     if record.get('dataset_contract') in (LIVE_GOAL_DATA_CONTRACT, GROUND_GOAL_DATA_CONTRACT):
         return ((record['path'], record['signature']), (record['qa_path'], record['qa_signature']))
     return ((record['path'], record['signature']),)
@@ -70,7 +74,9 @@ class EpisodeCache:
             n = record['n']
             if type(n) is not int or n < 1:
                 raise ValueError('Invalid flight length')
-            width = 15 if record.get('dataset_contract') == simulator_goal_velocity.DATA_CONTRACT else 13
+            width = 15 if record.get('dataset_contract') in (simulator_goal_velocity.DATA_CONTRACT, dense_stella.DATA_CONTRACT) else 13
+            if record.get('dataset_contract') in (simulator_goal_history.DATA_CONTRACT, dense_stella.HISTORY_DATA_CONTRACT):
+                width = 19
             estimate = n * (224 * 224 * 3 + width * 4 + 3 * 4) + (n * 3 * map_size * map_size + 7) // 8
             if reserved + estimate <= budget_bytes:
                 self._admitted.add(key)

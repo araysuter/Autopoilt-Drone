@@ -57,12 +57,19 @@ def prepare(args, routes, catalog_sha, stella, camera, mapper_config, guard):
             if getattr(args, 'goal_velocity', False):
                 from .simulator_goal_velocity import bind_velocity_records
                 bind_velocity_records(split_records)
+                if getattr(args, 'goal_history', False):
+                    from .simulator_goal_history import bind_history_records
+                    bind_history_records(split_records)
+        dense = getattr(args, 'dense_maps', None) is not None
+        if dense:
+            from .dense_stella import bind_records as bind_dense
+            bind_dense(args.dense_maps, split, split_records, manifests[split])
         if split != 'development':
             records[split] = split_records
         lineage_changes = nonzero_maps = valid_goal_controls = 0
         for record in split_records:
             guard()
-            episode = load_episode(record)
+            episode = load_episode(record, map_size=96) if dense else load_episode(record)
             lineage_changes += verify_replay_qa(record)
             if split != 'development' and args.dataset_contract == GROUND_GOAL_DATA_CONTRACT:
                 retain_prepared_ground_goal_state(record, episode)

@@ -12,7 +12,8 @@ import torch
 
 from .attitude_collection import atomic_json, file_hash
 from .catalog_collection import launch_conditions, load_catalog, plan_record
-from .catalog_replay import LOSS_RECOVERY_CONFIG, make_replay_slam
+from .catalog_replay import LOSS_RECOVERY_CONFIG
+from . import dense_stella
 from .hold_collection import HoldEnv
 from .real_slam_evaluation import fly
 from .real_slam_model import policy_from_identity
@@ -101,7 +102,7 @@ def probe_flight(model, route, launch, *, slam_factory, slam_size, teacher_contr
     with ProbeEnv(route, slam_size=slam_size, max_steps=limit) as env:
         flight = fly(case, act, env=env, slam_factory=slam_factory, guard=guard, map_size=model.map_size,
                      live_goal=model.live_goal, ground_goal=model.ground_goal, gps_goal=model.gps_goal,
-                     goal_velocity=getattr(model, 'goal_velocity', False))
+                     goal_velocity=getattr(model, 'goal_velocity', False), goal_history=getattr(model, 'goal_history', False))
     positions = [s['post_action_privileged_diagnostic']['world_position'] for s in flight['trace']]
     distances = np.linalg.norm(np.asarray([position.tolist(), *positions]) - case['goal_world_xyz'], axis=1)
     flight.update(controls=len(positions), nearest_goal_m=float(distances.min()),
@@ -122,9 +123,10 @@ def run(args):
     manifest_sha = file_hash(args.train_manifest)
     manifest = json.loads(args.train_manifest.read_text())
     stella = dict(bridge_sha256=file_hash(args.bridge), vocabulary_sha256=file_hash(args.vocabulary))
+    mapper = dense_stella.verified_mapper(identity, getattr(args, 'dense_maps', None))
     if (manifest_sha != identity['manifests']['train'] or manifest['split'] != 'train'
             or manifest['camera'] != identity['camera'] or manifest['status'] != 'complete'
-            or identity['mapper_config'] != LOSS_RECOVERY_CONFIG or stella != identity['stella']
+            or manifest['mapper_config'] != LOSS_RECOVERY_CONFIG or identity['mapper_config'] != mapper or stella != identity['stella']
             or catalog_sha != identity['catalog_sha256'] or manifest['catalog_sha256'] != catalog_sha):
         raise ValueError('Probe inputs differ from the checkpoint training contract')
     # The probe may be installed as an overlay on the frozen package.
@@ -136,6 +138,10 @@ def run(args):
                  'visual_slam.py', 'velocity_control.py', 'velocity_model.py', 'planner_sim.py', 'scene_suite.py', 'scenes.py', 'sim.py'):
         if file_hash(runtime / name) != source_hashes[name]:
             raise ValueError(f'Frozen checkpoint source differs: {name}')
+    if getattr(args, 'dense_maps', None) is not None:
+        for name in dense_stella.SOURCE_FILES:
+            if file_hash(runtime / name) != source_hashes[name]:
+                raise ValueError(f'Dense mapper source differs: {name}')
     selected = choose_routes(routes, manifest, args.count, args.route_id)
     records = {r['route_id']: r for r in manifest['episodes']}
     model = policy_from_identity(identity)
@@ -149,6 +155,8 @@ def run(args):
                   route_ids=[r['id'] for r in selected], mapper_config=identity['mapper_config'],
                   engine_identity=stella, camera=identity['camera'], source_sha256=source_hashes,
                   probe_sha256=file_hash(__file__), flights=[], complete=False)
+    if model.goal_history:
+        result['goal_history_sensor'] = identity['goal_history_sensor']
     if model.goal_velocity:
         result.update(goal_sensor=identity['goal_sensor'], goal_velocity_sensor=identity['goal_velocity_sensor'])
     del saved
@@ -156,7 +164,7 @@ def run(args):
     with args.output.open('x'):
         pass
     atomic_json(args.output, result)
-    factory = partial(make_replay_slam, bridge=args.bridge, vocabulary=args.vocabulary,
+    factory = partial(dense_stella.make_profile_slam, bridge=args.bridge, vocabulary=args.vocabulary,
                       mapper_config=identity['mapper_config'])
     try:
         for original in selected:
@@ -179,6 +187,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ('checkpoint', 'catalog', 'train-manifest', 'bridge', 'vocabulary', 'output'):
         parser.add_argument('--' + arg, type=Path, required=True)
+    parser.add_argument('--dense-maps', type=Path)
     parser.add_argument('--checkpoint-sha256', required=True)
     parser.add_argument('--count', type=int, choices=range(1, 5), default=2)
     parser.add_argument('--route-id', action='append')

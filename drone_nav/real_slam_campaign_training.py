@@ -18,7 +18,7 @@ import time
 import numpy as np
 import torch
 
-from . import simulator_goal_velocity, simulator_gps
+from . import dense_stella, simulator_goal_history, simulator_goal_velocity, simulator_gps
 from .prepare_gps_dataset import CORRECTION_MANIFESTS, bind_records
 from .levit_training import atomic_json, digest, swapouts
 from .real_slam_cache import EpisodeCache
@@ -338,8 +338,10 @@ def publish_evaluation_job(root, latest, identity, args, nas):
     """Publish a fully formed immutable job for the completed local checkpoint."""
     from .real_slam_evaluation import REGISTRATION
 
+    from .real_slam_async_flights import evaluation_slot
+
     epoch = latest['epoch']
-    if type(epoch) is not int or epoch not in range(5, 51, 5):
+    if not evaluation_slot(epoch, identity.get('total_epochs', 50)):
         raise ValueError('Only registered fifth epochs can queue a Full60')
     path = root / f'epoch-{epoch:03d}.pt'
     receipt_path = path.with_suffix('.json')
@@ -360,6 +362,8 @@ def publish_evaluation_job(root, latest, identity, args, nas):
                vocabulary=str(args.vocabulary.resolve()), nas=str(nas) if nas else None,
                catalog_sha256=identity['catalog_sha256'], train_manifest_sha256=identity['manifests']['train'],
                camera=identity['camera'], stella=identity['stella'], mapper_config=identity['mapper_config'])
+    if getattr(args, 'dense_maps', None) is not None:
+        job['dense_maps_path'] = str(args.dense_maps.resolve())
     directory = root / 'evaluation-jobs'
     directory.mkdir(exist_ok=True)
     destination = directory / f'epoch-{epoch:03d}.json'
@@ -389,7 +393,7 @@ def reconcile_evaluation_jobs(root, through_epoch, base, identity, args, nas):
         job_path = root / 'evaluation-jobs' / f'epoch-{epoch:03d}.json'
         if not job_path.exists() and digest(checkpoint_path) != receipt['checkpoint_sha256']:
             raise ValueError(f'Cannot recover job for changed checkpoint at epoch {epoch}')
-        latest = dict(base, epoch=epoch, path=str(checkpoint_path), checkpoint_sha256=receipt['checkpoint_sha256'])
+        latest = dict(base, epoch=epoch, checkpoint_sha256=receipt['checkpoint_sha256'], path=str(checkpoint_path))
         publish_evaluation_job(root, latest, identity, args, nas)
 
 
@@ -432,7 +436,11 @@ def run(args):
             if prior_status.get('stage') in ('complete', 'smoke_complete'):
                 raise ValueError('Preserve completed run')
         gps = args.dataset_contract == simulator_gps.DATA_CONTRACT
-        if args.goal_velocity:
+        if args.goal_history:
+            contracts = simulator_goal_history.MODEL_CONTRACTS
+            trainer_contract = 'stella-sim-gps-goal-history-v7'
+            observation_contract = simulator_goal_history.DATA_CONTRACT
+        elif args.goal_velocity:
             contracts = simulator_goal_velocity.MODEL_CONTRACTS
             trainer_contract = 'stella-sim-gps-signed-velocity-v6'
             observation_contract = simulator_goal_velocity.DATA_CONTRACT
@@ -440,6 +448,13 @@ def run(args):
             contracts = simulator_gps.MODEL_CONTRACTS if gps else MODEL_CONTRACTS
             trainer_contract = 'stella-sim-gps-expert-replay-v5' if gps else CONTRACT
             observation_contract = args.dataset_contract
+        dense = getattr(args, 'dense_maps', None) is not None
+        if dense:
+            if not args.goal_velocity or args.map_size != 96:
+                raise ValueError('Dense maps require the signed goal velocity policy at 96 pixels')
+            contracts = {96: dense_stella.HISTORY_MODEL_CONTRACT if args.goal_history else dense_stella.MODEL_CONTRACT}
+            trainer_contract = dense_stella.HISTORY_TRAINER_CONTRACT if args.goal_history else dense_stella.TRAINER_CONTRACT
+            observation_contract = dense_stella.HISTORY_DATA_CONTRACT if args.goal_history else dense_stella.DATA_CONTRACT
         base = dict(arm=args.arm, map_size=args.map_size, model_contract=contracts[args.map_size],
                     trainer_contract=trainer_contract, dataset_contract=observation_contract,
                     parent_sha256=args.parent_sha256)
@@ -505,6 +520,12 @@ def run(args):
                 raise ValueError('Invalid Stella camera width')
             camera = camera_metadata(width)
             mapper = LOSS_RECOVERY_CONFIG
+            if dense:
+                from .dense_stella_data import read_identity
+                dense_receipt = read_identity(args.dense_maps)
+                if (dense_receipt['profile'] != dense_stella.DENSE_CONFIG or dense_receipt['stella'] != stella
+                        or dense_receipt['catalog_sha256'] != catalog_sha):
+                    raise ValueError('Dense bank camera mapper, engine or catalogue differs')
             if gps:
                 index_bytes = (args.gps_dataset/'index.json').read_bytes()
                 gps_index_hash = hashlib.sha256(index_bytes).hexdigest()
@@ -515,7 +536,7 @@ def run(args):
                     raise ValueError('GPS data and runtime contract differ')
             records, manifests, probability, coverage = prepare(args, routes, catalog_sha, stella, camera, mapper, guard)
             if gps:
-                model = RealSlamPolicy(map_size=args.map_size, gps_goal=True, goal_velocity=args.goal_velocity)
+                model = RealSlamPolicy(map_size=args.map_size, gps_goal=True, goal_velocity=args.goal_velocity, goal_history=args.goal_history, dense_maps=dense)
             else:
                 model = RealSlamPolicy(map_size=args.map_size)
             saved_parent = torch.load(args.parent, map_location='cpu', weights_only=False)
@@ -539,6 +560,14 @@ def run(args):
                     bind_records(args.gps_dataset, args.gps_index, kind, sources[kind], extra_hashes[kind])
                     if args.goal_velocity:
                         simulator_goal_velocity.bind_velocity_records(sources[kind])
+                    if args.goal_history:
+                        simulator_goal_history.bind_history_records(sources[kind])
+                if dense:
+                    dense_stella.bind_records(args.dense_maps, kind, sources[kind], extra_hashes[kind])
+            if dense:
+                mapper = dense_stella.DENSE_CONFIG
+                if read_identity(args.dense_maps) != dense_receipt:
+                    raise ValueError('Dense map receipts changed during dataset preparation')
             all_records = [r for source in sources.values() for r in source] + records['validation']
             cache = EpisodeCache(all_records, map_size=args.map_size, budget_bytes=int(args.episode_cache_gib * 1024**3))
             module = Path(__file__).parent
@@ -546,8 +575,12 @@ def run(args):
                                           'real_slam_train_probe.py']
             if gps:
                 files.extend(('simulator_gps.py', 'prepare_gps_dataset.py'))
+            if dense:
+                files.extend(dense_stella.SOURCE_FILES)
             if args.goal_velocity:
                 files.append('simulator_goal_velocity.py')
+            if args.goal_history:
+                files.append('simulator_goal_history.py')
             if gps or args.dataset_contract == GOALHOLD_DATA_CONTRACT:
                 files.extend((*HOLD_SOURCE_FILES, 'real_slam_goalhold_data.py'))
             if args.async_evaluations:
@@ -559,7 +592,7 @@ def run(args):
                             parent_weight_transfer='all model tensors; fresh AdamW and seeded RNG',
                             source_sha256={name: digest(module / name) for name in files},
                             batch_size=args.batch_size, initial_batch_epochs=args.initial_batch_epochs,
-                            chunk_size=args.chunk_size, total_epochs=50, evaluation_every=5,
+                            chunk_size=args.chunk_size, total_epochs=args.total_epochs, evaluation_every=5,
                             critical_probability=probability, critical_balance_basis='original training controls',
                             supervised_frames_per_epoch=sum(r['n'] for r in records['train']),
                             source_recipe='one quarter of original frame budget per active additional source',
@@ -575,6 +608,11 @@ def run(args):
                 identity.update(goal_velocity_sensor=simulator_goal_velocity.identity(),
                                 base_dataset_contract=simulator_gps.DATA_CONTRACT,
                                 parent_weight_transfer='60.25 weights; two new velocity inputs start with zero influence')
+            if dense:
+                identity['dense_maps'] = dense_receipt
+            if args.goal_history:
+                identity.update(goal_history_sensor=simulator_goal_history.identity(),
+                                parent_weight_transfer='60.25 weights; two velocity and four history inputs start with zero influence')
             identity_path = root / 'identity.json'
             if identity_path.exists():
                 identity = compatible_run_identity(json.loads(identity_path.read_bytes()), identity)
@@ -582,11 +620,20 @@ def run(args):
             mirror(identity_path)
             coverage.update({name: dict(episodes=len(rows), available_expert_frames=sum(
                 r['n'] - r['takeover_step'] for r in rows)) for name, rows in sources.items() if name != 'original'})
+            if dense:
+                # Historical per-scenario metrics describe the archived collector.
+                # Record tracking coverage for the maps actually supplied to this policy.
+                dense_index = json.loads((args.dense_maps / 'index.json').read_bytes())
+                coverage['policy_map_tracking'] = {
+                    kind: dict(episodes=len(rows), controls=sum(r['identity']['n'] for r in rows.values()),
+                               tracked_controls=sum(r['tracked'] for r in rows.values()),
+                               over_50ms_wall_clock=sum(r['completion_over_period'] for r in rows.values()))
+                    for kind, rows in dense_index['episodes'].items()}
             atomic_json(root / 'dataset-coverage.json', coverage)
             mirror(root / 'dataset-coverage.json')
             model.to('mps')
             optimizer = optimizer_for(model)
-            factory = partial(make_replay_slam, bridge=args.bridge, vocabulary=args.vocabulary, mapper_config=mapper)
+            factory = partial(dense_stella.make_profile_slam if dense else make_replay_slam, bridge=args.bridge, vocabulary=args.vocabulary, mapper_config=mapper)
 
             def evaluate_latest(latest):
                 if latest['epoch'] % 5 == 0:
@@ -626,7 +673,7 @@ def run(args):
             for epoch in range(epoch_done + 1, args.epochs + 1):
                 guard()
                 batch_size = 2 if epoch <= args.initial_batch_epochs else args.batch_size
-                set_epoch_lr(optimizer, epoch)
+                set_epoch_lr(optimizer, epoch, args.total_epochs)
                 smoke_frames = args.smoke_steps * batch_size * args.chunk_size if args.smoke_steps else None
                 lanes, quotas = epoch_plan(sources, args.arm, args.seed + epoch, batch_size, smoke_frames=smoke_frames,
                                            cap_correction_replay=args.cap_correction_replay)
@@ -687,7 +734,7 @@ def run(args):
                 print(json.dumps(receipt, allow_nan=False), flush=True)
                 evaluate_latest(latest)
             complete = 'weights_complete' if args.async_evaluations else 'complete'
-            status(complete if epoch_done == 50 else 'stage_complete')
+            status(complete if epoch_done == args.total_epochs else 'stage_complete')
         except BaseException as error:
             status('stopped', reason=f'{type(error).__name__}: {error}')
             raise
@@ -697,20 +744,23 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('data', 'catalog', 'output', 'parent', 'bridge', 'vocabulary'):
         p.add_argument(f'--{name}', type=Path, required=True)
-    for name in ('nas', 'resume', 'jitter-manifest', 'recovery-manifest'):
+    for name in ('nas', 'resume', 'jitter-manifest', 'recovery-manifest', 'dense-maps'):
         p.add_argument(f'--{name}', type=Path)
     p.add_argument('--async-evaluations', action='store_true',
                    help='Publish immutable Full60 and training-start jobs every five epochs for an independent worker')
     p.add_argument('--restart-before-first-epoch', action='store_true')
     p.add_argument('--cap-correction-replay', action='store_true',
                    help='Use each expert correction at most once per epoch and transfer spare slots to original routes')
+    p.add_argument('--goal-history', action='store_true', help='Append four causal five-control GPS differences')
     p.add_argument('--goal-velocity', action='store_true', help='Append signed closing and lateral velocity to the GPS observation')
     p.add_argument('--gps-dataset', type=Path)
     p.add_argument('--parent-sha256', required=True)
     p.add_argument('--arm', choices=ARM_SOURCES, required=True)
     p.add_argument('--dataset-contract', choices=(DATA_CONTRACT, GOALHOLD_DATA_CONTRACT, simulator_gps.DATA_CONTRACT), default=GOALHOLD_DATA_CONTRACT)
     p.add_argument('--map-size', type=int, choices=tuple(MODEL_CONTRACTS), default=96)
-    p.add_argument('--epochs', type=int, choices=range(1, 51), default=50)
+    p.add_argument('--epochs', type=int, choices=range(1, 151), default=50)
+    p.add_argument('--total-epochs', type=int, choices=(50, 150), default=50,
+                   help='Full learning-rate horizon, including when stopping at an earlier --epochs stage')
     p.add_argument('--seed', type=int, default=20261123)
     p.add_argument('--batch-size', type=int, default=2)
     p.add_argument('--chunk-size', type=int, default=32)
@@ -721,13 +771,17 @@ def main(argv=None):
     p.add_argument('--smoke-barrier-dir', type=Path)
     p.add_argument('--wall-seconds', type=float)
     args = p.parse_args(argv)
+    if args.dense_maps and (not args.goal_velocity or args.map_size != 96):
+        p.error('Dense maps require --goal-velocity and --map-size 96')
     if args.cap_correction_replay and (not ARM_SOURCES[args.arm] or args.dataset_contract != simulator_gps.DATA_CONTRACT):
         p.error('Capped correction replay requires a simulator GPS run with correction data')
+    if args.goal_history and not args.goal_velocity:
+        p.error('--goal-history requires --goal-velocity')
     if args.goal_velocity and args.dataset_contract != simulator_gps.DATA_CONTRACT:
         p.error('Signed goal velocity requires the simulator GPS archive')
     if (args.gps_dataset is not None) != (args.dataset_contract == simulator_gps.DATA_CONTRACT):
         p.error('Supply --gps-dataset with the simulator GPS contract')
-    if (min(args.batch_size, args.chunk_size) <= 0 or not 0 <= args.initial_batch_epochs <= args.epochs
+    if (args.epochs > args.total_epochs or min(args.batch_size, args.chunk_size) <= 0 or not 0 <= args.initial_batch_epochs <= args.epochs
             or not math.isfinite(args.episode_cache_gib) or args.episode_cache_gib < 0
             or (args.smoke_barrier_dir is not None and args.smoke_steps is None)
             or (args.smoke_steps is not None and (args.smoke_steps < 1 or args.resume))

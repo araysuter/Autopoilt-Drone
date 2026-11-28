@@ -1,5 +1,6 @@
 """Private read-only targeted learner view with independent training/eval progress."""
 import argparse
+from collections import Counter
 from functools import lru_cache
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -378,7 +379,7 @@ def _background_score(run, row, identity_sha, trust, map_size):
     return progress
 
 
-def _background_worker(record, scheduler):
+def _background_worker(record, scheduler, *, arms=_CAMPAIGN_ARMS, epochs=50):
     state = record.get('state')
     scheduler_state = _OLD.public_text(scheduler.get('evaluation_state'))
     if (scheduler_state in ('deferred', 'failed', 'interrupted')
@@ -386,10 +387,10 @@ def _background_worker(record, scheduler):
         state = scheduler_state
     worker = dict(state=state)
     completed, total = record.get('completed'), record.get('total')
-    if type(completed) is int and type(total) is int and 0 <= completed <= total <= 40:
+    if type(completed) is int and type(total) is int and 0 <= completed <= total <= len(arms) * (epochs // 5):
         worker.update(completed=completed, total=total)
     arm, epoch = record.get('arm'), record.get('epoch')
-    if arm in _CAMPAIGN_ARMS and type(epoch) is int and 5 <= epoch <= 50 and epoch % 5 == 0:
+    if arm in arms and type(epoch) is int and 5 <= epoch <= epochs and epoch % 5 == 0:
         worker.update(arm=arm, epoch=epoch)
     heartbeat = finite(record.get('updated_unix'))
     if state in ('waiting', 'running') and heartbeat is not None:
@@ -397,24 +398,147 @@ def _background_worker(record, scheduler):
     return worker
 
 
+def _unified_campaign_identity(config):
+    if (not _OLD._sha(config.get('index_sha256')) or not _OLD._sha(config.get('parent_sha256'))
+            or not isinstance(config.get('inputs'), dict)):
+        return {}
+    from drone_nav import dense_stella, simulator_goal_history, simulator_goal_velocity, simulator_gps
+
+    size = config.get('map_size', 96)
+    epochs = config.get('epochs', 50)
+    if type(size) is not int or size not in (96, 224) or type(epochs) is not int or epochs not in (50, 150):
+        return {}
+    if config.get('dense_stella'):
+        if size != 96 or not config.get('goal_velocity'):
+            return {}
+        if config.get('goal_history'):
+            contracts = (dense_stella.HISTORY_TRAINER_CONTRACT, dense_stella.HISTORY_DATA_CONTRACT,
+                         dense_stella.HISTORY_MODEL_CONTRACT)
+        else:
+            contracts = (dense_stella.TRAINER_CONTRACT, dense_stella.DATA_CONTRACT, dense_stella.MODEL_CONTRACT)
+    elif config.get('goal_history'):
+        if not config.get('goal_velocity'):
+            return {}
+        contracts = ('stella-sim-gps-goal-history-v7', simulator_goal_history.DATA_CONTRACT,
+                     simulator_goal_history.MODEL_CONTRACTS[size])
+    elif config.get('goal_velocity'):
+        contracts = ('stella-sim-gps-signed-velocity-v6', simulator_goal_velocity.DATA_CONTRACT,
+                     simulator_goal_velocity.MODEL_CONTRACTS[size])
+    else:
+        contracts = ('stella-sim-gps-expert-replay-v5', simulator_gps.DATA_CONTRACT, simulator_gps.MODEL_CONTRACTS[size])
+    return dict(zip(_CAMPAIGN_IDENTITY_KEYS, ('combined', *contracts, config['parent_sha256']), strict=True))
+
+
+def _file_revision(path):
+    stat = path.stat()
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=4)
+def _verified_warm_start(directory, catalog, train_manifest, parent_sha, model_contract, _revisions):
+    """Open each trace once per artifact revision and cache only the compact result."""
+    from drone_nav.dense_stella import DENSE_CONFIG
+    from drone_nav.recovery96_evaluation import OUTCOME_POINTS, SCENARIOS, evaluation_plan
+
+    receipt, receipt_sha = _read_hashed_json(directory / 'receipt.json')
+    report = read(directory / 'warmstart-full60.json')
+    expected = dict(stage='warm start', epoch=0, optimizer_steps=0,
+                    registration=_STELLA_REGISTRATION, split='development', simulator_only=True)
+    receipt_expected = dict(expected, schema='joint-warmstart-simulator-preflight-v1', partial=True,
+                            teacher_used=False, device='mps', parent_sha256=parent_sha,
+                            mapper_config=DENSE_CONFIG)
+    report_expected = dict(expected, partial=False, complete=True, measured_flights=60, unique_layouts=20,
+                           receipt_sha256=receipt_sha, outcome_points=OUTCOME_POINTS)
+    if (not receipt_sha or any(receipt.get(key) != value for key, value in receipt_expected.items())
+            or any(report.get(key) != value for key, value in report_expected.items())
+            or receipt['model']['model_contract'] != model_contract):
+        return None
+    source = PROJECT / 'drone_nav' / 'dense_warmstart_preflight.py'
+    routes, catalog_sha = _read_hashed_json(catalog)
+    manifest, manifest_sha = _read_hashed_json(train_manifest)
+    if (receipt['source_sha256'][source.name] != sha256(source.read_bytes()).hexdigest()
+            or receipt['catalog_sha256'] != catalog_sha
+            or receipt['train_manifest_sha256'] != manifest_sha
+            or receipt['engine_identity'] != manifest.get('stella') or receipt['camera'] != manifest.get('camera')):
+        return None
+    layouts = {(route['seed'], route['family']): route['id'] for route in routes['routes']
+               if route['split'] == 'development'}
+    plan = evaluation_plan('full')
+    if len(layouts) != 20 or len(set(layouts.values())) != 20:
+        return None
+    rows = report['flights']
+    if len(rows) != len(plan):
+        return None
+    for row, case in zip(rows, plan, strict=True):
+        flight, trace_sha = _read_hashed_json(directory / f"{case['episode_id']}.json")
+        route_id = layouts[case['seed'], case['family']]
+        status = flight.get('status')
+        trace = flight.get('trace')
+        if (not trace_sha or not isinstance(trace, list) or not trace or status not in OUTCOME_POINTS
+                or any(flight.get(key) != value for key, value in case.items())
+                or flight.get('epoch') != 0 or flight.get('receipt_sha256') != receipt_sha
+                or flight.get('route_id') != route_id):
+            return None
+        stop = trace[-1]['post_action_privileged_diagnostic']
+        if row != dict(route_id=route_id, episode_id=case['episode_id'], scenario=case['scenario'],
+                       status=status, duration_s=stop['timestamp'], controls=len(trace), sha256=trace_sha):
+            return None
+    counts = dict(Counter(row['status'] for row in rows))
+    indices = {scenario: sum(OUTCOME_POINTS[row['status']] for row in rows
+                             if row['scenario'] == scenario) / 20 for scenario in SCENARIOS}
+    baseline, overshoot, cross_track = SCENARIOS
+    score = .7 * indices[baseline] + .15 * indices[overshoot] + .15 * indices[cross_track]
+    if (report.get('counts') != counts or report.get('scenario_indices') != indices
+            or report.get('score') != score or report.get('score_percent') != 100 * score):
+        return None
+    return dict(state='complete', flights=60, total=60, index=100 * score,
+                baseline_goals=sum(row['scenario'] == baseline and row['status'] == 'success' for row in rows),
+                goals=counts.get('success', 0))
+
+
+def _warm_start_progress(directory, launch, model_contract):
+    from drone_nav.recovery96_evaluation import evaluation_plan
+
+    flights = [directory / f"{case['episode_id']}.json" for case in evaluation_plan('full')]
+    report = directory / 'warmstart-full60.json'
+    if not report.is_file():
+        return dict(state='pending', flights=sum(path.is_file() for path in flights), total=60)
+    try:
+        catalog = Path(launch['inputs']['catalog'])
+        manifest = Path(launch['inputs']['data']) / 'train' / 'manifest.json'
+        revisions = tuple(_file_revision(path) for path in
+                          (report, directory / 'receipt.json', catalog, manifest, *flights))
+        verified = _verified_warm_start(directory, catalog, manifest, launch['parent_sha256'], model_contract, revisions)
+        if verified is not None:
+            return verified
+    except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError):
+        pass
+    return dict(state='unverified', total=60)
+
+
 def campaign_snapshot(root):
     root = Path(root)
     scheduler = read(root / 'status.json')
     if scheduler.get('schema') != _CAMPAIGN_STATUS_SCHEMA:
         scheduler = {}
+    launch = read(root / 'launch.json') if not scheduler else {}
+    unified_identity = _unified_campaign_identity(launch)
+    arm_names = ('combined',) if unified_identity else _CAMPAIGN_ARMS
     worker = read(root / 'async-flights.json')
     if worker.get('schema') != _ASYNC_WORKER_SCHEMA:
         worker = {}
-    async_scoring = scheduler.get('async_evaluations') is True or bool(worker)
+    async_scoring = bool(unified_identity or worker) or scheduler.get('async_evaluations') is True
     registered_arms = scheduler.get('arms')
     if not isinstance(registered_arms, dict):
         registered_arms = {}
     epochs = scheduler.get('epochs')
     if type(epochs) is not int or not 5 <= epochs <= 50:
         epochs = 50
+    if unified_identity:
+        epochs = launch.get('epochs', 50)
     updated = finite(scheduler.get('updated_unix'))
     arms = []
-    for name in _CAMPAIGN_ARMS:
+    for name in arm_names:
         directory = root / 'runs' / name
         identity, identity_sha = _read_hashed_json(directory / 'identity.json')
         trust = {key: identity.get(key) for key in _CAMPAIGN_IDENTITY_KEYS}
@@ -427,6 +551,12 @@ def campaign_snapshot(root):
         registration = registered_arms.get(name)
         queue_state = _OLD.public_text(registration.get('status')) if isinstance(registration, dict) else None
         status = read(directory / 'status.json')
+        if unified_identity:
+            identity_matches = (trust == unified_identity and map_size == launch.get('map_size', 96)
+                                and identity.get('total_epochs') == epochs
+                                and identity.get('gps_index_sha256') == launch['index_sha256'])
+            queue_state = _OLD.public_text(status.get('stage'))
+            updated = finite(status.get('updated'))
         public_status = _OLD.public_status(status)
         for key in ('frames', 'samples_per_second'):
             value = finite(status.get(key))
@@ -445,24 +575,42 @@ def campaign_snapshot(root):
                                   if identity_matches else dict(state='pending'))
         arms.append(dict(name=name, queue_state=queue_state, status=public_status, evaluations=evaluations))
     concurrency = scheduler.get('concurrency')
+    if unified_identity:
+        concurrency = 1
     result = dict(state=_OLD.public_text(scheduler.get('state')), epochs=epochs,
                   concurrency=concurrency if type(concurrency) is int and 1 <= concurrency <= 4 else None,
                   age_seconds=max(0, time.time() - updated) if updated is not None else None, arms=arms)
+    if unified_identity and launch.get('dense_stella'):
+        bank = root / 'dense-maps'
+        progress = read(bank / 'progress.json')
+        completed, total = progress.get('completed'), progress.get('total')
+        preparation = dict(index_present=(bank / 'index.json').is_file(),
+                           originals_index_present=(bank / 'originals-index.json').is_file())
+        if type(completed) is int and type(total) is int and 0 <= completed <= total:
+            preparation.update(completed=completed, total=total)
+        result['map_preparation'] = preparation
+        if launch.get('goal_history'):
+            result['warm_start'] = _warm_start_progress(root / 'warmstart-preflight', launch,
+                                                        unified_identity['model_contract'])
     if async_scoring:
-        result['training_state'] = _OLD.public_text(scheduler.get('training_state'))
-        result['worker'] = _background_worker(worker, scheduler)
+        result['training_state'] = (arms[0]['queue_state'] if unified_identity
+                                    else _OLD.public_text(scheduler.get('training_state')))
+        result['worker'] = (_background_worker(worker, scheduler, arms=arm_names, epochs=epochs)
+                            if unified_identity else _background_worker(worker, scheduler))
     return result
 
 
 CAMPAIGN_SECTION = '''<section>
 <h2>Stella recovery training campaign</h2>
 <p id="campaign-status">Connecting…</p>
+<p id="campaign-maps" hidden></p>
+<p id="campaign-warm-start" hidden></p>
 <p id="campaign-worker" hidden></p>
 <div class="cards" id="campaign-arms"></div>
 <h3>Full60 learned-policy simulator flights</h3>
 <p class="muted">Every five epochs. Full60 uses development routes. Seen starts use two fixed training routes. Unsafe outcomes are collisions and exits.</p>
 <div class="scroll"><table>
-<thead><tr><th scope="col">Epoch</th><th scope="col">Control</th><th scope="col">Jitter</th><th scope="col">Recovery</th><th scope="col">Combined</th></tr></thead>
+<thead><tr id="campaign-columns"></tr></thead>
 <tbody id="campaign-results"></tbody>
 </table></div></section><hr>'''
 
@@ -473,7 +621,7 @@ const scoringPhaseNames = {full60: 'Full60', training_starts: 'seen starts'};
 
 function campaignProgress(arm, epochs) {
     const status = arm.status;
-    const parts = [arm.queue_state?.replaceAll('_', ' ') || 'Waiting for scheduler'];
+    const parts = [arm.queue_state?.replaceAll('_', ' ') || 'Waiting for training'];
     if (status.stage && status.stage !== arm.queue_state) parts.push(status.stage.replaceAll('_', ' '));
     if (Number.isInteger(status.epoch)) parts.push('Epoch ' + status.epoch + '/' + epochs);
     if (Number.isInteger(status.last_complete_epoch)) parts.push('Saved ' + status.last_complete_epoch + '/' + epochs);
@@ -549,8 +697,32 @@ async function refreshCampaign() {
         const progress = [data.worker ? 'Training ' + (data.training_state?.replaceAll('_', ' ') || 'waiting')
             : data.state || 'Waiting for scheduler'];
         if (data.concurrency !== null) progress.push((data.worker ? 'Learner concurrency ' : 'Concurrency ') + data.concurrency);
-        if (data.age_seconds !== null) progress.push('Scheduler updated ' + Math.round(data.age_seconds) + 's ago');
+        if (data.age_seconds !== null) progress.push('Updated ' + Math.round(data.age_seconds) + 's ago');
         el('campaign-status').textContent = progress.join(' · ');
+        const maps = data.map_preparation;
+        const mapDetails = el('campaign-maps');
+        mapDetails.hidden = !maps;
+        if (maps) {
+            const parts = ['Dense Stella maps'];
+            if (Number.isInteger(maps.completed)) parts.push(maps.completed + '/' + maps.total + ' recordings');
+            if (maps.index_present) parts.push('final index saved');
+            else if (maps.originals_index_present) parts.push('original routes indexed · final index pending');
+            else parts.push('waiting for final index');
+            mapDetails.textContent = parts.join(' · ');
+        }
+        const warmStart = data.warm_start;
+        const warmStartDetails = el('campaign-warm-start');
+        warmStartDetails.hidden = !warmStart;
+        if (warmStart) {
+            const parts = ['Epoch 0 warm start'];
+            if (warmStart.state === 'complete') {
+                parts.push(warmStart.index.toFixed(2) + '% Full60 index',
+                    warmStart.baseline_goals + '/20 baseline holds', warmStart.goals + '/60 total holds');
+            } else if (warmStart.state === 'pending') {
+                parts.push(warmStart.flights + '/60 simulator flights recorded');
+            } else parts.push('Full60 result unverified');
+            warmStartDetails.textContent = parts.join(' · ');
+        }
         campaignWorkerProgress(data);
         const cards = data.arms.map(arm => {
             const card = document.createElement('div');
@@ -570,6 +742,13 @@ async function refreshCampaign() {
             row.append(epoch, ...data.arms.map(arm => campaignEvaluationCell(arm.evaluations[index])));
             return row;
         });
+        const columns = ['Epoch', ...data.arms.map(arm => campaignArmNames[arm.name])].map(label => {
+            const column = document.createElement('th');
+            column.scope = 'col';
+            column.textContent = label;
+            return column;
+        });
+        el('campaign-columns').replaceChildren(...columns);
         el('campaign-arms').replaceChildren(...cards);
         el('campaign-results').replaceChildren(...evaluations);
     } catch (error) {
@@ -601,7 +780,7 @@ async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--comparison-root',type=Path);parser.add_argument('--goalhold-root',type=Path);parser.add_argument('--host',default='127.0.0.1');parser.add_argument('--port',type=int,default=8765)
-    parser.add_argument('--campaign-root', type=Path, help='Read-only four-arm campaign directory')
+    parser.add_argument('--campaign-root', type=Path, help='Read-only training campaign or unified simulator GPS directory')
     args=parser.parse_args();validate_host(args.host)
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):

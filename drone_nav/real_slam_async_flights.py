@@ -66,21 +66,26 @@ def paths(run, epoch):
     return directory / f'epoch-{epoch:03d}.json', directory / f'status-{epoch:03d}.json'
 
 
+def evaluation_slot(epoch, total_epochs):
+    return (type(epoch) is int and total_epochs in (50, 150)
+            and 5 <= epoch <= total_epochs and epoch % 5 == 0)
+
+
 def registered_job(run, epoch):
     job_path, _ = paths(run, epoch)
     job = read(job_path)
     checkpoint = run / f'epoch-{epoch:03d}.pt'
     identity_path = run / 'identity.json'
     receipt_path = checkpoint.with_suffix('.json')
+    identity = read(identity_path)
     if (run.name not in ARMS or run.resolve() != run or type(epoch) is not int
-            or epoch not in range(5, 51, 5) or checkpoint.resolve() != checkpoint):
+            or not evaluation_slot(epoch, identity.get('total_epochs')) or checkpoint.resolve() != checkpoint):
         raise ValueError('Invalid campaign run or checkpoint slot')
     check(job, dict(schema=JOB_SCHEMA, registration=REGISTRATION, epoch=epoch, arm=run.name,
                     path=str(checkpoint), run_root=str(run), identity_sha256=sha256(identity_path),
                     receipt_sha256=sha256(receipt_path)), job_path)
-    identity = read(identity_path)
     check(identity, dict(evaluation_job_schema=JOB_SCHEMA, evaluation_execution='asynchronous_checkpoint_jobs',
-                         evaluation_every=5, total_epochs=50), identity_path)
+                         evaluation_every=5), identity_path)
     receipt = read(receipt_path)
     base = {key: identity[key] for key in BASE_FIELDS}
     check(job, {**base, 'checkpoint_sha256': receipt['checkpoint_sha256'],
@@ -160,17 +165,21 @@ def load_policy(path, checksum, epoch, registered=None):
 
 def simulator_inputs(args, identity):
     from .catalog_collection import camera_metadata, load_catalog
-    from .catalog_replay import LOSS_RECOVERY_CONFIG, make_replay_slam
+    from .catalog_replay import LOSS_RECOVERY_CONFIG
+    from .dense_stella import make_profile_slam, verified_mapper
 
     catalog_sha, routes = load_catalog(args.catalog)
     train_manifest = args.data / 'train' / 'manifest.json'
     camera = camera_metadata(read(train_manifest)['camera']['width'])
     engines = dict(bridge_sha256=sha256(args.bridge), vocabulary_sha256=sha256(args.vocabulary))
-    check(identity, dict(catalog_sha256=catalog_sha, stella=engines, mapper_config=LOSS_RECOVERY_CONFIG,
+    mapper = verified_mapper(identity, getattr(args, 'dense_maps', None))
+    if read(train_manifest)['mapper_config'] != LOSS_RECOVERY_CONFIG:
+        raise ValueError('Historical archive mapper differs')
+    check(identity, dict(catalog_sha256=catalog_sha, stella=engines, mapper_config=mapper,
                          camera=camera), 'registered simulator inputs')
     if sha256(train_manifest) != identity['manifests']['train']:
         raise ValueError('Training monitor manifest changed')
-    factory = partial(make_replay_slam, bridge=args.bridge, vocabulary=args.vocabulary, mapper_config=LOSS_RECOVERY_CONFIG)
+    factory = partial(make_profile_slam, bridge=args.bridge, vocabulary=args.vocabulary, mapper_config=mapper)
     return routes, factory
 
 
@@ -183,6 +192,9 @@ def run_flights(args, run, job, identity, stage, guard):
     from .velocity_training import mirror_file
 
     check(job, {key: str(getattr(args, key)) for key in ('catalog', 'data', 'bridge', 'vocabulary')}, 'worker input paths')
+    dense_root = getattr(args, 'dense_maps', None)
+    if job.get('dense_maps_path') != (str(dense_root.resolve()) if dense_root else None):
+        raise ValueError('Worker dense map input path differs from registration')
     sources = identity['source_sha256']
     module = Path(__file__).parent
     if sources.get(Path(__file__).name) != sha256(Path(__file__)):
@@ -217,7 +229,7 @@ def run_flights(args, run, job, identity, stage, guard):
                    factory=factory, guard=guard, mirror=mirror, verify_result=verify_result)
     stage('training_starts')
     monitor_args = SimpleNamespace(data=args.data, catalog=args.catalog, bridge=args.bridge, vocabulary=args.vocabulary,
-                                   output=run)
+                                   output=run, dense_maps=dense_root)
     evaluate_training_starts(model, args=monitor_args, epoch=epoch, checkpoint_sha256=checksum, guard=guard)
     monitor_path = run / f'train-flights-{epoch:03d}.json'
     mirror(monitor_path)
@@ -389,10 +401,11 @@ def main(argv=None):
     for name in ('root', 'data', 'catalog', 'bridge', 'vocabulary'):
         p.add_argument('--' + name, type=Path, required=True)
     p.add_argument('--arms', nargs='+', choices=ARMS, default=ARMS)
-    p.add_argument('--through-epoch', type=int, choices=range(1, 51), default=50)
+    p.add_argument('--through-epoch', type=int, choices=range(1, 151), default=50)
     p.add_argument('--coordinator-pid', type=int)
     for name in ('profile-parent', 'profile-output', 'profile-barrier-dir'):
         p.add_argument('--' + name, type=Path)
+    p.add_argument('--dense-maps', type=Path)
     p.add_argument('--profile-parent-sha256')
     args = p.parse_args(argv)
     for name, value in vars(args).items():
