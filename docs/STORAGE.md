@@ -1,6 +1,12 @@
 # Storage layout
 
-## Current workflow
+## Restore the current simulator experiment
+
+Restore the staged dataset using the versioned restore script in the private dataset repository. It checks the hashes of the approved recordings, correction flights, GPS observations, dense maps and selected parent checkpoint. The private model repository holds the checkpoint and its route evidence. A new dataset or model version requires a separate publication. [Dataset restore instructions](https://huggingface.co/datasets/araysuter/Drone-Approved363-VisualSLAM/blob/f8e3a8ce64524b0f2321df0c39d5313c84d6dfc7/datasets/unified150-dense19-v1/README.md) · [Model revision](https://huggingface.co/araysuter/Drone-Recovery96-LeViT256/tree/6c78aa9c486c9056ce2684d5b69e07c083c86796)
+
+The simulator code and launcher live in GitHub. The dataset version pins the matching source commit. The Studio keeps the active run directory, including intermediate checkpoints and flight traces. Verify NAS coverage per version using the corresponding archive receipt.
+
+## Earlier baseline storage workflow
 
 | Location | Purpose |
 | --- | --- |

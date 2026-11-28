@@ -1,5 +1,9 @@
 # Mac Studio operation
 
+For the current 150-epoch simulator experiment, follow the [unified launcher and preflight instructions](SIMULATOR_GPS_RUN.md#unified-150-epoch-simulator-run).
+
+## Original baseline operation
+
 Run these commands in the Studio checkout (normally `~/ai/drone-model`). The scripts also work from another working directory when invoked with their full path. They preserve the existing `drone-model` tmux session and use separate `drone-training` and `drone-dashboard` sessions.
 
 ```bash

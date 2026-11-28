@@ -1,8 +1,21 @@
 # Autopoilt Drone
 
-Simulator-first visual waypoint navigation, developed and trained on the Mac Studio. Code lives in this private GitHub repository; checkpoints and datasets stay on Studio/NAS storage. The browser dashboard reads training results over Tailscale.
+This repository contains the simulator, data collection and replay tools, policy training, autonomous flight evaluation, dashboards, tests and experiment runbooks for visual drone navigation.
 
-## What works today
+## Current simulator experiment
+
+The staged 150-epoch experiment uses 224 × 224 camera images, three 96 × 96 Stella map channels and 19 telemetry values per control step. The policy starts from the Recovery96 checkpoint that scored 60.25 with its historical inputs. Before training with the new inputs, that checkpoint scored 2.90 across 60 development flights. Each fifth training epoch queues another closed-loop evaluation. The supported learner and flight worker currently run on macOS with PyTorch MPS. [Unified run and preflight instructions](docs/SIMULATOR_GPS_RUN.md#unified-150-epoch-simulator-run)
+
+| Location | Contents |
+| --- | --- |
+| `drone_nav/` | Simulator environments, teacher data, SLAM observations, policies, training and flight scoring |
+| `native/` | Stella bridge, goal estimator and OpenVINS replay sources |
+| `scripts/`, `dashboard/` | Campaign launchers, data and model publication tools, and dashboard code |
+| `tests/`, `docs/` | Regression tests, runbooks and dated experiment records |
+| Private Hugging Face dataset | Approved recordings, correction flights, GPS features, rebuilt maps and restore manifest. [Pinned dataset snapshot](https://huggingface.co/datasets/araysuter/Drone-Approved363-VisualSLAM/blob/f8e3a8ce64524b0f2321df0c39d5313c84d6dfc7/datasets/unified150-dense19-v1/README.md) |
+| Private Hugging Face model | Selected parent weights, model card, evaluation evidence and route plot. [Pinned model revision](https://huggingface.co/araysuter/Drone-Recovery96-LeViT256/tree/6c78aa9c486c9056ce2684d5b69e07c083c86796) |
+
+## Earlier CNN and MobileNet experiments
 
 | Component | Current implementation |
 | --- | --- |
@@ -16,9 +29,9 @@ Simulator-first visual waypoint navigation, developed and trained on the Mac Stu
 
 The small wall baseline is preserved. A separate **4,949,817-parameter MobileNetV3-Large waypoint planner** now supports 224×224 RGB, 13 telemetry values, 10 Hz planning, 80 Hz mathematical tracking and 240 Hz physics/PID. Its trainer, physical demonstrations and held-out evaluator are implemented. Successful expert rollouts and low imitation loss do not establish learned outdoor navigation; inspect learned-policy evaluation separately. Fisheye experiments remain future work.
 
-See [MobileNet planner operations](docs/MOBILENET.md) for the new dataset, training and checkpoint contract.
+See [MobileNet planner operations](docs/MOBILENET.md) for the MobileNet dataset, training and checkpoint contract.
 
-## Run on the Mac Studio
+## Run the original CNN baseline on the Mac Studio
 
 Download dependencies, pretrained weights and datasets directly on the Studio. Do not use a laptop as a download relay. Clone this private repository there after configuring GitHub access:
 
@@ -58,7 +71,7 @@ This launcher trains the small CNN. Use the separate MobileNet commands linked a
 
 For optional videos install `requirements-video.txt` on the Studio and use an `.mp4` output. [Scene documentation](docs/SIMULATION.md) explains geometry, clearance, reproducibility and physical expert evaluation. Geometric PNG/MP4 previews are distinct from actual physical rollouts. The simulator is not Unreal Engine or browser JavaScript. HTML/JavaScript displays metrics; PyBullet runs the simulation on the Studio.
 
-## Storage and backups
+## Earlier baseline storage and backups
 
 - GitHub: source, tests, configuration and runbooks.
 - Studio: active data/checkpoints/metrics under `runs/<run-id>`.

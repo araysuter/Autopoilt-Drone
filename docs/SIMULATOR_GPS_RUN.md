@@ -1,5 +1,9 @@
 # Simulator GPS goal experiment
 
+For the current experiment, use the [unified 150-epoch recipe](#unified-150-epoch-simulator-run) and the [pinned dataset restore instructions](https://huggingface.co/datasets/araysuter/Drone-Approved363-VisualSLAM/blob/f8e3a8ce64524b0f2321df0c39d5313c84d6dfc7/datasets/unified150-dense19-v1/README.md).
+
+## Earlier GPS experiments
+
 At each 20 Hz exposure, the simulator supplies an ideal local position, heading and ground velocity. The target and vehicle share the same Cartesian frame. The observation contains remaining forward, left and up distances in current heading axes, horizontal ground speed and 3D range. The scale divisors are 4 m, 4 m, 2 m, 1 m/s and 4 m respectively. RGB, the three Stella raster channels, body specific force, roll, pitch and angular rates supply the remaining context. After passing the target the signed vector reverses. The simulator supplies heading independently of GPS.
 
 Build the versioned observation files with `python -m drone_nav.prepare_gps_dataset --data COLLECTION --catalog CATALOG --corrections REPAIR_ROOT --output FRESH_DIRECTORY`. This streams original archive hashes and reads the pose at the camera exposure before the action. The output references the original RGB, maps, controls and splits by hash. The perturbation and intervention recordings use training layouts. The intervention prefix supplies recurrent history and receives zero imitation loss until expert takeover.
