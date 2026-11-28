@@ -128,14 +128,14 @@ def optimizer_for(model):
 
 
 def lr_factor(epoch, total_epochs=50):
-    if total_epochs != 50 or not 1 <= epoch <= total_epochs:
-        raise ValueError('Fixed 50 epoch schedule required')
+    if total_epochs not in (50, 150) or type(epoch) is not int or not 1 <= epoch <= total_epochs:
+        raise ValueError('Epoch outside the registered 50- or 150-epoch schedule')
     if epoch <= 2: return epoch/2
     return .1+.9*(1+math.cos(math.pi*(epoch-2)/(total_epochs-2)))/2
 
 
-def set_epoch_lr(optimizer, epoch):
-    factor=lr_factor(epoch)
+def set_epoch_lr(optimizer, epoch, total_epochs=50):
+    factor=lr_factor(epoch, total_epochs)
     for group,base in zip(optimizer.param_groups,(3e-5,3e-4)): group['lr']=base*factor
 
 
@@ -144,9 +144,10 @@ def restore_checkpoint(saved, model, optimizer, identity, *, mps=True):
         raise ValueError('Map96 resume identity/contract mismatch')
     epoch=saved.get('epoch')
     wall=saved.get('cumulative_wall_seconds',float('nan'))
-    if type(epoch) is not int or not 1<=epoch<=50 or not math.isfinite(wall) or wall<0:
+    total_epochs = identity.get('total_epochs', 50)
+    if total_epochs not in (50, 150) or type(epoch) is not int or not 1<=epoch<=total_epochs or not math.isfinite(wall) or wall<0:
         raise ValueError('Invalid map96 checkpoint counters')
-    if saved.get('schedule')!=dict(kind='two_epoch_warmup_cosine',total_epochs=50,last_epoch=epoch):
+    if saved.get('schedule')!=dict(kind='two_epoch_warmup_cosine',total_epochs=total_epochs,last_epoch=epoch):
         raise ValueError('Map96 schedule state differs')
     model.load_state_dict(saved['model'],strict=True)
     optimizer.load_state_dict(saved['optimizer'])
@@ -156,8 +157,10 @@ def restore_checkpoint(saved, model, optimizer, identity, *, mps=True):
 
 
 def checkpoint(model,optimizer,identity,epoch,wall,*,mps=True):
+    total_epochs = identity.get('total_epochs', 50)
+    lr_factor(epoch, total_epochs)
     saved=capture_checkpoint(model,optimizer,identity,epoch,wall,mps=mps)
-    saved['schedule']=dict(kind='two_epoch_warmup_cosine',total_epochs=50,last_epoch=epoch)
+    saved['schedule']=dict(kind='two_epoch_warmup_cosine',total_epochs=total_epochs,last_epoch=epoch)
     return saved
 
 

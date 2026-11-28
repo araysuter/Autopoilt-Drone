@@ -9,7 +9,8 @@ import numpy as np
 import torch
 
 from .catalog_collection import load_catalog
-from .catalog_replay import LOSS_RECOVERY_CONFIG, make_replay_slam
+from .catalog_replay import LOSS_RECOVERY_CONFIG
+from . import dense_stella
 from .levit_training import atomic_json, digest
 
 
@@ -43,6 +44,14 @@ def evaluate_training_starts(model, *, args, epoch, checkpoint_sha256, guard):
                     checkpoint_sha256=checkpoint_sha256, epoch=epoch, map_size=model.map_size,
                     catalog_sha256=catalog_sha, manifest_sha256=digest(manifest_path),
                     route_ids=list(TRAIN_ROUTES), teacher_used=False, simulator_only=True)
+    mapper = LOSS_RECOVERY_CONFIG
+    dense_root = getattr(args, 'dense_maps', None)
+    if getattr(model, 'dense_maps', False) or dense_root is not None:
+        run_identity = json.loads((args.output / 'identity.json').read_bytes())
+        mapper = dense_stella.verified_mapper(run_identity, dense_root)
+        if model.metadata()['model_contract'] != run_identity['model_contract']:
+            raise ValueError('Training monitor model differs from registered mapper')
+        identity.update(mapper_config=mapper, dense_maps=run_identity['dense_maps'])
     path = args.output / f'train-flights-{epoch:03d}.json'
     result = dict(identity, complete=False, flights={})
     if path.exists():
@@ -58,8 +67,8 @@ def evaluate_training_starts(model, *, args, epoch, checkpoint_sha256, guard):
             if set(flights) != set(TRAIN_ROUTES):
                 raise ValueError('Incomplete training monitor marked complete')
             return result
-    factory = partial(make_replay_slam, bridge=args.bridge, vocabulary=args.vocabulary,
-                      mapper_config=manifest['mapper_config'])
+    factory = partial(dense_stella.make_profile_slam, bridge=args.bridge, vocabulary=args.vocabulary,
+                      mapper_config=mapper)
     rng = random.getstate(), np.random.get_state(), torch.get_rng_state(), torch.mps.get_rng_state()
     was_training = model.training
     try:

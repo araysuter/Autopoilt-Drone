@@ -12,12 +12,26 @@ from drone_nav.prepare_gps_dataset import SOURCES, bind_records, digest
 from drone_nav.simulator_gps import DATA_CONTRACT, identity
 
 
-def check(config, paths):
-    for flag in ('cap_correction_replay', 'goal_velocity'):
+def validate_recipe(config):
+    for flag in ('cap_correction_replay', 'goal_velocity', 'goal_history', 'dense_stella'):
         if type(config.get(flag, False)) is not bool:
             raise ValueError(f'{flag} must be a JSON boolean')
     if config.get('map_size', 96) not in (96, 224):
         raise ValueError('Select a 96 or 224 pixel policy map')
+    workers = config.get('replay_workers', 1)
+    if type(workers) is not int or not 1 <= workers <= 16:
+        raise ValueError('Select 1 to 16 independent camera replay workers')
+    epochs = config.get('epochs', 50)
+    if type(epochs) is not int or epochs not in (50, 150):
+        raise ValueError('Select the 50 or 150 epoch schedule')
+    if config.get('goal_history') and not config.get('goal_velocity'):
+        raise ValueError('Goal history requires live GPS and signed velocity')
+    if config.get('dense_stella') and (not config.get('goal_velocity') or config.get('map_size', 96) != 96):
+        raise ValueError('Dense Stella replay requires the 96 pixel signed velocity policy')
+
+
+def check(config, paths):
+    validate_recipe(config)
     index_file = paths['gps_dataset'] / 'index.json'
     index = json.loads(index_file.read_bytes())
     if (digest(index_file) != config['index_sha256'] or index['sensor'] != identity()
@@ -34,6 +48,9 @@ def check(config, paths):
             for row in records:
                 row['qa_path'] = manifest.parent / row['directory'] / 'qa.npz'
             bind_velocity_records(records)
+            if config.get('goal_history'):
+                from drone_nav.simulator_goal_history import bind_history_records
+                bind_history_records(records)
         counts[kind] = [len(records), sum(row['n'] for row in records)]
         if kind == 'train':
             for key in ('bridge', 'vocabulary'):
@@ -44,18 +61,24 @@ def check(config, paths):
     for package in ('torch', 'numpy', 'timm', 'pybullet', 'gym_pybullet_drones'):
         if importlib.util.find_spec(package) is None:
             raise ValueError(f'Missing runtime dependency {package}')
-    print(json.dumps(dict(status='inputs_verified', cap_correction_replay=config.get('cap_correction_replay', False), goal_velocity=config.get('goal_velocity', False), map_size=config.get('map_size', 96), episodes_and_frames=counts, index_sha256=config['index_sha256'])), flush=True)
+    print(json.dumps(dict(status='inputs_verified', episodes_and_frames=counts, epochs=config.get('epochs', 50),
+                          cap_correction_replay=config.get('cap_correction_replay', False),
+                          goal_velocity=config.get('goal_velocity', False), goal_history=config.get('goal_history', False),
+                          dense_stella=config.get('dense_stella', False), replay_workers=config.get('replay_workers', 1),
+                          map_size=config.get('map_size', 96),
+                          index_sha256=config['index_sha256'])), flush=True)
 
 
 def commands(config, paths, root):
     common = [arg for key in ('data', 'catalog', 'bridge', 'vocabulary') for arg in ('--' + key, str(paths[key]))]
     run = root / 'runs' / 'combined'
     python = [sys.executable, '-u', '-m']
+    epochs = str(config.get('epochs', 50))
     train = python + ['drone_nav.real_slam_campaign_training', *common, '--output', str(run),
                       '--arm', 'combined', '--parent-sha256', config['parent_sha256'], '--dataset-contract', DATA_CONTRACT,
-                      '--async-evaluations', '--map-size', str(config.get('map_size', 96)), '--epochs', '50', '--batch-size', '2',
+                      '--async-evaluations', '--map-size', str(config.get('map_size', 96)), '--epochs', epochs, '--total-epochs', epochs, '--batch-size', '2',
                       '--chunk-size', '32', '--loader-workers', '0', '--episode-cache-gib', '0']
-    for flag in ('cap_correction_replay', 'goal_velocity'):
+    for flag in ('cap_correction_replay', 'goal_velocity', 'goal_history'):
         if config.get(flag, False):
             train.append('--' + flag.replace('_', '-'))
     for key in ('parent', 'gps_dataset', 'jitter_manifest', 'recovery_manifest'):
@@ -68,7 +91,10 @@ def commands(config, paths, root):
     elif (run / 'status.json').is_file():
         train.append('--restart-before-first-epoch')
     flights = python + ['drone_nav.real_slam_async_flights', *common, '--root', str(root), '--arms', 'combined',
-                        '--through-epoch', '50', '--coordinator-pid', str(os.getpid())]
+                        '--through-epoch', epochs, '--coordinator-pid', str(os.getpid())]
+    if config.get('dense_stella'):
+        for cmd in (train, flights):
+            cmd.extend(('--dense-maps', str(root / 'dense-maps')))
     return train, flights
 
 
@@ -78,30 +104,91 @@ def main():
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument('--check', action='store_true')
     modes.add_argument('--start', action='store_true')
+    modes.add_argument('--prepare-maps', action='store_true', help='Build the dense map dataset only, then exit')
+    modes.add_argument('--prepare-original-maps', action='store_true', help='Build the 363 original-route map recordings only')
     args = parser.parse_args()
     config = json.loads(args.config.read_bytes())
     paths = {k: Path(v).resolve(strict=True) for k, v in config['inputs'].items()}
     root = args.config.resolve().parent
     check(config, paths)
+    if (args.prepare_maps or args.prepare_original_maps) and not config.get('dense_stella'):
+        parser.error('Map preparation requires a dense Stella run')
+    bank = root / 'dense-maps'
+    if config.get('dense_stella'):
+        from drone_nav import dense_stella_data
+        if args.check:
+            dense_stella_data.check_inputs(paths)
+            if (bank / 'index.json').exists():
+                dense_stella_data.check(paths, bank)
+                print('All dense map recordings verified.', flush=True)
+            else:
+                print('Dense map replay is pending. Start will finish replay before opening the GPU.', flush=True)
     if args.check:
+        return
+    def prepare():
+        with (root / 'map-preparation.lock').open('a+') as map_lock:
+            fcntl.flock(map_lock, fcntl.LOCK_EX)
+            options = {'workers': config.get('replay_workers', 1)}
+            if args.prepare_original_maps:
+                options['originals_only'] = True
+            print('Preparing dense Stella maps. Progress is saved per recording.', flush=True)
+            dense_stella_data.build(paths, bank, **options)
+            if not args.prepare_original_maps:
+                dense_stella_data.check(paths, bank)
+    if args.prepare_maps or args.prepare_original_maps:
+        prepare()
         return
     env = dict(os.environ, PYTORCH_ENABLE_MPS_FALLBACK='0', DRONE_FULL60_WORKERS='1',
                OMP_NUM_THREADS='2', OPENBLAS_NUM_THREADS='1')
-    with (root / 'campaign.lock').open('a+') as lock, (root / 'training.log').open('a') as tlog, (root / 'flights.log').open('a') as flog:
+    with (root / 'campaign.lock').open('a+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        train, flights = commands(config, paths, root)
-        status_file = root / 'runs' / 'combined' / 'status.json'
-        status = json.loads(status_file.read_bytes()) if status_file.exists() else {}
+        if config.get('dense_stella'):
+            prepare()
+        run_training(config, paths, root, env)
+
+
+def check_completed_run(config, root):
+    run = root / 'runs' / 'combined'
+    status_path = run / 'status.json'
+    if not status_path.exists():
+        return
+    status = json.loads(status_path.read_bytes())
+    if status.get('stage') != 'weights_complete':
+        return
+    horizon = config.get('epochs', 50)
+    terminal = run / f'epoch-{horizon:03d}.pt'
+    identity = json.loads((run / 'identity.json').read_bytes())
+    if (status.get('last_complete_epoch') != horizon or identity.get('total_epochs') != horizon
+            or not terminal.is_file() or not terminal.with_suffix('.json').is_file()):
+        raise ValueError('Completed run has a different horizon or missing terminal checkpoint and receipt')
+
+
+def run_training(config, paths, root, env):
+    check_completed_run(config, root)
+    train, flights = commands(config, paths, root)
+    with (root / 'training.log').open('a') as tlog, (root / 'flights.log').open('a') as flog:
         worker = subprocess.Popen(flights, env=env, stdout=flog, stderr=subprocess.STDOUT)
+        learner = None
         try:
-            if status.get('stage') != 'weights_complete':
-                subprocess.run(train, env=env, stdout=tlog, stderr=subprocess.STDOUT, check=True)
+            # Resuming even a finished learner verifies its checkpoint and identity
+            # and republishes missing jobs without repeating any optimizer updates.
+            learner = subprocess.Popen(train, env=env, stdout=tlog, stderr=subprocess.STDOUT)
+            while learner.poll() is None:
+                if worker.poll() not in (None, 0):
+                    raise RuntimeError('Flight evaluation failed. See flights.log.')
+                try:
+                    learner.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    continue
+            if learner.returncode:
+                raise subprocess.CalledProcessError(learner.returncode, train)
             if worker.wait():
                 raise RuntimeError('Flight evaluation failed. See flights.log.')
         finally:
-            if worker.poll() is None:
-                worker.terminate()
-                worker.wait()
+            for process in (learner, worker):
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    process.wait()
 
 
 if __name__ == '__main__':

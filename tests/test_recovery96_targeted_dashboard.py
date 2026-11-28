@@ -210,6 +210,109 @@ def test_seen_start_monitor_checks_checkpoint_catalog_and_training_manifest(tmp_
     assert row()['seen_starts'] == dict(state='unverified', goals=None, flights=None)
 
 
+def test_unified_campaign_reports_epoch_150_and_requires_matching_launch_identity(tmp_path):
+    from drone_nav import dense_stella
+
+    run = tmp_path / 'runs' / 'combined'
+    jobs = run / 'evaluation-jobs'
+    jobs.mkdir(parents=True)
+    launch = dict(epochs=150, map_size=96, parent_sha256='a' * 64, index_sha256='d' * 64,
+                  dense_stella=True, goal_velocity=True, goal_history=True, inputs={'data': '/private/data'})
+    write(tmp_path, 'launch.json', launch)
+    bank = tmp_path / 'dense-maps'
+    bank.mkdir()
+    write(bank, 'progress.json', dict(completed=363, total=363, last_route='private-route'))
+    (bank / 'originals-index.json').touch()
+    snapshot = DASH.campaign_snapshot(tmp_path)
+    assert snapshot['epochs'] == 150
+    assert [arm['name'] for arm in snapshot['arms']] == ['combined']
+    assert [row['epoch'] for row in snapshot['arms'][0]['evaluations']] == list(range(5, 151, 5))
+    assert '/private/' not in json.dumps(snapshot)
+    assert snapshot['map_preparation'] == dict(index_present=False, originals_index_present=True,
+                                                completed=363, total=363)
+
+    trust = dict(arm='combined', trainer_contract=dense_stella.HISTORY_TRAINER_CONTRACT,
+                 dataset_contract=dense_stella.HISTORY_DATA_CONTRACT, model_contract=dense_stella.HISTORY_MODEL_CONTRACT,
+                 parent_sha256=launch['parent_sha256'])
+    identity = dict(trust, map_size=96, total_epochs=150, gps_index_sha256=launch['index_sha256'])
+    checkpoint = dict(epoch=150, arm='combined', checkpoint_sha256='b' * 64)
+    write(run, 'identity.json', identity)
+    write(run, 'epoch-150.json', {**trust, **checkpoint, 'map_size': 96})
+    write(run, 'status.json', dict(stage='weights_complete', last_complete_epoch=150, epochs=150))
+    write(tmp_path, 'async-flights.json', dict(schema='stella-repair-async-worker-v1', state='running',
+        arm='combined', epoch=150, completed=29, total=30))
+    write(jobs, 'epoch-150.json', dict(checkpoint, schema='stella-repair-full60-job-v1',
+        registration='stella-full60-recovery96-task-v1', identity_sha256=digest(run / 'identity.json'),
+        receipt_sha256=digest(run / 'epoch-150.json'), run_root=str(run), path=str(run / 'epoch-150.pt')))
+    write(jobs, 'status-150.json', dict(checkpoint, schema='stella-repair-flight-status-v1',
+        job_sha256=digest(jobs / 'epoch-150.json'), state='running', stage='full60'))
+    (bank / 'index.json').touch()
+
+    snapshot = DASH.campaign_snapshot(tmp_path)
+    assert snapshot['map_preparation']['index_present'] is True
+    assert snapshot['training_state'] == 'weights_complete'
+    assert snapshot['arms'][0]['status']['last_complete_epoch'] == 150
+    assert snapshot['worker'] == dict(state='running', arm='combined', epoch=150, completed=29, total=30)
+    assert snapshot['arms'][0]['evaluations'][-1]['scoring'] == dict(state='running', stage='full60')
+    plan = evaluation.evaluation_plan('full')
+    write(run, 'evaluation-150.json', dict(epoch=150, checkpoint_sha256=checkpoint['checkpoint_sha256'],
+        registration='stella-full60-recovery96-task-v1', suite='full', split='development', map_size=96,
+        model_contract=trust['model_contract'], teacher_used=False, simulator_only=True, complete=True,
+        registered_plan=plan, outcome_points=evaluation.OUTCOME_POINTS, score_percent=100.,
+        flights=[dict(case, status='success') for case in plan]))
+    assert DASH.campaign_snapshot(tmp_path)['arms'][0]['evaluations'][-1]['index'] == 100.
+    write(tmp_path, 'launch.json', dict(launch, index_sha256='e' * 64))
+    assert DASH.campaign_snapshot(tmp_path)['arms'][0]['evaluations'][-1]['scoring'] == dict(state='pending')
+
+
+def test_unified_campaign_verifies_and_caches_epoch_zero_result(tmp_path, monkeypatch):
+    from drone_nav import dense_warmstart_preflight as probe
+
+    catalog = tmp_path / 'catalog.json'
+    data = tmp_path / 'data'
+    (data / 'train').mkdir(parents=True)
+    manifest = data / 'train' / 'manifest.json'
+    write(manifest.parent, manifest.name, dict(camera={}, stella={}))
+    write(tmp_path, 'launch.json', dict(epochs=150, parent_sha256=probe.PARENT_SHA256, index_sha256='d' * 64,
+        dense_stella=True, goal_velocity=True, goal_history=True, inputs={'data': str(data), 'catalog': str(catalog)}))
+    plan = evaluation.evaluation_plan('full')
+    routes = [dict(seed=c['seed'], family=c['family'], id=c['layout_id'], split='development')
+              for c in plan if c['scenario'] == 'baseline']
+    write(tmp_path, catalog.name, dict(routes=routes))
+    monkeypatch.setattr(probe, 'reviewed_geometry', lambda _: None)
+    out = tmp_path / 'warmstart-preflight'
+    out.mkdir()
+    write(out, 'receipt.json', dict(schema='joint-warmstart-simulator-preflight-v1', stage='warm start', epoch=0,
+        optimizer_steps=0, registration=probe.REGISTRATION, split='development', simulator_only=True,
+        teacher_used=False, device='mps', parent_sha256=probe.PARENT_SHA256, partial=True,
+        mapper_config=probe.dense_stella.DENSE_CONFIG, model={'model_contract': probe.dense_stella.HISTORY_MODEL_CONTRACT},
+        catalog_sha256=digest(catalog), train_manifest_sha256=digest(manifest), engine_identity={}, camera={},
+        source_sha256={'dense_warmstart_preflight.py': digest(Path(probe.__file__))}))
+    receipt_sha = digest(out / 'receipt.json')
+    for route_id, case in probe.select_cases(routes, 20, None, probe.SCENARIOS):
+        trace = [dict(step=0, timestamp=0., tracking_status='lost', action=[0., 0., 0.],
+                      post_action_privileged_diagnostic=dict(timestamp=.05, world_position=[0., 0., 0.],
+                                                             success=True, collision=False))]
+        write(out, case['episode_id'] + '.json', dict(case, route_id=route_id, epoch=0, trace=trace,
+                                                     status='success', receipt_sha256=receipt_sha))
+    def snapshot():
+        return DASH.campaign_snapshot(tmp_path)['warm_start']
+
+    assert snapshot() == dict(state='pending', flights=60, total=60)
+    probe.complete_report(out, routes, receipt_sha)
+    assert snapshot() == dict(state='complete', flights=60, total=60, index=100., baseline_goals=20, goals=60)
+    hits = DASH._verified_warm_start.cache_info().hits
+    assert snapshot()['index'] == 100.
+    assert DASH._verified_warm_start.cache_info().hits == hits + 1
+    trace_path = out / (plan[0]['episode_id'] + '.json')
+    trace_path.write_text(trace_path.read_text() + '\n')
+    assert snapshot() == dict(state='unverified', total=60)
+    report = out / 'warmstart-full60.json'
+    tampered = json.loads(report.read_text())
+    write(out, report.name, dict(tampered, receipt_sha256='f' * 64))
+    assert snapshot() == dict(state='unverified', total=60)
+
+
 def test_background_score_tracks_queue_worker_and_learner_independently(tmp_path):
     run = tmp_path / 'runs' / 'control'
     jobs = run / 'evaluation-jobs'

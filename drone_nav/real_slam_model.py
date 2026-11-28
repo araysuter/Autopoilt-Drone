@@ -9,7 +9,7 @@ import torch
 from torch.nn import functional as F
 
 from .recovery96_model import MODEL_CONTRACT as PARENT_CONTRACT, RecoveryPolicy
-from . import simulator_gps, simulator_goal_velocity
+from . import dense_stella, simulator_gps, simulator_goal_history, simulator_goal_velocity
 from .visual_slam import MAP_CHANNELS, MAP_CONTRACT, MAP_SHAPE
 
 MODEL_CONTRACT = 'stella-rgb224-map3x224-gru512-imu13-bodyxyyaw20hz-v1'
@@ -48,16 +48,27 @@ def policy_raster(native, map_size):
     return np.maximum.reduceat(rows, _BIN_STARTS_96, axis=-1)
 
 
+
 class RealSlamPolicy(RecoveryPolicy):
     """Preserve every learned tensor while resampling the larger encoded map grid."""
 
-    def __init__(self, *, map_size=224, pretrained=False, backbone=None, live_goal=False, ground_goal=False, gps_goal=False, goal_velocity=False):
+    def __init__(self, *, map_size=224, pretrained=False, backbone=None, live_goal=False, ground_goal=False, gps_goal=False, goal_velocity=False, goal_history=False, dense_maps=False):
         if map_size not in MODEL_CONTRACTS:
             raise ValueError('Policy map size must be 96 or 224')
         super().__init__(pretrained=pretrained, backbone=backbone)
         gps_goal = gps_goal or goal_velocity
+        if dense_maps and (not goal_velocity or map_size != 96):
+            raise ValueError('Dense Stella inputs require the signed-velocity map96 policy')
+        self.dense_maps = dense_maps
+        if goal_history and not goal_velocity:
+            raise ValueError('Goal history requires signed goal velocity')
+        self.goal_history = goal_history
         self.goal_velocity = goal_velocity
         self.state_dim = 15 if goal_velocity else 13
+        if goal_history:
+            self.state_dim = 19
+            self.history_projection = torch.nn.Linear(4, 13, bias=False)
+            torch.nn.init.zeros_(self.history_projection.weight)
         if goal_velocity:
             self.velocity_projection = torch.nn.Linear(2, 13, bias=False)
             torch.nn.init.zeros_(self.velocity_projection.weight)
@@ -88,8 +99,11 @@ class RealSlamPolicy(RecoveryPolicy):
     def forward_encoded(self, visual, states, map_features, hidden):
         if self.goal_velocity:
             if states.shape != (visual.shape[0], self.state_dim):
-                raise ValueError('Expected 15 simulator policy inputs per frame')
-            states = states[:, :13] + self.velocity_projection(states[:, 13:].float())
+                raise ValueError(f'Expected {self.state_dim} simulator policy inputs per frame')
+            base = states[:, :13] + self.velocity_projection(states[:, 13:15].float())
+            if self.goal_history:
+                base = base + self.history_projection(states[:, 15:].float())
+            states = base
         return super().forward_encoded(visual, states, map_features, hidden)
 
     def sequence(self, images, states, maps, hidden=None):
@@ -133,6 +147,15 @@ class RealSlamPolicy(RecoveryPolicy):
             metadata.update(gps_input=True, goal_source=simulator_goal_velocity.DATA_CONTRACT)
             scales = (*scales, 1., 1.)
             frame += ', signed horizontal goal-closing and lateral velocity at exposure'
+        if self.goal_history:
+            contracts = simulator_goal_history.MODEL_CONTRACTS
+            order = (*order, *simulator_goal_history.FIELDS)
+            scales = (*scales, 1., 1., 1., 1.)
+            metadata['goal_source'] = simulator_goal_history.DATA_CONTRACT
+            frame += ', causal five-control backward differences'
+        if self.dense_maps:
+            contracts = {96: dense_stella.HISTORY_MODEL_CONTRACT if self.goal_history else dense_stella.MODEL_CONTRACT}
+            metadata['mapper_config'] = dict(dense_stella.DENSE_CONFIG)
         return {**metadata, 'state_dim': self.state_dim, 'model_contract': contracts[self.map_size], 'map_shape': list(self.map_shape),
                 'native_map_shape': list(MAP_SHAPE), 'map_preprocessing': MAP_PREPROCESSING[self.map_size],
                 'map_dtype': 'uint8 binary 0/1', 'map_normalization': 'cast to float32',
@@ -159,6 +182,10 @@ def load_warmstart(model, saved):
         if 'velocity_projection.weight' in incoming:
             raise ValueError('Unexpected velocity projection in Recovery96 checkpoint')
         incoming['velocity_projection.weight'] = torch.zeros_like(model.velocity_projection.weight)
+    if model.goal_history:
+        if 'history_projection.weight' in incoming:
+            raise ValueError('Unexpected history projection in Recovery96 checkpoint')
+        incoming['history_projection.weight'] = torch.zeros_like(model.history_projection.weight)
     if incoming.keys() != expected.keys():
         raise ValueError('Selected parent model tensor keys differ')
     for name, target in expected.items():
@@ -172,13 +199,19 @@ def load_warmstart(model, saved):
 def policy_from_identity(identity):
     size = identity['map_size']
     contract = identity['model_contract']
-    velocity_contract = size in MODEL_CONTRACTS and contract == simulator_goal_velocity.MODEL_CONTRACTS[size]
+    dense = dense_stella.verify_profile(identity)
+    velocity_contract = dense or (size in MODEL_CONTRACTS and contract == simulator_goal_velocity.MODEL_CONTRACTS[size])
+    history_contract = (contract == dense_stella.HISTORY_MODEL_CONTRACT or
+                        (size in MODEL_CONTRACTS and contract == simulator_goal_history.MODEL_CONTRACTS[size]))
+    if history_contract and identity.get('goal_history_sensor') != simulator_goal_history.identity():
+        raise ValueError('Simulator goal history checkpoint sensor identity differs')
+    velocity_contract = velocity_contract or history_contract
     if velocity_contract and identity.get('goal_velocity_sensor') != simulator_goal_velocity.identity():
         raise ValueError('Simulator goal velocity checkpoint sensor identity differs')
     if velocity_contract or (size in MODEL_CONTRACTS and contract == simulator_gps.MODEL_CONTRACTS[size]):
         if identity.get('goal_sensor') != simulator_gps.identity():
             raise ValueError('Simulator GPS checkpoint sensor identity differs')
-        return RealSlamPolicy(map_size=size, gps_goal=True, goal_velocity=velocity_contract)
+        return RealSlamPolicy(map_size=size, gps_goal=True, goal_velocity=velocity_contract, goal_history=history_contract, dense_maps=dense)
     if size not in MODEL_CONTRACTS or contract not in (
             MODEL_CONTRACTS[size], LIVE_GOAL_MODEL_CONTRACTS[size], GROUND_MODEL_CONTRACTS[size]):
         raise ValueError('Checkpoint model contract and map size differ')

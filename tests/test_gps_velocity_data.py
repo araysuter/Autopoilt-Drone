@@ -50,9 +50,34 @@ def test_correction_history_exposure_parity_and_provenance(tmp_path):
                      sensor.features(xyz[i], yaw[i], vel[i], goal)) for i in range(n)])
     np.testing.assert_array_equal(episode['state'].numpy(), live)
     np.testing.assert_array_equal(episode['actions'].numpy(), actions)
+    from drone_nav import simulator_goal_history
+    simulator_goal_history.bind_history_records([row])
+    history_episode = load_episode(row, map_size=96)
+    expected = (gps[:, [0, 1, 3, 4]] - gps[0, [0, 1, 3, 4]]) * 20 / np.maximum(1, np.arange(n))[:, None]
+    np.testing.assert_allclose(history_episode['state'][:, 15:], expected, atol=2e-6)
+    np.testing.assert_array_equal(history_episode['state'][:, :15], live)
+    assert history_episode['state'][row['takeover_step'], 15:].abs().sum() > 0
     np.savez(qa, physics_state=physics, timestamps=times+.05)
     with pytest.raises(ValueError, match='archive identity'):
         sensor.bind_velocity_records([before])
     before['qa_sha256'] = digest(qa)
     with pytest.raises(ValueError, match='timeline'):
         sensor.bind_velocity_records([before])
+
+
+def test_history_window_reset_and_bad_exposures():
+    from drone_nav.simulator_goal_history import ExposureHistory
+
+    gps = np.arange(45, dtype=np.float32).reshape(9, 5) ** 2
+    history = ExposureHistory()
+    actual = [history.update(i / 20, sample) for i, sample in enumerate(gps)]
+    i = np.arange(len(gps))
+    previous = np.maximum(i - 5, 0)
+    expected = (gps - gps[previous]) * 20 / np.maximum(i - previous, 1)[:, None]
+    np.testing.assert_allclose(actual, expected[:, [0, 1, 3, 4]])
+    with pytest.raises(ValueError, match='timestamp'):
+        history.update(1, gps[0])
+    history = ExposureHistory()
+    with pytest.raises(ValueError):
+        history.update(0, np.full(5, np.nan))
+    np.testing.assert_array_equal(history.update(0, gps[-1]), np.zeros(4))
