@@ -94,6 +94,18 @@ model repository is intended. `--extra REMOTE=LOCAL` explicitly selects addition
 JSON/Markdown files such as configuration and lineage; review these individually
 for sensitive material. There is no directory upload or automatic log discovery.
 
+The improved fresh-map arm also requires an eligible frozen development
+selection and separately completed `--reserved-results /path/to/final-results.json`
+for the same checkpoint. The development gate requires a Full60 index above
+2.90, more full-course stopped holds, no increase in full-course or total
+collisions, and a lower median full-course terminal distance against the
+complete matched prior warm start. The prior reference transferred the map
+encoder, while the improved learner initializes it afresh. The comparison
+therefore measures the complete recipe against the reference. Among eligible
+checkpoints, the highest physical rank wins. If none qualify, the highest
+physical rank is recorded as ineligible. Reserve the final test for the frozen
+checkpoint after all development evaluations complete.
+
 The uploader requires `private is True` before preparing upload operations and
 again immediately before commit. It uses a parent-commit guard, rechecks file
 identity before sending, then verifies private status, every remote file's size

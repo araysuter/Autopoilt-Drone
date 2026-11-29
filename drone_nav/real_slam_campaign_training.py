@@ -216,6 +216,7 @@ def run_epoch(model, optimizer, cache, lanes, chunk, probability, *, guard, prog
     budget = sum(remaining)
     totals = empty_totals()
     used = Counter()
+    on_policy_frames = 0
     model.train()
     while any(remaining) and (limit is None or totals['updates'] < limit):
         guard()
@@ -235,6 +236,8 @@ def run_epoch(model, optimizer, cache, lanes, chunk, probability, *, guard, prog
                 pieces.append({k: stream.episode[k][stream.position:stream.position + size]
                                for k in ('images', 'state', 'maps', 'actions', 'critical')})
                 used[stream.span.record.get('source', 'original')] += size
+                if stream.span.record.get('improved_correction'):
+                    on_policy_frames += size
                 needed[i] -= size
             # Group by actual length to avoid padding a continuing GRU stream or
             # recomputing stochastic activations at boundaries between flights.
@@ -264,7 +267,10 @@ def run_epoch(model, optimizer, cache, lanes, chunk, probability, *, guard, prog
         totals['updates'] += 1
         progress(totals, budget)
     optimizer.zero_grad(set_to_none=True)
-    return dict(summarize(totals), frames_by_source=dict(used))
+    metrics = dict(summarize(totals), frames_by_source=dict(used))
+    if on_policy_frames:
+        metrics['on_policy_recovery_frames'] = on_policy_frames
+    return metrics
 
 
 def validate(model, cache, records, batch_size, chunk, probability, workers, guard, progress):
@@ -283,10 +289,15 @@ def validate(model, cache, records, batch_size, chunk, probability, workers, gua
     return summarize(totals)
 
 
-def evaluate_epoch(model, routes, root, latest, *, camera, stella, mapper, factory, guard, mirror, verify_result=None):
+def evaluate_epoch(model, routes, root, latest, *, camera, stella, mapper, factory, guard, mirror, verify_result=None,
+                   physical_selection=False):
     from .real_slam_evaluation import REGISTRATION, evaluate
     from .repair_evaluation_metrics import selection_metrics
 
+    options = {}
+    if physical_selection:
+        from .physical_selection import SCHEMA, metrics
+        options['selection_policy'] = SCHEMA
     epoch = latest['epoch']
     checksum = latest['checkpoint_sha256']
     prior = None
@@ -297,12 +308,12 @@ def evaluate_epoch(model, routes, root, latest, *, camera, stella, mapper, facto
         path = root / f'evaluation-{epoch:03d}{suffix}.json'
         if not path.exists():
             evaluate(model, routes, path, checksum, epoch, slam_factory=factory, slam_size=camera['width'],
-                     mapper_config=mapper, guard=guard, resume_from=prior, engine_identity=stella)
+                     mapper_config=mapper, guard=guard, resume_from=prior, engine_identity=stella, **options)
             result = json.loads(path.read_bytes())
             break
         previous = json.loads(path.read_bytes() or b'{}')
         same = dict(epoch=epoch, checkpoint_sha256=checksum, registration=REGISTRATION, engine_identity=stella,
-                    mapper_config=mapper, map_size=model.map_size, model_contract=latest['model_contract'])
+                    mapper_config=mapper, map_size=model.map_size, model_contract=latest['model_contract'], **options)
         if all(previous.get(k) == v for k, v in same.items()):
             if previous.get('complete') is True:
                 result = previous
@@ -314,7 +325,11 @@ def evaluate_epoch(model, routes, root, latest, *, camera, stella, mapper, facto
     if verify_result is not None:
         verify_result(result)
     mirror(path)
-    selected = {**latest, **selection_metrics(result), 'evaluation_path': str(path), 'score': result['score']}
+    if physical_selection:
+        ranking = metrics(result, routes)
+    else:
+        ranking = selection_metrics(result)
+    selected = {**latest, **ranking, 'evaluation_path': str(path), 'score': result['score']}
     selection_path = root / f'selection-{epoch:03d}.json'
     atomic_json(selection_path, selected)
     mirror(selection_path)
@@ -543,7 +558,11 @@ def run(args):
             if gps:
                 if args.parent_sha256 != PARENT_SHA256:
                     raise ValueError('GPS warm start requires the pinned 60.25 checkpoint')
-                load_warmstart(model, saved_parent)
+                if getattr(args, 'fresh_map_encoder', False):
+                    from .improved_campaign_recipe import initialize_policy
+                    initialize_policy(model, saved_parent, fresh_map_encoder=True)
+                else:
+                    load_warmstart(model, saved_parent)
             else:
                 verify_parent(model, saved_parent, manifests, catalog_sha, camera, stella, mapper)
             parent_epoch = saved_parent['epoch']
@@ -564,6 +583,13 @@ def run(args):
                         simulator_goal_history.bind_history_records(sources[kind])
                 if dense:
                     dense_stella.bind_records(args.dense_maps, kind, sources[kind], extra_hashes[kind])
+            if getattr(args, 'improved_corrections', None):
+                from .improved_campaign_recipe import correction_records
+                improved, extra_hashes['on_policy_recovery'] = correction_records(
+                    args.improved_corrections, args.parent_sha256, stella, routes)
+                if extra_hashes['on_policy_recovery'] != args.improved_corrections_sha256:
+                    raise ValueError('Training correction manifest differs from the pinned recipe')
+                sources['recovery'].extend(improved)
             if dense:
                 mapper = dense_stella.DENSE_CONFIG
                 if read_identity(args.dense_maps) != dense_receipt:
@@ -573,6 +599,10 @@ def run(args):
             module = Path(__file__).parent
             files = list(SOURCE_FILES) + [Path(__file__).name, 'repair_evaluation_metrics.py', 'repair_train_monitor.py',
                                           'real_slam_train_probe.py']
+            if getattr(args, 'fresh_map_encoder', False):
+                files.append('improved_campaign_recipe.py')
+            if getattr(args, 'improved_corrections', None):
+                files.append('improved_correction_data.py')
             if gps:
                 files.extend(('simulator_gps.py', 'prepare_gps_dataset.py'))
             if dense:
@@ -585,6 +615,8 @@ def run(args):
                 files.extend((*HOLD_SOURCE_FILES, 'real_slam_goalhold_data.py'))
             if args.async_evaluations:
                 files.append('real_slam_async_flights.py')
+            if getattr(args, 'publication_baseline', None):
+                files.append('physical_selection.py')
             if ARM_SOURCES[args.arm]:
                 files.append('real_slam_corrections.py')
             identity = dict(base, manifests=manifests, extra_manifests=extra_hashes, catalog_sha256=catalog_sha,
@@ -613,6 +645,14 @@ def run(args):
             if args.goal_history:
                 identity.update(goal_history_sensor=simulator_goal_history.identity(),
                                 parent_weight_transfer='60.25 weights; two velocity and four history inputs start with zero influence')
+            if getattr(args, 'publication_baseline', None):
+                from .physical_selection import reference_identity, reference_metrics
+                identity['publication_baseline'] = reference_identity(args.publication_baseline)
+                reference_metrics(args.publication_baseline, routes, identity)
+            if getattr(args, 'fresh_map_encoder', False):
+                identity.update(optimization_recipe='dense19-fresh-map-full-finetune-v1',
+                                parent_weight_transfer='seeded fresh map encoder; signed velocity and history start at zero; '
+                                                       'all other learned tensors transferred; all layers trainable from epoch 1')
             identity_path = root / 'identity.json'
             if identity_path.exists():
                 identity = compatible_run_identity(json.loads(identity_path.read_bytes()), identity)
@@ -620,6 +660,12 @@ def run(args):
             mirror(identity_path)
             coverage.update({name: dict(episodes=len(rows), available_expert_frames=sum(
                 r['n'] - r['takeover_step'] for r in rows)) for name, rows in sources.items() if name != 'original'})
+            if getattr(args, 'improved_corrections', None):
+                coverage['on_policy_recovery'] = dict(
+                    episodes=len(improved), recorded_controls=sum(row['n'] for row in improved),
+                    supervised_controls=sum(row['n'] - row['takeover_step'] for row in improved),
+                    supervision='expert queried at learner-executed states; prefix used for hidden state only',
+                    manifest_sha256=extra_hashes['on_policy_recovery'])
             if dense:
                 # Historical per-scenario metrics describe the archived collector.
                 # Record tracking coverage for the maps actually supplied to this policy.
@@ -744,7 +790,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('data', 'catalog', 'output', 'parent', 'bridge', 'vocabulary'):
         p.add_argument(f'--{name}', type=Path, required=True)
-    for name in ('nas', 'resume', 'jitter-manifest', 'recovery-manifest', 'dense-maps'):
+    for name in ('nas', 'resume', 'jitter-manifest', 'recovery-manifest', 'dense-maps', 'publication-baseline'):
         p.add_argument(f'--{name}', type=Path)
     p.add_argument('--async-evaluations', action='store_true',
                    help='Publish immutable Full60 and training-start jobs every five epochs for an independent worker')
@@ -770,7 +816,19 @@ def main(argv=None):
     p.add_argument('--smoke-steps', type=int)
     p.add_argument('--smoke-barrier-dir', type=Path)
     p.add_argument('--wall-seconds', type=float)
+    p.add_argument('--fresh-map-encoder', action='store_true')
+    p.add_argument('--improved-corrections', type=Path)
+    p.add_argument('--improved-corrections-sha256')
     args = p.parse_args(argv)
+    if args.publication_baseline and (args.arm != 'combined' or args.total_epochs != 150
+                                      or not args.async_evaluations or not args.fresh_map_encoder):
+        p.error('Physical selection requires the combined 150-epoch asynchronous fresh-map arm')
+    if args.fresh_map_encoder and not (args.dense_maps and args.goal_history):
+        p.error('Fresh map initialization requires dense simulator GPS history')
+    if bool(args.improved_corrections) != bool(args.improved_corrections_sha256):
+        p.error('Supply the training correction directory and pinned manifest SHA-256 together')
+    if args.improved_corrections and not (args.fresh_map_encoder and args.arm == 'combined' and args.cap_correction_replay):
+        p.error('New on-policy corrections require the capped combined fresh-map run')
     if args.dense_maps and (not args.goal_velocity or args.map_size != 96):
         p.error('Dense maps require --goal-velocity and --map-size 96')
     if args.cap_correction_replay and (not ARM_SOURCES[args.arm] or args.dataset_contract != simulator_gps.DATA_CONTRACT):

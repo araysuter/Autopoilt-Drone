@@ -573,6 +573,14 @@ def campaign_snapshot(root):
             if async_scoring:
                 row['scoring'] = (_background_score(directory, row, identity_sha, trust, map_size)
                                   if identity_matches else dict(state='pending'))
+            if launch.get('fresh_map_encoder') and row.get('scoring', {}).get('state') == 'complete':
+                receipt, digest = _read_hashed_json(directory / f"selection-{row['epoch']:03d}.json")
+                sealed = read(directory / 'evaluation-jobs' / f"status-{row['epoch']:03d}.json")
+                distance = finite(receipt.get('baseline_median_terminal_distance_m'))
+                if (digest and sealed.get('selection_sha256') == digest
+                        and receipt.get('schema') == 'stella-physical-selection-v1'
+                        and distance is not None and distance >= 0):
+                    row['baseline_terminal_m'] = distance
         arms.append(dict(name=name, queue_state=queue_state, status=public_status, evaluations=evaluations))
     concurrency = scheduler.get('concurrency')
     if unified_identity:
@@ -581,7 +589,7 @@ def campaign_snapshot(root):
                   concurrency=concurrency if type(concurrency) is int and 1 <= concurrency <= 4 else None,
                   age_seconds=max(0, time.time() - updated) if updated is not None else None, arms=arms)
     if unified_identity and launch.get('dense_stella'):
-        bank = root / 'dense-maps'
+        bank = Path(launch['inputs'].get('dense_maps', root / 'dense-maps'))
         progress = read(bank / 'progress.json')
         completed, total = progress.get('completed'), progress.get('total')
         preparation = dict(index_present=(bank / 'index.json').is_file(),
@@ -590,7 +598,9 @@ def campaign_snapshot(root):
             preparation.update(completed=completed, total=total)
         result['map_preparation'] = preparation
         if launch.get('goal_history'):
-            result['warm_start'] = _warm_start_progress(root / 'warmstart-preflight', launch,
+            reference = Path(launch.get('inputs', {}).get('publication_baseline', root / 'warmstart-preflight'))
+            result['reference_before_encoder_reset'] = launch.get('fresh_map_encoder') is True
+            result['warm_start'] = _warm_start_progress(reference, launch,
                                                         unified_identity['model_contract'])
     if async_scoring:
         result['training_state'] = (arms[0]['queue_state'] if unified_identity
@@ -644,7 +654,11 @@ function campaignEvaluationCell(result) {
         safety.className = 'muted';
         safety.textContent = result.baseline_unsafe + ' baseline unsafe · ' + result.collisions +
             ' collisions · ' + result.exits + ' exits · ' + result.timeouts + ' timeouts';
-        cell.append(score, holds, safety);
+        if (Number.isFinite(result.baseline_terminal_m)) {
+            const distance = document.createElement('div');
+            distance.textContent = result.baseline_terminal_m.toFixed(2) + ' m median full-course terminal error';
+            cell.append(holds, safety, distance, score);
+        } else cell.append(score, holds, safety);
     }
     const seen = document.createElement('div');
     const monitor = result.seen_starts;
@@ -714,7 +728,7 @@ async function refreshCampaign() {
         const warmStartDetails = el('campaign-warm-start');
         warmStartDetails.hidden = !warmStart;
         if (warmStart) {
-            const parts = ['Epoch 0 warm start'];
+            const parts = [data.reference_before_encoder_reset ? 'Transferred parent before map encoder reset' : 'Epoch 0 warm start'];
             if (warmStart.state === 'complete') {
                 parts.push(warmStart.index.toFixed(2) + '% Full60 index',
                     warmStart.baseline_goals + '/20 baseline holds', warmStart.goals + '/60 total holds');

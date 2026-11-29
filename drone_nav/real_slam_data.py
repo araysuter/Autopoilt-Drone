@@ -19,6 +19,9 @@ GROUND_GOAL_DATA_CONTRACT = 'catalog-stella-goalhold-ground-goal-v4'
 
 
 def load_episode(record, *, map_size=224):
+    if record.get('improved_correction'):
+        from .improved_correction_data import load
+        return load(record, map_size)
     path = record['path']
     contract = record.get('dataset_contract')
     from . import dense_stella
