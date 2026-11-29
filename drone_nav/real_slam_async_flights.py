@@ -195,6 +195,9 @@ def run_flights(args, run, job, identity, stage, guard):
     dense_root = getattr(args, 'dense_maps', None)
     if job.get('dense_maps_path') != (str(dense_root.resolve()) if dense_root else None):
         raise ValueError('Worker dense map input path differs from registration')
+    baseline = getattr(args, 'publication_baseline', None)
+    if (identity.get('publication_baseline') or {}).get('path') != (str(baseline.resolve()) if baseline else None):
+        raise ValueError('Worker publication baseline differs from training registration')
     sources = identity['source_sha256']
     module = Path(__file__).parent
     if sources.get(Path(__file__).name) != sha256(Path(__file__)):
@@ -226,7 +229,8 @@ def run_flights(args, run, job, identity, stage, guard):
 
     latest = {key: job[key] for key in (*BASE_FIELDS, 'path', 'epoch', 'checkpoint_sha256')}
     evaluate_epoch(model, routes, run, latest, camera=job['camera'], stella=job['stella'], mapper=job['mapper_config'],
-                   factory=factory, guard=guard, mirror=mirror, verify_result=verify_result)
+                   factory=factory, guard=guard, mirror=mirror, verify_result=verify_result,
+                   physical_selection=baseline is not None)
     stage('training_starts')
     monitor_args = SimpleNamespace(data=args.data, catalog=args.catalog, bridge=args.bridge, vocabulary=args.vocabulary,
                                    output=run, dense_maps=dense_root)
@@ -337,6 +341,13 @@ def run_queue(args, *, runner=run_flights, poll_seconds=2, retry_seconds=15):
                     time.sleep(poll_seconds)
             if failed:
                 raise RuntimeError(f'{len(failed)} registered flight slots failed: {", ".join(failed)}')
+            baseline = getattr(args, 'publication_baseline', None)
+            if baseline is not None:
+                from .physical_selection import finalize
+                run = root / 'runs' / 'combined'
+                identity = read(run / 'identity.json')
+                routes, _ = simulator_inputs(args, identity)
+                finalize(run, args.through_epoch, baseline, identity, routes)
             update('complete', arm=None, epoch=None)
         except BaseException as exc:
             state = 'interrupted' if isinstance(exc, (KeyboardInterrupt, InterruptedError)) else 'failed'
@@ -406,6 +417,7 @@ def main(argv=None):
     for name in ('profile-parent', 'profile-output', 'profile-barrier-dir'):
         p.add_argument('--' + name, type=Path)
     p.add_argument('--dense-maps', type=Path)
+    p.add_argument('--publication-baseline', type=Path)
     p.add_argument('--profile-parent-sha256')
     args = p.parse_args(argv)
     for name, value in vars(args).items():
@@ -414,6 +426,8 @@ def main(argv=None):
     profile_fields = [getattr(args, k) for k in vars(args) if k.startswith('profile_')]
     if any(profile_fields) != all(profile_fields) or len(set(args.arms)) != len(args.arms):
         p.error('Require complete profile arguments and unique arm names')
+    if args.publication_baseline and (args.arms != ['combined'] or args.through_epoch != 150 or args.profile_parent):
+        p.error('Physical selection requires the combined 150-epoch asynchronous campaign')
     if args.root.is_relative_to(Path('/Volumes')) or sys.platform != 'darwin':
         p.error('Active flight evaluation requires local Studio storage on macOS')
     signal.signal(signal.SIGINT, stop)

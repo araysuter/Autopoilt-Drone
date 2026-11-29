@@ -4,6 +4,8 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import pickletools
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -25,6 +27,65 @@ def read_json(path):
     return json.loads(Path(path).read_text())
 
 
+def checkpoint_requires_physical_gate(path):
+    """Read the string markers in a PyTorch archive without deserializing it."""
+    if not zipfile.is_zipfile(path):
+        return False
+    with zipfile.ZipFile(path) as archive:
+        metadata = [info for info in archive.infolist() if info.filename.endswith('/data.pkl')]
+        if not metadata:
+            return False
+        require(len(metadata) == 1 and metadata[0].file_size <= 32 * 1024 * 1024,
+                'Unexpected checkpoint archive metadata')
+        return any(isinstance(value, str) and value in ('dense19-fresh-map-full-finetune-v1', 'publication_baseline')
+                   for _, value, _ in pickletools.genops(archive.read(metadata[0])))
+
+
+def validate_physical_gate(args, evaluation, checkpoint_hash, epoch):
+    run = args.checkpoint.resolve().parent
+    identity_path = run / 'identity.json'
+    identity = read_json(identity_path) if identity_path.is_file() else {}
+    if (evaluation.get('selection_policy') != 'stella-physical-selection-v1'
+            and 'publication_baseline' not in identity
+            and identity.get('optimization_recipe') != 'dense19-fresh-map-full-finetune-v1'
+            and not checkpoint_requires_physical_gate(args.checkpoint)):
+        return
+    freeze_path = run / 'physical-selection-final.json'
+    require(freeze_path.is_file(), 'Publication requires the frozen development selection from the improved run')
+    freeze = read_json(freeze_path)
+    selection_path = run / f'selection-{epoch:03d}.json'
+    job_root = run / 'evaluation-jobs'
+    job_path = job_root / f'epoch-{epoch:03d}.json'
+    status = read_json(job_root / f'status-{epoch:03d}.json')
+    expected = dict(schema='stella-physical-selection-final-v1', split='development', complete=True,
+                    eligible=True, epoch=epoch, checkpoint_sha256=checkpoint_hash, total_epochs=150,
+                    evaluation_sha256=sha256(args.evaluation), selection_sha256=sha256(selection_path),
+                    identity_sha256=sha256(identity_path), reference=identity.get('publication_baseline'))
+    require(all(freeze.get(k) == v for k, v in expected.items())
+            and freeze['reference'] and freeze.get('candidate') == read_json(selection_path)
+            and freeze.get('criteria') and all(value is True for value in freeze['criteria'].values())
+            and evaluation.get('selection_policy') == 'stella-physical-selection-v1'
+            and freeze['candidate']['historical_score_percent'] > 2.90 + 1e-8,
+            'Publication requires the eligible frozen selection and exact development Full60 evidence')
+    status_fields = {key: freeze[key] for key in ('epoch', 'checkpoint_sha256', 'evaluation_sha256', 'selection_sha256')}
+    status_fields.update(state='complete', stage='complete', job_sha256=sha256(job_path))
+    require(all(status.get(k) == v for k, v in status_fields.items()),
+            'Independent evaluator did not seal the exact selected development evidence')
+    require(getattr(args, 'reserved_results', None) is not None,
+            'Provide the separately completed --reserved-results for the frozen checkpoint')
+    reserved = read_json(args.reserved_results)
+    reserved_fields = dict(schema='stella-final20-new-layouts-v1', split='reserved_test', complete=True,
+                           registered_layouts=20, registered_flights=60, selection_eligible=False,
+                           simulator_only=True, teacher_used=False, supervisor_used=False,
+                           epoch=epoch, checkpoint_sha256=checkpoint_hash, selection_sha256=sha256(freeze_path))
+    flights = reserved.get('flights', [])
+    require(all(reserved.get(k) == v for k, v in reserved_fields.items())
+            and len(flights) == 60 and len({flight['episode_id'] for flight in flights}) == 60
+            and len({flight['layout_id'] for flight in flights}) == 20
+            and all(flight.get('split') == 'reserved_test' for flight in flights),
+            'Reserved evidence is incomplete or differs from the frozen checkpoint')
+
+
 def validate(args):
     for path in [args.checkpoint, args.summary, args.evaluation, args.route_manifest, args.card]:
         require(path.is_file() and not path.is_symlink(), 'Publication inputs must be regular files')
@@ -41,6 +102,7 @@ def validate(args):
     require(summary.get('complete') is True and summary.get('valid') is True,
             'Evaluation summary must be complete and valid')
     require(evaluation.get('complete') is True, 'Raw evaluation is incomplete')
+    validate_physical_gate(args, evaluation, checkpoint_hash, epoch)
     counts = Counter(flight['status'] for flight in evaluation['flights'])
     require(summary.get('flights') == len(evaluation['flights'])
             and all(summary.get('counts', {}).get(status, 0) == count
@@ -191,6 +253,7 @@ def main():
     parser.add_argument('--upload', action='store_true', help='Explicitly upload from Studio')
     parser.add_argument('--create', action='store_true', help='Allow creation, private only')
     parser.add_argument('--receipt', type=Path)
+    parser.add_argument('--reserved-results', type=Path, help='Separate final test evidence for a physical selection')
     args = parser.parse_args()
     checkpoint_hash, epoch, files = validate(args)
     if not args.upload:

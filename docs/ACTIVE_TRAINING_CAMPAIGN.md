@@ -1,8 +1,40 @@
 # Active simulator navigation campaign
 
-## Targeted recovery restart and asynchronous evaluation (2026-11-10)
+## November 29 improved simulator campaign
 
-Latest authorization supersedes the older continuation below: stop the old
+The current recipe is one 150-epoch imitation-learning run on the Mac Studio. It uses a 224 × 224 camera image, a 96 × 96 three-channel Stella map, and 19 pre-action telemetry values. The ideal simulator position, heading, and velocity supply goal-relative features. The low-level controller holds altitude. All flight outcomes in this campaign are simulated.
+
+### What changes in the learner
+
+Start the visual backbone, telemetry network, recurrent policy and action head from the pinned Recovery96 parent. Reinitialize the map encoder under the registered seed because Stella landmarks have different semantics from the earlier metric occupancy map. All layers can train from epoch one. The measured **2.90** is the transferred-parent development reference before the encoder reset. The **60.25** score used the historical observation pipeline. The contribution of each individual input change to that gap remains uncertain.
+
+The base recordings preserve the 203 training, 140 validation and 20 development split. Additional training geometry uses independent seeds. On those approaches the predecessor drives the simulator and a memoryless expert is queried at the state actually reached. The recurrent learner sees the original prefix and receives supervised loss only on the labeled suffix. A correction example records an expert's advice even when the predecessor subsequently crashes. The base dataset and checkpoint are pinned in the [restore instructions](SIMULATOR_GPS_RUN.md).
+
+### Added demonstrations and localization checks
+
+The additional corpus contains 20 training layouts, one per family, including training siblings of all 12 full-course collision families from the transferred-parent evaluation. Across 3,398 controls, 3,198 have expert labels and 200 supply recurrent context. Each of four lighting and material regimes appears five times. The learner collided on three approaches and reached the collection time limit on 17. Nine flights experienced tracking loss after a fix; 593 supervised observations occurred during those loss intervals. The corpus manifest SHA-256 is `fc3b247e9fee02c6a53596f3dc81fade012c499f40a7e85a55a44e1d6ad54719`.
+
+OpenVINS produced causal observations for all 3,968 frames of four recorded validation flights. Their terminal goal errors were 0.98, 2.20, 6.22 and 1.36 metres, above the 0.22 m tolerance. These results keep OpenVINS out of this run's goal inputs. Fixed-trajectory feature comparisons, closed-loop input ablations and unassisted score measurements answer different questions. See the [localization audit](HELDOUT_LOCALIZATION.md) and [appearance and supervisor diagnostics](SIMULATOR_STRESS_DIAGNOSTICS.md).
+
+### What the parent actually used
+
+On three matched development full-course starts the transferred parent produced two collisions and one timeout with all inputs, three collisions with a blank map, and three exits in each of the Stella-goal and geometry-masked conditions. None finished. Changing the map changed outcomes, but this small comparison does not establish a beneficial map contribution. Repeat `python -m drone_nav.simulator_input_ablation` on the selected trained policy. Each live trial recomputes its own observations from its own trajectory.
+
+On four fixed recorded validation histories, replacing GPS-derived telemetry with causal OpenVINS telemetry changed mean absolute normalized forward, sideways and yaw commands by 0.131, 0.063 and 0.065. These are action differences on identical recorded images and maps. Closed-loop OpenVINS flight remains unqualified.
+
+### How to judge this run
+
+Every fifth epoch queues 60 development flights plus the registered exact training starts. Rank the checkpoints on full-course holds, collisions, exits and median terminal distance in metres. Read the historical index alongside those physical outcomes. The minimum publication criteria require more full-course holds, a closer median full-course endpoint, no increase in full-course or overall collisions, and an index above 2.90. A complete 150-epoch run gives 30 development checkpoints. Only a frozen eligible selection can enter the separate final suite.
+
+The final suite commits to 20 fresh layout seeds and three launch scenarios per layout. Its registration was frozen before training under SHA-256 `7a0b2e8a81221da3a7d2dc20a57c407dfb3485812a5af2ac8efa2baeda8e31f4`. Keep the protected reservation on the Studio. Do not use final traces for choosing checkpoints, labeling corrections or adjusting this recipe. Physical guards and altered-appearance diagnostics have separate outputs from the standard unassisted score.
+
+### Manual operation
+
+Use the staged improved-run launcher after the Studio is free. The check mode verifies the checkpoint, original inputs, correction manifest and hashes. The Start command writes a separate experiment and preserves the earlier unified run. Optimizer state, per-epoch checkpoints and the asynchronous evaluation queue are local to this run. Use the exact staged source for resume.
+
+## Archived November 10 Recovery96 restart
+
+The November 10 instructions superseded an earlier continuation: stop the old
 learner after a saved epoch, add targeted finish and wall recoveries, restart
 from the verified highest-index checkpoint, and evaluate immutable snapshots
 every five epochs while learning continues. The old turn/finish branch was

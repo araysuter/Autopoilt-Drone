@@ -282,6 +282,7 @@ def _resume_flights(path, result, plan):
             'mapper_realtime_target_fps', 'outcome_points'))
             or any(key in previous and previous[key] != result[key] for key in ('engine_identity', 'slam_size'))
             or previous.get('goal_estimator') != result.get('goal_estimator')
+            or previous.get('selection_policy') != result.get('selection_policy')
             or previous.get('goal_history_sensor') != result.get('goal_history_sensor')
             or previous.get('goal_velocity_sensor') != result.get('goal_velocity_sensor')
             or previous.get('goal_sensor') != result.get('goal_sensor')
@@ -300,7 +301,7 @@ def _resume_flights(path, result, plan):
 
 
 def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, slam_size, mapper_config, guard,
-             resume_from=None, engine_identity=None):
+             resume_from=None, engine_identity=None, selection_policy=None):
     from .dense_stella import DENSE_CONFIG
     if bool(getattr(model, 'dense_maps', False)) != (mapper_config == DENSE_CONFIG):
         raise ValueError('Full60 model and live mapper profiles differ')
@@ -326,6 +327,8 @@ def evaluate(model, routes, output, checkpoint_sha256, epoch, *, slam_factory, s
               'flights': [], 'complete': False, 'score': None,
               'score_definition': '0.7 baseline + 0.15 overshoot + 0.15 cross-track outcome index',
               'outcome_points': OUTCOME_POINTS}
+    if selection_policy is not None:
+        result['selection_policy'] = selection_policy
     if getattr(model, 'gps_goal', False):
         result['goal_sensor'] = simulator_gps.identity()
     if getattr(model, 'goal_history', False):

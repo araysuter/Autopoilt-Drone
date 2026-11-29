@@ -75,7 +75,7 @@ def run(config_path):
     paths = {key: Path(value).resolve(strict=True) for key, value in config['inputs'].items()}
     if config['parent_sha256'] != PARENT_SHA256 or digest(paths['parent']) != PARENT_SHA256:
         raise ValueError('Pinned 60.25 parent differs')
-    bank = config_path.resolve().parent / 'dense-maps'
+    bank = paths.get('dense_maps', config_path.resolve().parent / 'dense-maps')
     bank_id = dense_stella_data.read_identity(bank)
     gps_raw = (paths['gps_dataset'] / 'index.json').read_bytes()
     index = json.loads(gps_raw)
@@ -86,8 +86,17 @@ def run(config_path):
         raise ValueError('Simulator sensor, catalogue or dense mapper bank differs')
     if not torch.backends.mps.is_available() or os.getenv('PYTORCH_ENABLE_MPS_FALLBACK') == '1':
         raise ValueError('Preflight requires MPS with CPU fallback disabled')
+    fresh_map = config.get('fresh_map_encoder', False)
+    if fresh_map:
+        torch.manual_seed(20261123)
     model = RealSlamPolicy(map_size=96, goal_velocity=True, goal_history=True, dense_maps=True)
-    load_warmstart(model, torch.load(paths['parent'], map_location='cpu', weights_only=False))
+    saved = torch.load(paths['parent'], map_location='cpu', weights_only=False)
+    if fresh_map:
+        from .improved_campaign_recipe import initialize_policy
+        initialize_policy(model, saved, fresh_map_encoder=True)
+    else:
+        load_warmstart(model, saved)
+    del saved
     model.to('mps').eval()
     result = dict(schema='unified150-teacher-forced-inference-v1', simulator_only=True,
                   verification='teacher-forced recorded observations; zero GRU state at window start',
@@ -101,6 +110,24 @@ def run(config_path):
                                        manifest_sha256=manifest_sha, episode_sha256=row['sha256'],
                                        **compare_window(model, episode, start, 'mps'))
         del episode
+    if fresh_map:
+        result.update(optimization_recipe='dense19-fresh-map-full-finetune-v1', initialization_seed=20261123,
+                      optimizer_steps=0, trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad))
+    if 'improved_corrections' in paths:
+        from .catalog_collection import load_catalog
+        from .improved_campaign_recipe import correction_records
+        _, routes = load_catalog(paths['catalog'])
+        rows, checksum = correction_records(paths['improved_corrections'], PARENT_SHA256, bank_id['stella'], routes)
+        if checksum != config['improved_corrections_sha256']:
+            raise ValueError('Training correction manifest differs during forward preflight')
+        checks = []
+        for row in rows:
+            episode = load_episode(row, map_size=96)
+            checks.append(dict(route_id=row['route_id'], episode_controls=row['n'],
+                               supervised_controls=row['n'] - row['takeover_step'], episode_sha256=row['sha256'],
+                               **compare_window(model, episode, row['takeover_step'], 'mps')))
+            del episode
+        result['sources']['on_policy_recovery'] = dict(manifest_sha256=checksum, episodes=checks)
     if dense_stella_data.read_identity(bank) != bank_id:
         raise ValueError('Dense bank changed during preflight')
     return result

@@ -4,7 +4,7 @@ This repository contains the simulator, data collection and replay tools, policy
 
 ## Current simulator experiment
 
-The staged 150-epoch experiment uses 224 × 224 camera images, three 96 × 96 Stella map channels and 19 telemetry values per control step. The policy starts from the Recovery96 checkpoint that scored 60.25 with its historical inputs. Before training with the new inputs, that checkpoint scored 2.90 across 60 development flights. Each fifth training epoch queues another closed-loop evaluation. The supported learner and flight worker currently run on macOS with PyTorch MPS. [Unified run and preflight instructions](docs/SIMULATOR_GPS_RUN.md#unified-150-epoch-simulator-run)
+The current [improved 150-epoch campaign](docs/ACTIVE_TRAINING_CAMPAIGN.md) adds learner-visited correction states, a fresh map encoder and physical checkpoint selection. The policy uses 224 × 224 camera images, three 96 × 96 Stella map channels and 19 telemetry values per control step. The policy starts from the Recovery96 checkpoint that scored 60.25 with its historical inputs. Before training with the new inputs, that checkpoint scored 2.90 across 60 development flights. Each fifth training epoch queues another closed-loop evaluation. The supported learner and flight worker currently run on macOS with PyTorch MPS. [Unified run and preflight instructions](docs/SIMULATOR_GPS_RUN.md#unified-150-epoch-simulator-run)
 
 | Location | Contents |
 | --- | --- |
