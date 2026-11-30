@@ -91,7 +91,7 @@ def commands(config, paths, root):
     run = root / 'runs' / 'combined'
     python = [sys.executable, '-u', '-m']
     epochs = str(config.get('epochs', 50))
-    train = python + ['drone_nav.real_slam_campaign_training', *common, '--output', str(run),
+    train = python + ['drone_nav.mps_campaign_learner', *common, '--output', str(run),
                       '--arm', 'combined', '--parent-sha256', config['parent_sha256'], '--dataset-contract', DATA_CONTRACT,
                       '--async-evaluations', '--map-size', str(config.get('map_size', 96)), '--epochs', epochs, '--total-epochs', epochs, '--batch-size', '2',
                       '--chunk-size', '32', '--loader-workers', '0', '--episode-cache-gib', '0']
