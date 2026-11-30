@@ -26,3 +26,37 @@ def test_missing_gradient_still_rejected():
     model = torch.nn.Linear(2, 1)
     with pytest.raises(RuntimeError, match='without gradients'):
         check_gradient_presence(model)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason='requires Apple GPU')
+@pytest.mark.parametrize('persistent', [False, True])
+def test_skip_preserves_adam_state_and_bounds_recovery(monkeypatch, persistent):
+    from drone_nav import mps_campaign_learner as learner
+    model = torch.nn.Linear(1, 1, bias=False, device='mps')
+    optimizer = torch.optim.AdamW(model.parameters(), lr=.01)
+    progress_counts = []
+
+    def batches(model, optimizer, *, progress):
+        for index, value in enumerate([1., float('nan'), float('nan') if persistent else 1.,
+                                       float('nan') if persistent else 1.], 1):
+            p = model.weight
+            p.grad = torch.full_like(p, value)
+            before = p.detach().clone()
+            state = {k: v.clone() for k, v in optimizer.state[p].items()}
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+            optimizer.step()
+            if not math.isfinite(value):
+                assert torch.equal(before, p)
+                assert all(torch.equal(v, optimizer.state[p][k]) for k, v in state.items())
+            progress({'updates': index}, 4)
+        return {'optimizer_steps': index}
+
+    monkeypatch.setattr(learner, '_run_epoch', batches)
+    def run():
+        return learner.resilient_epoch(model, optimizer, progress=lambda t, _: progress_counts.append(t['updates']))
+    if persistent:
+        with pytest.raises(RuntimeError, match='recovery budget'):
+            run()
+    else:
+        assert run() == {'optimizer_steps': 3, 'skipped_invalid_batches': 1}
+        assert progress_counts == [1, 1, 2, 3]
