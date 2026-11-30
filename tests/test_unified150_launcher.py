@@ -36,7 +36,7 @@ def test_unified_learner_and_worker_share_map_and_horizon(launcher, tmp_path, mo
     from drone_nav import real_slam_campaign_training as trainer
     parsed = []
     monkeypatch.setattr(trainer, 'run', parsed.append)
-    trainer.main(learner[learner.index('drone_nav.real_slam_campaign_training') + 1:])
+    trainer.main(learner[learner.index('drone_nav.mps_campaign_learner') + 1:])
     assert parsed[0].goal_history and parsed[0].goal_velocity
     assert parsed[0].dense_maps == tmp_path / 'dense-maps'
     assert parsed[0].epochs == parsed[0].total_epochs == 150
