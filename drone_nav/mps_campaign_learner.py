@@ -41,9 +41,53 @@ def check_gradient_presence(model):
         raise RuntimeError(f'Trainable parameters without gradients: {missing}')
 
 
+_run_epoch = campaign.run_epoch
+
+
+def resilient_epoch(model, optimizer, *args, progress, **kwargs):
+    """Discard a whole invalid minibatch before AdamW sees it; retain honest counts."""
+    skipped = 0
+    consecutive = 0
+    discard = False
+    step = optimizer.step
+
+    def checked_clip(*clip_args, **options):
+        nonlocal discard, consecutive, skipped
+        try:
+            result = clip_grad_norm(*clip_args, **options)
+        except FloatingPointError:
+            consecutive += 1
+            skipped += 1
+            invalid = [name for name, p in model.named_parameters()
+                       if p.grad is not None and not torch.isfinite(p.grad).all().item()]
+            print(f'Discarding invalid minibatch {skipped}; affected parameters: {invalid}', flush=True)
+            optimizer.zero_grad(set_to_none=True)
+            if consecutive >= 3 or skipped > 16:
+                raise RuntimeError('Repeated invalid gradients exceeded the per-epoch recovery budget')
+            discard = True
+            return
+        consecutive = 0
+        discard = False
+        return result
+
+    def safe_step():
+        if not discard:
+            return step()
+
+    def report(totals, budget):
+        progress(dict(totals, updates=totals['updates'] - skipped), budget)
+
+    with patch.object(torch.nn.utils, 'clip_grad_norm_', checked_clip), patch.object(
+            optimizer, 'step', safe_step):
+        metrics = _run_epoch(model, optimizer, *args, progress=report, **kwargs)
+    metrics['optimizer_steps'] -= skipped
+    metrics['skipped_invalid_batches'] = skipped
+    return metrics
+
+
 if __name__ == '__main__':
     # Scope the backend workaround to the learner process. The registered
     # checkpoint reader and asynchronous simulator run in separate processes.
-    with patch.object(torch.nn.utils, 'clip_grad_norm_', clip_grad_norm), patch.object(
+    with patch.object(campaign, 'run_epoch', resilient_epoch), patch.object(
             campaign, 'finite_gradients', check_gradient_presence):
         campaign.main()
