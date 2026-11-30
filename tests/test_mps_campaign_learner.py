@@ -19,3 +19,10 @@ def test_mps_clipping_preserves_finite_direction_and_rejects_invalid_gradients(v
     norm = clip_grad_norm([parameter], 1., error_if_nonfinite=True)
     assert norm.item() == pytest.approx(math.sqrt(2) * value)
     torch.testing.assert_close(parameter.grad.cpu(), torch.tensor([1., -1.]) / math.sqrt(2))
+
+
+def test_missing_gradient_still_rejected():
+    from drone_nav.mps_campaign_learner import check_gradient_presence
+    model = torch.nn.Linear(2, 1)
+    with pytest.raises(RuntimeError, match='without gradients'):
+        check_gradient_presence(model)

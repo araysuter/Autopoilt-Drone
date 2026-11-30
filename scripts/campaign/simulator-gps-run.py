@@ -24,6 +24,9 @@ def validate_recipe(config):
     epochs = config.get('epochs', 50)
     if type(epochs) is not int or epochs not in (50, 150):
         raise ValueError('Select the 50 or 150 epoch schedule')
+    target = config.get('stop_after_epoch', epochs)
+    if type(target) is not int or not 5 <= target <= epochs:
+        raise ValueError('Stop epoch must fall between the first evaluation and the schedule end')
     if config.get('fresh_map_encoder') and not (config.get('dense_stella') and config.get('goal_history')):
         raise ValueError('Fresh map initialization requires a dense history policy')
     if config.get('goal_history') and not config.get('goal_velocity'):
@@ -91,9 +94,10 @@ def commands(config, paths, root):
     run = root / 'runs' / 'combined'
     python = [sys.executable, '-u', '-m']
     epochs = str(config.get('epochs', 50))
+    target = str(config.get('stop_after_epoch', epochs))
     train = python + ['drone_nav.mps_campaign_learner', *common, '--output', str(run),
                       '--arm', 'combined', '--parent-sha256', config['parent_sha256'], '--dataset-contract', DATA_CONTRACT,
-                      '--async-evaluations', '--map-size', str(config.get('map_size', 96)), '--epochs', epochs, '--total-epochs', epochs, '--batch-size', '2',
+                      '--async-evaluations', '--map-size', str(config.get('map_size', 96)), '--epochs', target, '--total-epochs', epochs, '--batch-size', '2',
                       '--chunk-size', '32', '--loader-workers', '0', '--episode-cache-gib', '0']
     for flag in ('cap_correction_replay', 'goal_velocity', 'goal_history', 'fresh_map_encoder'):
         if config.get(flag, False):
@@ -109,6 +113,9 @@ def commands(config, paths, root):
         train.append('--restart-before-first-epoch')
     flights = python + ['drone_nav.real_slam_async_flights', *common, '--root', str(root), '--arms', 'combined',
                         '--through-epoch', epochs, '--coordinator-pid', str(os.getpid())]
+    if target != epochs:
+        flights[flights.index('drone_nav.real_slam_async_flights')] = 'drone_nav.staged_campaign_flights'
+        flights.extend(('--stop-after-epoch', target))
     if 'improved_corrections' in paths:
         train.extend(('--improved-corrections', str(paths['improved_corrections']),
                       '--improved-corrections-sha256', config['improved_corrections_sha256']))

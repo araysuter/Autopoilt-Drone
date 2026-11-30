@@ -535,7 +535,7 @@ def campaign_snapshot(root):
     if type(epochs) is not int or not 5 <= epochs <= 50:
         epochs = 50
     if unified_identity:
-        epochs = launch.get('epochs', 50)
+        epochs = launch.get('stop_after_epoch', launch.get('epochs', 50))
     updated = finite(scheduler.get('updated_unix'))
     arms = []
     for name in arm_names:
@@ -553,7 +553,7 @@ def campaign_snapshot(root):
         status = read(directory / 'status.json')
         if unified_identity:
             identity_matches = (trust == unified_identity and map_size == launch.get('map_size', 96)
-                                and identity.get('total_epochs') == epochs
+                                and identity.get('total_epochs') == launch.get('epochs', 50)
                                 and identity.get('gps_index_sha256') == launch['index_sha256'])
             queue_state = _OLD.public_text(status.get('stage'))
             updated = finite(status.get('updated'))

@@ -75,3 +75,17 @@ def test_failed_replay_cannot_start_training(launcher, tmp_path, monkeypatch):
     monkeypatch.setattr(sys, 'argv', ['start', str(config), '--start'])
     with pytest.raises(ValueError, match='bad input'):
         launcher.main()
+
+
+def test_shortened_training_keeps_optimizer_schedule_and_bounds_evaluations(launcher, tmp_path):
+    inputs = {key: tmp_path/key for key in ('data', 'catalog', 'bridge', 'vocabulary',
+                                           'parent', 'gps_dataset', 'jitter_manifest', 'recovery_manifest')}
+    config = dict(recipe(), stop_after_epoch=94)
+    launcher.validate_recipe(config)
+    learner, worker = launcher.commands(config, inputs, tmp_path)
+    assert learner[learner.index('--epochs') + 1] == '94'
+    assert learner[learner.index('--total-epochs') + 1] == '150'
+    assert 'drone_nav.staged_campaign_flights' in worker
+    assert worker[worker.index('--stop-after-epoch') + 1] == '94'
+    with pytest.raises(ValueError):
+        launcher.validate_recipe(dict(config, stop_after_epoch=151))
