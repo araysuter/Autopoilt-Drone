@@ -4,6 +4,10 @@
 
 The current recipe is one 150-epoch imitation-learning run on the Mac Studio. It uses a 224 × 224 camera image, a 96 × 96 three-channel Stella map, and 19 pre-action telemetry values. The ideal simulator position, heading, and velocity supply goal-relative features. The low-level controller holds altitude. All flight outcomes in this campaign are simulated.
 
+On November 30 the run was shortened to 75 additional epochs from saved epoch 19. The Studio launch file sets `stop_after_epoch` to 94. It retains the original optimizer schedule and checkpoint identity, saves the epoch-94 weights, and scores each fifth epoch through 90. The private final-test and model-publication tools still require a completed 150-epoch selection. The shortened run can be compared on development flights.
+
+The learner checks for missing gradients and uses the clipping norm to detect invalid values before each optimizer update. If the MPS norm overflows, it recomputes that reduction in double precision on CPU, logs the norm, and applies the original clipping threshold. A confirmed non-finite gradient stops the learner.
+
 ### What changes in the learner
 
 Start the visual backbone, telemetry network, recurrent policy and action head from the pinned Recovery96 parent. Reinitialize the map encoder under the registered seed because Stella landmarks have different semantics from the earlier metric occupancy map. All layers can train from epoch one. The measured **2.90** is the transferred-parent development reference before the encoder reset. The **60.25** score used the historical observation pipeline. The contribution of each individual input change to that gap remains uncertain.

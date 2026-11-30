@@ -34,8 +34,16 @@ def clip_grad_norm(parameters, max_norm, norm_type=2., error_if_nonfinite=False,
     return torch.tensor(norm, dtype=torch.float64)
 
 
+def check_gradient_presence(model):
+    # The immediately following checked L2 reduction already rejects NaN/Inf.
+    missing = [name for name, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    if missing:
+        raise RuntimeError(f'Trainable parameters without gradients: {missing}')
+
+
 if __name__ == '__main__':
     # Scope the backend workaround to the learner process. The registered
     # checkpoint reader and asynchronous simulator run in separate processes.
-    with patch.object(torch.nn.utils, 'clip_grad_norm_', clip_grad_norm):
+    with patch.object(torch.nn.utils, 'clip_grad_norm_', clip_grad_norm), patch.object(
+            campaign, 'finite_gradients', check_gradient_presence):
         campaign.main()
