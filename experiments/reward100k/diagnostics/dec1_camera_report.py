@@ -24,7 +24,10 @@ parser.add_argument('--depth-pair', required=True, type=Path, help='Registered t
 parser.add_argument('--output', required=True, type=Path)
 parser.add_argument('--font-dir', type=Path, help='Directory containing Arial.ttf and Arial Bold.ttf')
 args = parser.parse_args()
-trial = json.loads(args.trial.read_text())
+trial_data = args.trial.read_bytes()
+if sha256(trial_data).hexdigest() != '73def0fe5e30f1f5bcc3bee2651a102cd6e416968977ec329a81bbf30600b131':
+    parser.error('Expected the complete December 1 development flight receipt')
+trial = json.loads(trial_data)
 audit_data = args.audit.read_bytes()
 if sha256(audit_data).hexdigest() != '1634b037453108a09f2dfe4da79758ae134213e7e8155d5bb5ab0978bf23c246':
     parser.error('Expected the registered December 1 training audit')
@@ -204,7 +207,7 @@ header('03   /   THE NEXT EXPERIMENT','Give depth and SLAM different jobs.',
        'Keep the steering code that finished the courses. Change one source of information at a time.')
 rows=[
     ('Depth from RGB','How far away is that obstacle?',
-     'Use the image to estimate distances. Test close posts first. In three training views, all 68 rays that hit a pole within one metre were estimated to be farther away.'),
+     'On 735 nearby readings, a narrower camera view cut average distance error from 1.09 m to 0.44 m. The tradeoff is that the camera sees less to either side.'),
     ('Motion from SLAM','Where was the camera when it saw it?',
      'Use estimated position and heading to line up past views. Stella tracks visible landmarks. A blank patch could still be a wall, and its one-camera distance scale can drift.'),
     ('A local map and planner','Which gap can the drone use next?',
