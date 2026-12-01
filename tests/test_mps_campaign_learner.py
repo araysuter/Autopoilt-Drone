@@ -60,3 +60,10 @@ def test_skip_preserves_adam_state_and_bounds_recovery(monkeypatch, persistent):
     else:
         assert run() == {'optimizer_steps': 3, 'skipped_invalid_batches': 1}
         assert progress_counts == [1, 1, 2, 3]
+
+
+def test_visual_gradient_bound_preserves_invalid_values():
+    from drone_nav.mps_campaign_learner import bound_visual_gradient
+    x = torch.tensor([-3., .2, 4., float('inf'), float('nan')])
+    torch.testing.assert_close(bound_visual_gradient(x),
+                               torch.tensor([-1., .2, 1., float('inf'), float('nan')]), equal_nan=True)
