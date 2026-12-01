@@ -1,0 +1,60 @@
+--- a/src/stella_vslam/util/random_array.cc
++++ b/src/stella_vslam/util/random_array.cc
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <functional>
+ #include <cassert>
++#include <cstdint>
+ 
+ namespace stella_vslam {
+ namespace util {
+@@ -23,13 +24,27 @@
+     }
+ }
+ 
++// The standard deliberately leaves uniform_int_distribution and shuffle algorithms
++// implementation-defined. Consume the same mt19937 bits with both libc++ and
++// libstdc++ so matched RANSAC hypotheses have the same row indices.
++static std::uint32_t bounded_draw(std::mt19937& rng, std::uint32_t maximum) {
++    if (maximum == 0) return 0;
++    std::uint32_t mask = maximum;
++    for (unsigned shift = 1; shift < 32; shift *= 2) mask |= mask >> shift;
++    std::uint32_t sample;
++    do {
++        sample = static_cast<std::uint32_t>(rng()) & mask;
++    } while (sample > maximum);
++    return sample;
++}
++
+ template<typename T>
+ std::vector<T> create_random_array(const size_t size, const T rand_min, const T rand_max,
+                                    std::mt19937& random_engine) {
+     assert(rand_min <= rand_max);
+     assert(size <= static_cast<size_t>(rand_max - rand_min + 1));
+ 
+-    std::uniform_int_distribution<T> uniform_int_distribution(rand_min, rand_max);
++    const auto range = static_cast<std::uint32_t>(static_cast<std::int64_t>(rand_max) - rand_min);
+ 
+     // Create a random sequence slightly larger than the 'size' (because duplication possibly exists)
+     const auto make_size = static_cast<size_t>(size * 1.2);
+@@ -40,7 +55,7 @@
+     while (v.size() != size) {
+         // Add random integer values
+         while (v.size() < make_size) {
+-            v.push_back(uniform_int_distribution(random_engine));
++            v.push_back(static_cast<T>(static_cast<std::int64_t>(rand_min) + bounded_draw(random_engine, range)));
+         }
+ 
+         // Sort to remove duplicates so that the last iterator of the deduplicated sequence goes into 'unique_end'
+@@ -57,7 +72,10 @@
+     }
+ 
+     // Shuffle because they are in ascending order
+-    std::shuffle(v.begin(), v.end(), random_engine);
++    for (std::size_t i = 0; i + 1 < v.size(); ++i) {
++        const auto remaining = static_cast<std::uint32_t>(v.size() - i - 1);
++        std::swap(v[i], v[i + bounded_draw(random_engine, remaining)]);
++    }
+ 
+     return v;
+ }
