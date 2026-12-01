@@ -26,6 +26,8 @@ We tested 48 same-pose views from eight separate training layouts against simula
 
 A fixed central crop to about 60° gave the same model a view closer to its training camera. On the same 735 nearby rays visible both ways, average absolute error fell from 1.09 m to 0.44 m. Of the 68 close pole readings, 30 still fell on the wrong side of the one-metre threshold. The crop also loses the peripheral view and introduced four false near readings on 2,380 farther rays. An improvement on aligned frames needs a separate flight comparison. [Original training camera geometry](https://github.com/DepthAnything/Depth-Anything-V2/blob/a561b849ebae10a6f5ef49e26c83cbbcd36c71bf/metric_depth/dataset/hypersim.py)
 
+We then flew both original RGB collision layouts and two successful controls with that narrower view. Holds increased from 2/4 to 3/4 on this targeted set. Double Chicane reached the goal in 158.15 s after the full-view version had collided. Wide Slalom collided again. Orchard Rows and Dense Forest retained their holds and each took about 31 s longer. Exact forward depth finished 4/4. These four cases deliberately included both baseline collisions. The next comparison should retain the wide view and improve the distance estimates near its centre, then test all twenty layouts.
+
 Depth Anything 3 Metric Large is an alternative for an offline comparison. It explicitly relates predicted depth to the camera focal length, and its 350 million parameters make measured runtime important before considering it for a small computer. The flight and range results above apply to the tested Small model only. [DA3 Metric Large model card](https://huggingface.co/depth-anything/DA3METRIC-LARGE)
 
 ## Where SLAM fits
