@@ -67,6 +67,11 @@ def observed_waypoint(ranges, goal):
     cost += .65 * (RADIAL > ranges[BEARING] + .15)
     margin = min(.40, max(.15, clearance[HALF, HALF] - .04))
     cost[clearance < margin] = np.inf
+    return waypoint_from_cost(cost, goal)
+
+
+def waypoint_from_cost(cost, goal):
+    """First four grid steps on the minimum-cost local path toward the goal."""
     src, dst, dist = EDGES
     weights = .5 * (cost.ravel()[src] + cost.ravel()[dst]) * dist
     allowed = np.isfinite(weights)

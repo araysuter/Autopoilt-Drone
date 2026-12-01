@@ -3,6 +3,7 @@ import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import copy
+import fcntl
 import hashlib
 import json
 import multiprocessing as mp
@@ -24,12 +25,17 @@ from ppo_v3_env import worker
 import reward_v3
 
 CONTRACT = 'live-stella-ppo-v3'
+CAMERA_CONTRACT = 'camera-map-ppo-wide-rgb-dual-depth-stella-v1'
 LIDAR_CONTRACT = 'live-stella-planar-lidar-residual-ppo-v1'
 
 
 def action_contract(cfg):
     if cfg.action_prior == 'none':
         return dict(contract=CONTRACT, action_prior='none')
+    if cfg.action_prior == 'camera-map':
+        return dict(contract=CAMERA_CONTRACT, action_prior='camera-map', residual_scale=cfg.residual_scale,
+                    depth_interval=cfg.depth_interval, depth_profile='full90+center60-pinhole',
+                    navigation_source='causal-metric-rgbd-stella', policy_rgb='full-fov')
     from range_control import CONTRACT as sensor_contract, RESIDUAL_CONTRACT
     return dict(contract=LIDAR_CONTRACT, action_prior='lidar', sensor_contract=sensor_contract,
                 residual_contract=RESIDUAL_CONTRACT, residual_scale=cfg.residual_scale)
@@ -44,7 +50,12 @@ def parse_args():
     p.add_argument('--vocabulary', default='linux-stella/orb_vocab.fbow')
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--device', choices=['cuda','mps','cpu'], required=True)
-    p.add_argument('--action-prior',choices=('none','lidar'),default='none')
+    p.add_argument('--action-prior',choices=('none','lidar','camera-map'),default='none')
+    p.add_argument('--depth-weights',type=Path,help='Pinned local snapshot for the metric depth backend')
+    p.add_argument('--depth-interval',type=int,default=4)
+    p.add_argument('--wall-hours',type=float,help='Wall budget including interruptions; finish at the next completed rollout')
+    p.add_argument('--resume',action='store_true',help='Restore latest optimizer/learner checkpoint; reset flights explicitly')
+    p.add_argument('--advanced-routes',type=Path,help='Training-only expansion eligible after a verified original-20 gate')
     p.add_argument('--residual-scale',type=float,default=.1,help='Per-axis correction as a fraction of full control range')
     p.add_argument('--start-method',choices=('spawn','forkserver'),
                    default='spawn' if sys.platform=='darwin' else 'forkserver')
@@ -58,6 +69,7 @@ def parse_args():
     p.add_argument('--sequence', type=int, default=16)
     p.add_argument('--sequences-per-minibatch', type=int, default=4)
     p.add_argument('--max-episode-steps', type=int, default=3600)
+    p.add_argument('--advanced-episode-steps', type=int, default=5200)
     p.add_argument('--checkpoint-every', type=int, default=25)
     p.add_argument('--starts', choices=['mixed','full','suffix','recovery','fixed'], default='mixed')
     p.add_argument('--route-ids', nargs='+')
@@ -73,6 +85,14 @@ def parse_args():
     p.add_argument('--clip', type=float, default=.2)
     cfg = p.parse_args()
     if cfg.cycles is not None: cfg.steps = cfg.cycles*cfg.rollout*cfg.streams
+    if cfg.depth_interval < 1 or (cfg.wall_hours is not None and cfg.wall_hours<=0):
+        p.error('Depth interval and wall budget must be positive')
+    if cfg.action_prior=='camera-map' and not cfg.depth_weights:
+        p.error('Camera map requires a pinned local depth snapshot')
+    if cfg.advanced_routes and cfg.advanced_episode_steps<5000:
+        p.error('Expanded routes require a horizon of at least 250 simulator seconds')
+    if cfg.advanced_routes and cfg.action_prior!='camera-map':
+        p.error('Advanced-course gate requires the camera experiment contract')
     if min(cfg.steps,cfg.rollout,cfg.streams,cfg.passes,cfg.sequence,cfg.sequences_per_minibatch,
            cfg.max_episode_steps,cfg.checkpoint_every)<1:
         p.error('Budget, buffer sizes and intervals must be positive')
@@ -132,6 +152,7 @@ class Step:
     timeout_value: float = 0.
     advantage: float = 0.
     target: float = 0.
+    action_applied: bool = True
 
 
 class Learner:
@@ -142,10 +163,13 @@ class Learner:
         saved=torch.load(cfg.checkpoint,map_location='cpu',weights_only=False)
         self.model.load_state_dict(saved['model'],strict=True)
         contract=action_contract(cfg)
-        if saved.get('contract')==LIDAR_CONTRACT:
+        if cfg.action_prior=='camera-map' and saved.get('contract')==LIDAR_CONTRACT:
+            if saved['residual_scale']!=cfg.residual_scale:
+                raise ValueError('Camera residual warm start has a different scale')
+        elif saved.get('contract') in (CAMERA_CONTRACT,LIDAR_CONTRACT):
             if any(saved.get(k)!=v for k,v in contract.items()):
                 raise ValueError('Range residual checkpoint requires its original sensor and action scale')
-        elif cfg.action_prior=='lidar':
+        elif cfg.action_prior in ('lidar','camera-map'):
             # A direct velocity policy is not a trained residual. Preserve its visual encoder,
             # map and recurrent features, but begin at the deterministic controller.
             output=self.model.control[-1]
@@ -221,7 +245,8 @@ class Learner:
                 group=lane[t:t+cfg.sequence]
                 chunks[len(group)].append(group)
         all_rows=[r for lane in lanes for r in lane]
-        a=np.asarray([r.advantage for r in all_rows])
+        acted = [r.advantage for r in all_rows if r.action_applied]
+        a=np.asarray(acted or [0.])
         targets=np.asarray([r.target for r in all_rows])
         v=np.asarray([r.value for r in all_rows])
         explained=float(1-np.var(targets-v)/np.var(targets)) if targets.var()>1e-10 else None
@@ -303,24 +328,32 @@ class Learner:
         ref=dist(stack('ref_mean'),self.ref_logstd)
         logratio=current.log_prob(stack('sample')).sum(-1)-stack('old_logprob')
         ratio=logratio.exp()
-        approx_kl=(ratio-1-logratio).mean()
+        eligible=numbers('action_applied').float()
+        def policy_mean(values):
+            return (values*eligible).sum()/eligible.sum().clamp_min(1)
+        approx_kl=policy_mean(ratio-1-logratio)
         if not torch.isfinite(approx_kl):
             raise FloatingPointError('Nonfinite PPO ratio')
         if approx_kl.item()>1.5*cfg.target_kl:
             return None
         a=numbers('advantage')
-        policy_loss=-torch.minimum(ratio*a,ratio.clamp(1-cfg.clip,1+cfg.clip)*a).mean()
+        policy_loss=-policy_mean(torch.minimum(ratio*a,ratio.clamp(1-cfg.clip,1+cfg.clip)*a))
         value_loss=nn.functional.smooth_l1_loss(torch.stack(values,1),numbers('target'))
-        ref_kl=kl_divergence(current,ref).sum(-1).mean()
+        ref_kl=policy_mean(kl_divergence(current,ref).sum(-1))
         loss=policy_loss+value_loss+cfg.reference_kl_weight*ref_kl
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.actor,1.,error_if_nonfinite=True)
         torch.nn.utils.clip_grad_norm_(self.critic.parameters(),1.,error_if_nonfinite=True)
+        if not torch.any(eligible):
+            # Decoupled weight decay and Adam momentum must not move an actor
+            # on steps where the observer blocked every sampled command.
+            for parameter in self.actor:
+                parameter.grad = None
         self.opt.step()
         return dict(approx_kl=approx_kl.item(),reference_kl=ref_kl.item(),
-                    clip_fraction=((ratio-1).abs()>cfg.clip).float().mean().item(),value_loss=value_loss.item(),
-                    policy_loss=policy_loss.item(),latent_entropy=current.entropy().sum(-1).mean().item())
+                    clip_fraction=policy_mean(((ratio-1).abs()>cfg.clip).float()).item(),value_loss=value_loss.item(),
+                    policy_loss=policy_loss.item(),latent_entropy=policy_mean(current.entropy().sum(-1)).item())
 
     def save(self,cycle,steps,destination,identity):
         temp=destination.with_suffix('.tmp')
@@ -344,7 +377,7 @@ def stream_roles(cfg):
 def collect(learner, cfg, count, conns, obs, hidden, ref_hidden, roles):
     lanes=[[] for _ in conns]
     summaries=[]
-    totals, samples, tracked=Counter(),Counter(),Counter()
+    totals, samples, tracked, pose_status, applied_by_mode=Counter(),Counter(),Counter(),Counter(),Counter()
     while count:
         n=min(count,len(conns))
         result=learner.act(obs[:n],hidden[:n],ref_hidden[:n])
@@ -356,6 +389,8 @@ def collect(learner, cfg, count, conns, obs, hidden, ref_hidden, roles):
             terms,outcome,timeout_obs,summary=receive(conns[i])
             row=Step(hidden[i].clone(),hnew[i].clone(),features[i],states[i],rasters[i],latent[i],lp[i],ref[i],
                      values[i],sum(terms.values()),outcome is not None)
+            row.action_applied = bool(obs[i][4]) if len(obs[i])>4 else True
+            applied_by_mode[roles[i]]+=int(row.action_applied)
             lanes[i].append(row)
             if timeout_obs is not None:
                 assert outcome=='timeout'
@@ -363,6 +398,8 @@ def collect(learner, cfg, count, conns, obs, hidden, ref_hidden, roles):
                 finals.append(timeout_obs)
             if summary is not None:
                 summaries.append(summary)
+            if len(obs[i])>5:
+                pose_status[obs[i][5]]+=1
             samples[roles[i]]+=1
             tracked[roles[i]]+=int(obs[i][3]=='tracked')
             totals.update(terms)
@@ -379,7 +416,8 @@ def collect(learner, cfg, count, conns, obs, hidden, ref_hidden, roles):
         count-=n
     boot=learner.values(obs,hidden)
     return lanes,boot,dict(finished_episodes=summaries,reward_terms_sum=dict(totals),mode_transitions=dict(samples),
-                            tracked_transitions=dict(tracked),end_counts=dict(Counter(r['outcome'] for r in summaries)))
+                            tracked_transitions=dict(tracked),pose_status=dict(pose_status),policy_applied_steps=sum(applied_by_mode.values()),
+                            policy_applied_by_mode=dict(applied_by_mode),end_counts=dict(Counter(r['outcome'] for r in summaries)))
 
 
 def train(cfg):
@@ -411,11 +449,22 @@ def train(cfg):
         if not path.is_file():
             raise FileNotFoundError(path)
     # This is a new experiment; never overwrite a previous run or an initializer.
-    cfg.output.mkdir(parents=True,exist_ok=False)
+    if cfg.resume:
+        if not (cfg.output/'latest.pt').is_file() or (cfg.output/'final.json').is_file():
+            raise ValueError('Resume needs an unfinished run with a saved checkpoint')
+    else:
+        cfg.output.mkdir(parents=True,exist_ok=False)
     config={k:str(v) if isinstance(v,Path) else v for k,v in vars(cfg).items()}
     source=Path(__file__).resolve().parent
     files=['ppo_v3.py','ppo_v3_env.py','reward_v3.py','launch_setback.py']
-    if cfg.action_prior=='lidar':files.append('range_control.py')
+    config.pop('resume',None)
+    if cfg.action_prior in ('lidar','camera-map'):files.append('range_control.py')
+    if cfg.action_prior=='camera-map':
+        files.extend(['camera_ppo_observer.py','camera_depth_fusion.py','camera_map_prior.py'])
+        config['depth_weights_sha256']={p:file_hash(cfg.depth_weights/p) for p in ('model.safetensors','config.json','preprocessor_config.json')}
+    if cfg.advanced_routes:
+        config['advanced_routes_sha256']=file_hash(cfg.advanced_routes)
+        files.extend(['camera_curriculum_gate.py','long_courses.py'])
     source_sha256={name:file_hash(source/name) for name in files}
     from drone_nav.dense_stella import DENSE_CONFIG
     from drone_nav import visual_slam
@@ -429,11 +478,59 @@ def train(cfg):
                   routes_sha256=file_hash(cfg.routes),stream_roles=roles,visual_policy='backbone and projection frozen; features reused',
                   critic_gradients='critic head only',timeout_bootstrap=True,torch=torch.__version__)
     identity=hashlib.sha256(json.dumps(config,sort_keys=True).encode()).hexdigest()
-    write_json(cfg.output/'config.json',config)
+    cfg.experiment_id = identity
+    config['experiment_id']=identity
+    start_file=cfg.output/'start.json'
+    if cfg.resume:
+        if json.loads((cfg.output/'config.json').read_text())!=config:
+            raise ValueError('Resume config/source/weight identities differ')
+        started=json.loads(start_file.read_text())['unix_time']
+    else:
+        started=time.time()
+        write_json(start_file,dict(unix_time=started))
+        write_json(cfg.output/'config.json',config)
     devices=mp.get_context(cfg.start_method)
     if cfg.start_method=='forkserver':
         devices.set_forkserver_preload(['ppo_overnight'])
     learner=Learner(cfg)
+    def finalize(path,cycle,processed):
+        final=dict(**action_contract(cfg),training_steps=processed,cycle=cycle,checkpoint=str(path),
+                   sha256=file_hash(path),reward_contract=reward_v3.CONTRACT,reward_sha256=config['reward_sha256'],
+                   runtime=runtime,initializer_sha256=config['initializer_sha256'],experiment_id=identity)
+        write_json(cfg.output/'final.json',final)
+        return final
+
+    processed=cycle=0
+    if cfg.resume:
+        last=torch.load(cfg.output/'latest.pt',map_location='cpu',weights_only=True)
+        if last['experiment_id']!=identity:
+            raise ValueError('Checkpoint belongs to another run')
+        learner.model.load_state_dict(last['model'])
+        learner.critic.load_state_dict(last['critic'])
+        learner.logstd.data.copy_(last['logstd'])
+        learner.opt.load_state_dict(last['optimizer'])
+        cycle,processed=last['cycle'],last['training_steps']
+        learner.first_rollout=False
+        learner.minibatch_rng=np.random.default_rng(cfg.seed+processed)
+        torch.manual_seed(cfg.seed+processed)
+        cfg.seed+=processed
+        # Any trailing metrics after the last atomic checkpoint are speculative.
+        journal=cfg.output/'cycles.jsonl'
+        kept=[]
+        for row in journal.read_text().splitlines():
+            if len(kept)==cycle:
+                break
+            if json.loads(row)['cycle']!=len(kept)+1:
+                raise ValueError('Saved cycle history has a gap')
+            kept.append(row)
+        if len(kept)!=cycle:
+            raise ValueError('Saved cycle history ends before the checkpoint')
+        recovered=journal.with_suffix('.recovered')
+        recovered.write_text('\n'.join(kept)+'\n')
+        recovered.replace(journal)
+        if processed >= cfg.steps or (cfg.wall_hours is not None and time.time() >= started + cfg.wall_hours*3600):
+            path=(cfg.output/'latest.pt').resolve(strict=True)
+            return finalize(path,cycle,processed)
     conns=[]
     workers=[]
     try:
@@ -447,7 +544,6 @@ def train(cfg):
         obs=[receive(c) for c in conns]
         hidden=learner.model.initial_state(cfg.streams)
         ref_hidden=hidden.clone()
-        processed=cycle=0
         while processed<cfg.steps:
             cycle+=1
             count=min(cfg.rollout*cfg.streams,cfg.steps-processed)
@@ -464,7 +560,8 @@ def train(cfg):
             with (cfg.output/'cycles.jsonl').open('a') as f:
                 print(json.dumps(metrics,allow_nan=False),file=f)
             print(json.dumps(dict(cycle=cycle,steps=processed,rate=metrics['steps_s'],outcomes=metrics['end_counts'])),flush=True)
-            if cycle%cfg.checkpoint_every==0 or processed==cfg.steps:
+            deadline_reached = cfg.wall_hours is not None and time.time() >= started + 3600*cfg.wall_hours
+            if cycle==1 or cycle%cfg.checkpoint_every==0 or processed==cfg.steps or deadline_reached:
                 path=cfg.output/f'cycle-{cycle:04d}.pt'
                 learner.save(cycle,processed,path,identity)
                 # Latest is an atomically replaced symlink to the actual persisted checkpoint.
@@ -472,10 +569,9 @@ def train(cfg):
                 shortcut.symlink_to(path.name)
                 shortcut.replace(cfg.output/'latest.pt')
             write_json(cfg.output/'status.json',metrics)
-        final=dict(**action_contract(cfg),training_steps=processed,cycle=cycle,checkpoint=str(path),
-                   sha256=file_hash(path),reward_contract=reward_v3.CONTRACT,reward_sha256=config['reward_sha256'],runtime=runtime,initializer_sha256=config['initializer_sha256'],experiment_id=identity)
-        write_json(cfg.output/'final.json',final)
-        return final
+            if deadline_reached:
+                break
+        return finalize(path,cycle,processed)
     finally:
         for conn in conns:
             try:
@@ -491,4 +587,8 @@ def train(cfg):
 
 
 if __name__=='__main__':
-    train(parse_args())
+    args=parse_args()
+    args.output.parent.mkdir(parents=True,exist_ok=True)
+    with (args.output.parent/(args.output.name+'.lock')).open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        train(args)

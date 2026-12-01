@@ -31,6 +31,8 @@ class VisualSlamFrame:
     landmarks: int
     processing_ms: float
     map_lineage: int = 0
+    # Observed 3D landmarks in this exposure's optical frame, arbitrary Stella units.
+    tracked_camera_points: np.ndarray | None = None
 
 
 def _rasterize(position, rotation, points, units_per_cell, horizontal_forward):
@@ -236,8 +238,11 @@ DroneBridge:
             position, rotation = None, None
             raster = np.zeros(MAP_SHAPE, dtype=np.uint8)
         status = "lost" if state == 0 and self.ever_tracked else _STATUS[state]
+        camera_points = None
+        if state == 1 and observed:
+            camera_points = (xyz[landmarks:landmarks + observed] - position) @ rotation
         return VisualSlamFrame(raster, position, rotation, status, observed, landmarks,
-                               1000 * (monotonic() - start), lineage)
+                               1000 * (monotonic() - start), lineage, camera_points)
 
     def close(self):
         process, self._process = self._process, None

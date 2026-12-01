@@ -2,6 +2,8 @@
 
 This repository contains the simulator, data collection and replay tools, policy training, autonomous flight evaluation, dashboards, tests and experiment runbooks for visual drone navigation.
 
+[Camera-depth training and longer courses](docs/CAMERA_DEPTH_CURRICULUM.md)
+
 ## Simulator navigation results, December 1
 
 On 20 matched development layouts, direct RGB/Stella recurrent PPO finished 0/20 full courses (15 collisions, three exits and two timeouts). Range-assisted PPO finished 20/20 with an ideal simulated panoramic range sensor and a conventional local planner. The conventional planner also finished 20/20 from the original launches. The direct policy used RGB224, a live Stella map96 and 19 telemetry values, including goal-relative features from ideal simulator GPS. On the original launches, a planner using depth predicted from one forward RGB camera held 16/20 goals. It used simulator position and heading to combine successive views. The same planner held 20/20 with exact forward depth. These results cover simulator development flights. [Camera and depth results](docs/CAMERA_ONLY_NAVIGATION.md) · [Experiment and reporting guide](experiments/reward100k/README.md)
