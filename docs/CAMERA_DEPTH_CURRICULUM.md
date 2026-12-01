@@ -6,6 +6,16 @@ A depth sample describes where a surface appeared in one camera frame. The estim
 
 In 48 registered views from eight training layouts, the wide image plus its central depth crop reduced mean absolute range error from 1.089 m to 0.544 m on the same 933 near-obstacle bearings. Each true range was at most four metres. Of the 68 measurements with a true pole distance at or below one metre, 39 still crossed that one-metre threshold. Those 68 measurements came from three launches. [Matched-image probe](../experiments/reward100k/diagnostics/wide_center_probe.py)
 
+The source used by the Studio run was also replayed on three teacher-driven training flights, using saved 20 Hz RGB and the 5 Hz depth update. The offline scorer compared the estimated vector to the goal with simulator truth on the same frames. All three sequences returned a location estimate at every check, yet errors accumulated on longer turns.
+
+| Training layout | Valid estimates / checks | Goal-vector RMSE | Final goal-vector error |
+| --- | ---: | ---: | ---: |
+| Crate Yard | 286 / 286 | 0.97 m | 0.54 m |
+| Alternating Gates | 279 / 279 | 1.79 m | 2.67 m |
+| Wide Slalom | 288 / 288 | 4.13 m | 6.41 m |
+
+These 56–58 second recordings measure the observer on teacher-directed motion. Separate autonomous flights determine whether the learned controller reaches the goal. [Paired pose scorer](../experiments/reward100k/diagnostics/camera_pose_score.py)
+
 ## Restore the previous experiment inputs
 
 Use a locally authenticated Hugging Face client for the private repositories. The files below identify the historical range-controller checkpoint, fixed visual depth estimator and original training cohort. Archived development and reserved routes belong to evaluation.
@@ -34,6 +44,8 @@ The catalog generator writes deterministic training, development and reserved ma
 The two course families contain **60 training, 16 development and 16 reserved layouts**. Their reference paths cover roughly 47–75 metres. The privileged geometry-based teacher reached a stopped goal in all 60 training and all 16 development layouts. It used a 250-second simulation limit. These flights establish feasibility for the generated references. The 16 reserved layouts received geometry checks only. [Teacher flight qualification](../experiments/reward100k/diagnostics/long_course_qc.py) · [Conditional reward heat map](../experiments/reward100k/diagnostics/long_course_reward_map.py)
 
 The long-run launcher requires absolute paths in `PYTHON`, `INITIALIZER`, `CAMERA_WEIGHTS`, `ROUTES`, `ADVANCED_ROUTES`, `STELLA_BRIDGE`, `STELLA_VOCABULARY` and `RUN_DIR`. Use the generated `courses/train.json` for `ADVANCED_ROUTES` and the historical setback training routes for `ROUTES`. Launch in a persistent Studio terminal with the depth overlay enabled.
+
+The December 1 `long-01` run started at 5:51 p.m. Eastern with experiment ID `d1a4e955ebabbb3a7449e41941b636718c164bf90f87ee6f9c11185f8d75bdce`. Its harder-course training manifest has SHA-256 `6ea1b42930b3afee7a646d0e8ff3cf521844bc3ac1920a33438fd87d33f5b24a`. A fresh catalog build from the published generator reproduced those bytes.
 
 ```sh
 bash experiments/reward100k/run_camera_ppo_studio.sh
