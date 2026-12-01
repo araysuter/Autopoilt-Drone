@@ -20,13 +20,16 @@ The [PPO run guide](PPO_V3.md) covers direct RGB/SLAM and range-assisted policie
 
 ## Matched flight evaluation
 
+The December 1 learned full-course comparison used adjusted starts, all 20 development baseline layouts and a 90 s (1,800-step) cap. Run the command from the experiment directory once per checkpoint on the same host and native bridge, choosing a new output directory each time.
+
 ```sh
 python evaluate_v3.py --device cpu --checkpoint "$SNAPSHOT" --launch setback \
+  --scenarios baseline --full-limit 1800 --recovery-limit 1200 \
   --bridge "$BRIDGE" --vocabulary "$VOCABULARY" --output "$EVAL_DIR"
 python compare_v3.py "$BASELINE_EVAL/summary.json" "$EVAL_DIR/summary.json"
 ```
 
-For a hybrid benchmark, run the same evaluation once more with `--prior-only` to measure the conventional controller. `--launch historical` reproduces the original start condition. `--diagnostic-routes` evaluates specified training poses separately. Matched physical comparisons count completions, collisions, exits, timeouts and goal closure. The historical index is available in the older overnight evaluator. Choose an imitation initializer from completed matched development evaluations through the requested epoch cutoff. Rank checkpoints by full-course holds first. When every checkpoint has zero full-course holds, rank by recovery holds, then by fewer full-course collisions. Preserve the initializer hash and measure the PPO endpoint on the same host, mapper, physical starts and time limits. Report near-goal and sideways retention separately. Goal closure in the comparison is the best reduction in 3-D goal distance before contact or termination.
+To reproduce the four recovery probes, use `--scenarios cross-track-late-correction near-goal-overshoot --families crate_yard offset_corridor` with the same step limits. For a hybrid benchmark, run the same evaluation once more with `--prior-only` to measure the conventional controller. `--launch historical` reproduces the original start condition. `--diagnostic-routes` evaluates specified training poses separately. Matched physical comparisons count completions, collisions, exits, timeouts and goal closure. The historical index is available in the older overnight evaluator. Choose an imitation initializer from completed matched development evaluations through the requested epoch cutoff. Rank checkpoints by full-course holds first. When every checkpoint has zero full-course holds, rank by recovery holds, then by fewer full-course collisions. Preserve the initializer hash and measure the PPO endpoint on the same host, mapper, physical starts and time limits. Report near-goal and sideways retention separately. Goal closure in the comparison is the best reduction in 3-D goal distance before contact or termination.
 
 `parity.py` measures the map, tracking status and recurrent command differences on identical camera streams. The separate native portable-RANSAC build reduces cross-host initialization differences. A common evaluation bridge and host provide the matched reference across Studio-trained and Ubuntu-trained weights.
 
@@ -47,3 +50,32 @@ pdftotext -layout "$REPORT_DIR/flight-comparison.pdf" "$REPORT_DIR/flight-text.t
 ```
 
 Review all 13 pages and their extracted outcomes. To plot the separate reward heat map, pass the private route geometry and matching recorded checkpoint traces to `diagnostics/reward_v3_heatmap.py` using `--geometry`, `--recorded`, `--out` and optionally `--audit`. Store these inputs, generated PDFs and individual flight traces with the private experiment artifacts.
+
+
+## Audit monocular depth
+
+The RGB-only depth model can be checked independently of steering on eight training layouts. The benchmark compares predicted distances to renderer measurements at matched exposures on teacher-driven trajectories. It reports near-obstacle misses, false blocks and errors by obstacle type. Its input RGB, privileged reference measurements, JPGs and numeric arrays stay in the private output directory.
+
+The benchmark used Transformers 4.52.4 and PyTorch 2.8.0 on a single CPU thread. Supply the local snapshot of `depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf` at revision `8078d68a9c75a972131914f6afd0c1723be0da7f`. The snapshot directory must retain its revision name. From the repository root with the simulator environment active:
+
+```sh
+PYTHONPATH=.:experiments/reward100k OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+    python experiments/reward100k/diagnostics/monocular_depth_benchmark.py \
+    --routes "$TRAIN_ROUTES" --weights "$DEPTH_SNAPSHOT" --output "$NEW_AUDIT_DIR"
+```
+
+`fpv_depth_trial.py` tests the controller in flight with the predicted depths. That experiment runs model inference on CUDA and uses the historical Ubuntu `linux-stella/run-bridge` and `linux-stella/orb_vocab.fbow` paths. It uses ideal simulator position, attitude and velocity to place observations and obtain the goal. Stella tracking is logged. The measured pose and obstacle inputs are detailed in the [camera navigation comparison](../../docs/CAMERA_ONLY_NAVIGATION.md).
+
+
+The follow-up field-of-view test uses the same 48 archived RGB exposures and estimates depth again after a central crop. To compare the common bearings, run `python experiments/reward100k/diagnostics/monocular_fov_ablation.py --frames "$AUDIT_DIR" --weights "$DEPTH_SNAPSHOT" --output "$NEW_CROP_RECEIPT"` with the same environment.
+
+The three-page camera explainer reads the completed twenty-layout development flight receipt, the forty-eight-frame training audit and the registered launch images. The JPG and NPZ correspond to the same teacher-driven exposure at step zero in Staggered Poles (training seed 1840001). The renderer verifies the input images and the audit. ReportLab's built-in Helvetica fonts work on every host. Supply `--font-dir` pointing to Arial.ttf and Arial Bold.ttf to reproduce the original typography.
+
+```sh
+python experiments/reward100k/diagnostics/dec1_camera_report.py \
+    --trial "$COMPLETE_CAMERA_FLIGHTS" --audit "$AUDIT_DIR/receipt.json" \
+    --rgb "$AUDIT_DIR/1840001-000.jpg" --depth-pair "$AUDIT_DIR/1840001-000.npz" \
+    --output "$REPORT_DIR/camera-navigation.pdf"
+pdftoppm -r 100 -png "$REPORT_DIR/camera-navigation.pdf" "$REPORT_DIR/camera-page"
+pdftotext -layout "$REPORT_DIR/camera-navigation.pdf" "$REPORT_DIR/camera-text.txt"
+```

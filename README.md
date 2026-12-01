@@ -4,7 +4,7 @@ This repository contains the simulator, data collection and replay tools, policy
 
 ## Simulator navigation results, December 1
 
-On 20 matched development layouts, direct RGB/Stella recurrent PPO finished 0/20 full courses (15 collisions, three exits and two timeouts). Range-assisted PPO finished 20/20 with an ideal simulated panoramic range sensor and a conventional local planner. The conventional planner also finished 20/20 from the original launches. The direct policy used RGB224, a live Stella map96 and 19 telemetry values, including goal-relative features from ideal simulator GPS. These results cover simulator development flights. [Experiment and reporting guide](experiments/reward100k/README.md)
+On 20 matched development layouts, direct RGB/Stella recurrent PPO finished 0/20 full courses (15 collisions, three exits and two timeouts). Range-assisted PPO finished 20/20 with an ideal simulated panoramic range sensor and a conventional local planner. The conventional planner also finished 20/20 from the original launches. The direct policy used RGB224, a live Stella map96 and 19 telemetry values, including goal-relative features from ideal simulator GPS. These results cover simulator development flights. [Camera and depth results](docs/CAMERA_ONLY_NAVIGATION.md) · [Experiment and reporting guide](experiments/reward100k/README.md)
 
 ## Studio imitation campaign
 

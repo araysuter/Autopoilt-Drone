@@ -118,3 +118,17 @@ after a commit if verification fails; inspect that state before retrying.
 Keep the receipt outside Git with repository ID, private checks, commit, epoch,
 file sizes, and hashes. A successful upload is not a new simulator evaluation;
 record any inference/replay validation separately.
+
+For distinct experiment checkpoints in the same repository, pass
+`--experiment NAME`. The publisher keeps the weights, card and matching
+evidence together under `experiments/NAME/` and rejects different bytes at any
+existing experiment path. Use an explicit `--extra evaluation/raw.json=FILE`
+to include the complete raw evaluation. A PPO endpoint should identify its
+training cycle and transition count wherever the publication format uses the
+epoch number. State the launch and time horizon for every flight comparison.
+
+To index the new experiment, prepare a copy of the repository README from its
+current revision, preserve its historical checkpoint description, and embed
+`experiments/NAME/evaluation/routes-epoch-NNN.png`. Supply this copy with
+`--index-card` and the revision with `--index-parent`. If the parent changes,
+rebuild the index from the newer revision before publishing.
