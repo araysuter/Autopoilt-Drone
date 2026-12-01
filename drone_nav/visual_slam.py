@@ -166,10 +166,13 @@ DroneBridge:
         fd = self._process.stdout.fileno()
         data = bytearray()
         while len(data) < size:
-            ready, _, _ = select([fd], [], [], max(0, deadline - monotonic()))
-            if not ready:
+            remaining = deadline - monotonic()
+            if remaining <= 0 or not select([fd], [], [], remaining)[0]:
                 raise TimeoutError("Timed out reading Stella VSLAM bridge response")
-            chunk = os.read(fd, size - len(data))
+            try:
+                chunk = os.read(fd, size - len(data))
+            except BlockingIOError:
+                continue
             if not chunk:
                 raise RuntimeError("Stella VSLAM bridge exited before finishing a response")
             data.extend(chunk)
@@ -179,10 +182,18 @@ DroneBridge:
         fd = self._process.stdin.fileno()
         pending = memoryview(data)
         while pending:
-            _, ready, _ = select([], [fd], [], max(0, deadline - monotonic()))
-            if not ready:
+            remaining = deadline - monotonic()
+            if remaining <= 0 or not select([], [fd], [], remaining)[1]:
                 raise TimeoutError("Timed out submitting Stella VSLAM frame")
-            pending = pending[os.write(fd, pending):]
+            # A writable indication can still race with kernel pipe backpressure.
+            # Retry the unsubmitted suffix under the original frame deadline.
+            try:
+                written = os.write(fd, pending)
+            except BlockingIOError:
+                continue
+            if written == 0:
+                raise BrokenPipeError("Stella VSLAM bridge accepted zero frame bytes")
+            pending = pending[written:]
 
     def update(self, rgb, timestamp):
         if self._process is None:

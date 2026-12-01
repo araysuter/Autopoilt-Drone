@@ -11,6 +11,10 @@ artifacts/
 data/
 runs/
 outputs/
+/output/
+/ppo-status.json
+/ppo-status.tmp
+/reward-status.json
 *.pt
 *.pth
 *.npz

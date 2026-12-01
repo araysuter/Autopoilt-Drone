@@ -5,6 +5,7 @@ from collections import Counter
 import hashlib
 import json
 import pickletools
+import re
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -173,6 +174,19 @@ def validate(args):
                 'Extra artifact path must be unique and relative')
         require(path.suffix in ('.json', '.md'), 'Extra artifacts may only be JSON/Markdown')
         files[str(path)] = Path(local)
+    experiment = getattr(args, 'experiment', None)
+    index_card = getattr(args, 'index_card', None)
+    if experiment:
+        require(re.fullmatch(r'[a-z0-9][a-z0-9-]{0,100}', experiment),
+                'Experiment must be a single lowercase repository directory name')
+        files = {f'experiments/{experiment}/{name}': path for name, path in files.items()}
+    if index_card is not None:
+        require(experiment and re.fullmatch(r'[0-9a-f]{40}', getattr(args, 'index_parent', '') or ''),
+                'Updating the root index requires an experiment and the exact prior model revision')
+        require(index_card.is_file() and
+                f'](experiments/{experiment}/{image_name})' in index_card.read_text(),
+                'Root model card must embed the matching experiment plot')
+        files['README.md'] = index_card
     for path in files.values():
         require(path.is_file() and not path.is_symlink(), 'Publication inputs must be regular files')
     return checkpoint_hash, epoch, files
@@ -190,8 +204,10 @@ def publish(args, checkpoint_hash, epoch, files):
         api.create_repo(args.repo, repo_type='model', private=True, exist_ok=False)
         before = api.model_info(args.repo, files_metadata=True)
     require(before.private is True, 'Repository privacy unconfirmed; upload refused')
+    if getattr(args, 'index_card', None) is not None:
+        require(before.sha == args.index_parent, 'Root index parent changed')
     existing = {f.rfilename: f for f in before.siblings}
-    checkpoint_name = args.checkpoint.name
+    checkpoint_name = next(name for name, path in files.items() if path == args.checkpoint and name.endswith('.pt'))
     expected_files = {name: {'bytes': path.stat().st_size, 'sha256': sha256(path)}
                       for name, path in files.items()}
     require(expected_files[checkpoint_name]['sha256'] == checkpoint_hash,
@@ -203,6 +219,14 @@ def publish(args, checkpoint_hash, epoch, files):
             lfs = prior.lfs
             prior_hash = lfs.get('sha256') if isinstance(lfs, dict) else getattr(lfs, 'sha256', None)
             require(prior_hash == checkpoint_hash, 'Refuse replacing an existing checkpoint')
+            continue
+        if getattr(args, 'experiment', None) and name.startswith('experiments/') and prior is not None:
+            content = path.read_bytes()
+            blob = hashlib.sha1(b'blob ' + str(len(content)).encode() + b'\0' + content).hexdigest()
+            lfs = prior.lfs
+            digest = lfs.get('sha256') if isinstance(lfs, dict) else getattr(lfs, 'sha256', None)
+            require(digest == expected_files[name]['sha256'] if lfs else prior.blob_id == blob,
+                    f'Refuse replacing an existing experiment artifact: {name}')
             continue
         operations.append(CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(path)))
     # Recheck the complete evidence chain immediately before sending any bytes.
@@ -250,6 +274,9 @@ def main():
     for flag in ['checkpoint', 'summary', 'evaluation', 'route-manifest', 'card']:
         parser.add_argument('--' + flag, required=True, type=Path)
     parser.add_argument('--extra', action='append', default=[], metavar='REMOTE=LOCAL')
+    parser.add_argument('--experiment', help='Publish a versioned checkpoint under experiments/NAME')
+    parser.add_argument('--index-card', type=Path, help='Updated repository README embedding this experiment plot')
+    parser.add_argument('--index-parent', help='Exact revision from which the updated index card was prepared')
     parser.add_argument('--upload', action='store_true', help='Explicitly upload from Studio')
     parser.add_argument('--create', action='store_true', help='Allow creation, private only')
     parser.add_argument('--receipt', type=Path)

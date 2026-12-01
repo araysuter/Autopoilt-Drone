@@ -128,6 +128,33 @@ class PublishPrivateModelTests(unittest.TestCase):
             publisher.publish(self.args, *validated)
         api.create_commit.assert_not_called()
 
+    def test_experiment_paths_and_root_index_guard(self):
+        self.args.experiment = 'range-c6'
+        self.args.index_parent = 'a' * 40
+        self.args.index_card = self.root/'index.md'
+        self.args.index_card.write_text('![range](experiments/range-c6/evaluation/routes-epoch-005.png)')
+        validated = self.validated()
+        self.assertIn('experiments/range-c6/epoch-005.pt', validated[2])
+        self.assertEqual(validated[2]['README.md'], self.args.index_card)
+        api = Mock()
+        api.model_info.return_value = SimpleNamespace(private=True, sha='b' * 40)
+        with self.fake_hub(api), self.assertRaisesRegex(ValueError, 'parent changed'):
+            publisher.publish(self.args, *validated)
+        api.create_commit.assert_not_called()
+        self.args.experiment = '../escape'
+        with self.assertRaisesRegex(ValueError, 'directory name'):
+            self.validated()
+
+    def test_existing_versioned_evidence_cannot_be_replaced(self):
+        self.args.experiment = 'rgb-c50'
+        validated = self.validated()
+        api = Mock()
+        api.model_info.return_value = SimpleNamespace(private=True, siblings=[
+            SimpleNamespace(rfilename='experiments/rgb-c50/README.md', lfs=None, blob_id='different')])
+        with self.fake_hub(api), self.assertRaisesRegex(ValueError, 'existing experiment artifact'):
+            publisher.publish(self.args, *validated)
+        api.create_commit.assert_not_called()
+
     def test_privacy_change_before_commit_is_rejected(self):
         validated = self.validated()
         api = Mock()

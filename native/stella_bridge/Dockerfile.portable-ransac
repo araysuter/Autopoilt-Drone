@@ -1,0 +1,10 @@
+# The existing Linux bridge image contains the pinned source, build tree and vocab reader.
+ARG STELLA_BASE=drone-stella:epoch15
+FROM ${STELLA_BASE}
+COPY portable-ransac-v1.patch /tmp/portable-ransac-v1.patch
+RUN test "$(git -C /src rev-parse HEAD)" = "e445b5452535e781fdf6777ec33a06f5f8f5e416" \
+    && git -C /src apply /tmp/portable-ransac-v1.patch \
+    && cmake --build /build --parallel 2 \
+    && cmake --install /build \
+    && ldconfig
+LABEL org.opencontainers.image.description="Stella simulator bridge with portable RANSAC point sampling v1"
