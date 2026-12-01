@@ -3,6 +3,7 @@ import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import copy
+import fcntl
 import hashlib
 import json
 import multiprocessing as mp
@@ -68,6 +69,7 @@ def parse_args():
     p.add_argument('--sequence', type=int, default=16)
     p.add_argument('--sequences-per-minibatch', type=int, default=4)
     p.add_argument('--max-episode-steps', type=int, default=3600)
+    p.add_argument('--advanced-episode-steps', type=int, default=5200)
     p.add_argument('--checkpoint-every', type=int, default=25)
     p.add_argument('--starts', choices=['mixed','full','suffix','recovery','fixed'], default='mixed')
     p.add_argument('--route-ids', nargs='+')
@@ -87,6 +89,8 @@ def parse_args():
         p.error('Depth interval and wall budget must be positive')
     if cfg.action_prior=='camera-map' and not cfg.depth_weights:
         p.error('Camera map requires a pinned local depth snapshot')
+    if cfg.advanced_routes and cfg.advanced_episode_steps<5000:
+        p.error('Expanded routes require a horizon of at least 250 simulator seconds')
     if cfg.advanced_routes and cfg.action_prior!='camera-map':
         p.error('Advanced-course gate requires the camera experiment contract')
     if min(cfg.steps,cfg.rollout,cfg.streams,cfg.passes,cfg.sequence,cfg.sequences_per_minibatch,
@@ -241,7 +245,8 @@ class Learner:
                 group=lane[t:t+cfg.sequence]
                 chunks[len(group)].append(group)
         all_rows=[r for lane in lanes for r in lane]
-        a=np.asarray([r.advantage for r in all_rows])
+        acted = [r.advantage for r in all_rows if r.action_applied]
+        a=np.asarray(acted or [0.])
         targets=np.asarray([r.target for r in all_rows])
         v=np.asarray([r.value for r in all_rows])
         explained=float(1-np.var(targets-v)/np.var(targets)) if targets.var()>1e-10 else None
@@ -347,8 +352,8 @@ class Learner:
                 parameter.grad = None
         self.opt.step()
         return dict(approx_kl=approx_kl.item(),reference_kl=ref_kl.item(),
-                    clip_fraction=((ratio-1).abs()>cfg.clip).float().mean().item(),value_loss=value_loss.item(),
-                    policy_loss=policy_loss.item(),latent_entropy=current.entropy().sum(-1).mean().item())
+                    clip_fraction=policy_mean(((ratio-1).abs()>cfg.clip).float()).item(),value_loss=value_loss.item(),
+                    policy_loss=policy_loss.item(),latent_entropy=policy_mean(current.entropy().sum(-1)).item())
 
     def save(self,cycle,steps,destination,identity):
         temp=destination.with_suffix('.tmp')
@@ -372,7 +377,7 @@ def stream_roles(cfg):
 def collect(learner, cfg, count, conns, obs, hidden, ref_hidden, roles):
     lanes=[[] for _ in conns]
     summaries=[]
-    totals, samples, tracked=Counter(),Counter(),Counter()
+    totals, samples, tracked, pose_status, applied_by_mode=Counter(),Counter(),Counter(),Counter(),Counter()
     while count:
         n=min(count,len(conns))
         result=learner.act(obs[:n],hidden[:n],ref_hidden[:n])
@@ -385,6 +390,7 @@ def collect(learner, cfg, count, conns, obs, hidden, ref_hidden, roles):
             row=Step(hidden[i].clone(),hnew[i].clone(),features[i],states[i],rasters[i],latent[i],lp[i],ref[i],
                      values[i],sum(terms.values()),outcome is not None)
             row.action_applied = bool(obs[i][4]) if len(obs[i])>4 else True
+            applied_by_mode[roles[i]]+=int(row.action_applied)
             lanes[i].append(row)
             if timeout_obs is not None:
                 assert outcome=='timeout'
@@ -392,6 +398,8 @@ def collect(learner, cfg, count, conns, obs, hidden, ref_hidden, roles):
                 finals.append(timeout_obs)
             if summary is not None:
                 summaries.append(summary)
+            if len(obs[i])>5:
+                pose_status[obs[i][5]]+=1
             samples[roles[i]]+=1
             tracked[roles[i]]+=int(obs[i][3]=='tracked')
             totals.update(terms)
@@ -408,7 +416,8 @@ def collect(learner, cfg, count, conns, obs, hidden, ref_hidden, roles):
         count-=n
     boot=learner.values(obs,hidden)
     return lanes,boot,dict(finished_episodes=summaries,reward_terms_sum=dict(totals),mode_transitions=dict(samples),
-                            tracked_transitions=dict(tracked),policy_applied_steps=sum(r.action_applied for lane in lanes for r in lane),end_counts=dict(Counter(r['outcome'] for r in summaries)))
+                            tracked_transitions=dict(tracked),pose_status=dict(pose_status),policy_applied_steps=sum(applied_by_mode.values()),
+                            policy_applied_by_mode=dict(applied_by_mode),end_counts=dict(Counter(r['outcome'] for r in summaries)))
 
 
 def train(cfg):
@@ -455,7 +464,7 @@ def train(cfg):
         config['depth_weights_sha256']={p:file_hash(cfg.depth_weights/p) for p in ('model.safetensors','config.json','preprocessor_config.json')}
     if cfg.advanced_routes:
         config['advanced_routes_sha256']=file_hash(cfg.advanced_routes)
-        files.append('camera_curriculum_gate.py')
+        files.extend(['camera_curriculum_gate.py','long_courses.py'])
     source_sha256={name:file_hash(source/name) for name in files}
     from drone_nav.dense_stella import DENSE_CONFIG
     from drone_nav import visual_slam
@@ -484,6 +493,13 @@ def train(cfg):
     if cfg.start_method=='forkserver':
         devices.set_forkserver_preload(['ppo_overnight'])
     learner=Learner(cfg)
+    def finalize(path,cycle,processed):
+        final=dict(**action_contract(cfg),training_steps=processed,cycle=cycle,checkpoint=str(path),
+                   sha256=file_hash(path),reward_contract=reward_v3.CONTRACT,reward_sha256=config['reward_sha256'],
+                   runtime=runtime,initializer_sha256=config['initializer_sha256'],experiment_id=identity)
+        write_json(cfg.output/'final.json',final)
+        return final
+
     processed=cycle=0
     if cfg.resume:
         last=torch.load(cfg.output/'latest.pt',map_location='cpu',weights_only=True)
@@ -500,10 +516,21 @@ def train(cfg):
         cfg.seed+=processed
         # Any trailing metrics after the last atomic checkpoint are speculative.
         journal=cfg.output/'cycles.jsonl'
-        kept=[row for row in journal.read_text().splitlines() if row.strip() and json.loads(row)['cycle']<=cycle]
+        kept=[]
+        for row in journal.read_text().splitlines():
+            if len(kept)==cycle:
+                break
+            if json.loads(row)['cycle']!=len(kept)+1:
+                raise ValueError('Saved cycle history has a gap')
+            kept.append(row)
+        if len(kept)!=cycle:
+            raise ValueError('Saved cycle history ends before the checkpoint')
         recovered=journal.with_suffix('.recovered')
         recovered.write_text('\n'.join(kept)+'\n')
         recovered.replace(journal)
+        if processed >= cfg.steps or (cfg.wall_hours is not None and time.time() >= started + cfg.wall_hours*3600):
+            path=(cfg.output/'latest.pt').resolve(strict=True)
+            return finalize(path,cycle,processed)
     conns=[]
     workers=[]
     try:
@@ -544,10 +571,7 @@ def train(cfg):
             write_json(cfg.output/'status.json',metrics)
             if deadline_reached:
                 break
-        final=dict(**action_contract(cfg),training_steps=processed,cycle=cycle,checkpoint=str(path),
-                   sha256=file_hash(path),reward_contract=reward_v3.CONTRACT,reward_sha256=config['reward_sha256'],runtime=runtime,initializer_sha256=config['initializer_sha256'],experiment_id=identity)
-        write_json(cfg.output/'final.json',final)
-        return final
+        return finalize(path,cycle,processed)
     finally:
         for conn in conns:
             try:
@@ -563,4 +587,8 @@ def train(cfg):
 
 
 if __name__=='__main__':
-    train(parse_args())
+    args=parse_args()
+    args.output.parent.mkdir(parents=True,exist_ok=True)
+    with (args.output.parent/(args.output.name+'.lock')).open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        train(args)

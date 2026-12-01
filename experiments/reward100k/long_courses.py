@@ -20,13 +20,18 @@ CONTRACT = 'synthetic-long-gates-v1'
 SPLIT_SEEDS = {'train': range(3100000, 3100048),
                'development': range(3200000, 3200012),
                'reserved': range(3300000, 3300012)}
+ISLAND_SEEDS = {'train': range(3400000, 3400012),
+                'development': range(3500000, 3500004),
+                'reserved': range(3600000, 3600004)}
 CLEARANCE = .4  # center to conservatively boxed obstacle, including hull
 
 
 def make_course(split, seed):
     """Return (scene, route record), with a seeded winding 35-60 m arena."""
-    if split not in SPLIT_SEEDS or type(seed) is not int or seed not in SPLIT_SEEDS[split]:
+    if split not in SPLIT_SEEDS or type(seed) is not int or (seed not in SPLIT_SEEDS[split] and seed not in ISLAND_SEEDS[split]):
         raise ValueError('Seed is not registered in the requested split')
+    if seed in ISLAND_SEEDS[split]:
+        return _island_course(split, seed)
     rng = random.Random(seed)
     length = rng.uniform(38., 62.)
     width = rng.uniform(6.2, 7.5)
@@ -51,6 +56,40 @@ def make_course(split, seed):
     if not all(segment_clear(a, b, scene, CLEARANCE) for a, b in zip(points, points[1:])):
         raise ValueError(f'Generated route failed clearance: {split}/{seed}')
     record = dict(contract=CONTRACT, id=f'long-{split}-{seed}', split=split, seed=seed,
+                  family=scene.family, scenario='baseline', trainingEligible=split=='train',
+                  bounds=list(bounds), start=list(start), goal=list(goal), radius=CLEARANCE,
+                  obstacles=[[o.x-o.half_x, o.x+o.half_x, o.y-o.half_y, o.y+o.half_y]
+                             for o in obstacles], approved_path=[list(p) for p in points],
+                  initialScenario={}, path_provenance='generated geometric reference; not human reviewed')
+    return scene, record
+
+
+def _island_course(split, seed):
+    """Staggered central crates, flanking posts and alternating bypasses."""
+    rng = random.Random(seed)
+    length = rng.uniform(40., 58.)
+    width = rng.uniform(6.5, 7.5)
+    rows = rng.randint(6, 8)
+    bounds = (0., length, -width, width)
+    start = (1., rng.uniform(-.5, .5))
+    goal = (length-1., rng.uniform(-.5, .5))
+    xs = [4.+i*(length-8.)/(rows-1) for i in range(rows)]
+    sign = rng.choice((-1., 1.))
+    centers = [sign*(-1.)**i*rng.uniform(2.8, 3.2) for i in range(rows)]
+    obstacles = []
+    for x in xs:
+        obstacles.append(Obstacle('box', x, rng.uniform(-.15, .15),
+                                  rng.uniform(.35, .48), rng.uniform(.65, .82),
+                                  rng.uniform(2.5, 3.4)))
+        for side in (-1., 1.):
+            radius = rng.uniform(.22, .31)
+            obstacles.append(Obstacle('pole', x+rng.uniform(-.2, .2), side*(width-.7),
+                                      radius, radius, rng.uniform(2.5, 3.4)))
+    scene = Scene(seed, bounds, start, goal, tuple(obstacles), 'central_islands')
+    points = [start, *zip(xs, centers), goal]
+    if not all(segment_clear(a, b, scene, CLEARANCE) for a, b in zip(points, points[1:])):
+        raise ValueError(f'Generated island route failed clearance: {split}/{seed}')
+    record = dict(contract=CONTRACT, id=f'long-islands-{split}-{seed}', split=split, seed=seed,
                   family=scene.family, scenario='baseline', trainingEligible=split=='train',
                   bounds=list(bounds), start=list(start), goal=list(goal), radius=CLEARANCE,
                   obstacles=[[o.x-o.half_x, o.x+o.half_x, o.y-o.half_y, o.y+o.half_y]
@@ -86,7 +125,7 @@ def materialize_route(route):
 
 
 def catalog(split):
-    rows = [make_course(split, seed)[1] for seed in SPLIT_SEEDS[split]]
+    rows = [make_course(split, seed)[1] for seeds in (SPLIT_SEEDS[split], ISLAND_SEEDS[split]) for seed in seeds]
     return dict(contract=CONTRACT, split=split, routes=rows,
                 note='Synthetic geometric references; no privileged geometry is a policy input.')
 
@@ -95,9 +134,9 @@ def audit():
     """Check complete polylines, actual obstacle sizes, bounds and smoothed paths."""
     from drone_nav.catalog_collection import smooth_route
     seen, hashes, out = set(), set(), {}
-    for split, seeds in SPLIT_SEEDS.items():
+    for split in SPLIT_SEEDS:
         lengths = []
-        for seed in seeds:
+        for seed in (*SPLIT_SEEDS[split], *ISLAND_SEEDS[split]):
             if seed in seen:
                 raise ValueError('Seed reused across splits')
             seen.add(seed)

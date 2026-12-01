@@ -1,9 +1,7 @@
 """Evaluate immutable simulator checkpoints on a second machine and return matched receipts."""
 import argparse
 import fcntl
-import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shlex
@@ -26,7 +24,9 @@ else:
     info = json.loads(config.read_text())
     names = [p.name for p in run.glob('cycle-*.pt') if re.fullmatch(r'cycle-[0-9]+[.]pt',p.name) and p.is_file() and not p.is_symlink()]
     print(json.dumps(dict(experiment_id=info['experiment_id'], contract=info['contract'],
-                          depth_interval=info['depth_interval'], snapshots=names, final=(run/'final.json').is_file())))
+                          depth_interval=info['depth_interval'], snapshots=names, final=(run/'final.json').is_file(),
+                          source_sha256=info['source_sha256'],depth_weights_sha256=info['depth_weights_sha256'],
+                          runtime=info['runtime'])))
 """
 DIGEST = """
 import hashlib,sys
@@ -77,6 +77,26 @@ def pick_cycle(names, finished):
     return cycles[-1] if cycles[-1] > max(finished) else None
 
 
+def check_runtime(cfg, state):
+    from drone_nav import visual_slam
+    from drone_nav.dense_stella import DENSE_CONFIG
+
+    folder = Path(__file__).resolve().parent
+    expected = state['source_sha256']
+    for name in ('camera_ppo_observer.py','camera_depth_fusion.py','camera_map_prior.py','range_control.py'):
+        if file_digest(folder/name) != expected[name]:
+            raise ValueError(f'Trainer and evaluator {name} differ')
+    for name in ('model.safetensors','config.json','preprocessor_config.json'):
+        if file_digest(cfg.depth_weights/name) != state['depth_weights_sha256'][name]:
+            raise ValueError(f'Trainer and evaluator depth {name} differ')
+    runtime = state['runtime']
+    if (runtime['vocabulary_sha256'] != file_digest(cfg.vocabulary)
+            or runtime['bridge_client_sha256'] != file_digest(visual_slam.__file__)
+            or runtime['mapper_config'] != DENSE_CONFIG
+            or runtime['stella_source_revision'] != visual_slam.STELLA_REVISION):
+        raise ValueError('Stella source, mapper profile or vocabulary differs from trainer')
+
+
 def process(cfg, state, finished):
     from camera_curriculum_gate import CONTRACT
     if state['contract'] != CONTRACT:
@@ -84,6 +104,7 @@ def process(cfg, state, finished):
     cycle = pick_cycle(state['snapshots'],finished)
     if cycle is None:
         return False
+    check_runtime(cfg,state)
     directory = cfg.output/state['experiment_id']
     directory.mkdir(parents=True,exist_ok=True)
     file = f'cycle-{cycle:04d}.pt'

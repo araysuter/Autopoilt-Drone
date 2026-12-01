@@ -18,6 +18,7 @@ from drone_nav.dense_stella import DENSE_CONFIG, make_profile_slam
 
 def flight(tape, weights, bridge, vocabulary, interval):
     errors = []
+    comparison = []
     status = Counter()
     last_valid = False
     with zipfile.ZipFile(tape) as z:
@@ -40,6 +41,14 @@ def flight(tape, weights, bridge, vocabulary, interval):
                 if last_valid:
                     err = float(np.linalg.norm(estimator.heading_goal - sample['truth_gps'][:3]))
                     errors.append([i,err])
+                if i % 20 == 0 or i + interval >= len(data['observations']):
+                    yaw = sample['true_yaw'] - data['observations'][0]['true_yaw']
+                    c, s = np.cos(yaw), np.sin(yaw)
+                    goal = np.asarray(sample['truth_gps'][:3])
+                    truth_pos = np.asarray(data['mission']) - [c * goal[0] - s * goal[1], s * goal[0] + c * goal[1], goal[2]]
+                    comparison.append(dict(step=i,source=estimator.status,valid=last_valid,
+                                           true_displacement=truth_pos.tolist(),estimated_displacement=estimator.last_body.tolist(),
+                                           true_yaw=yaw,estimated_yaw=float(estimator.yaw)))
     e = np.array([r[1] for r in errors])
     import camera_depth_fusion, camera_map_prior
     from drone_nav import visual_slam
@@ -48,7 +57,7 @@ def flight(tape, weights, bridge, vocabulary, interval):
     return dict(seed=data['seed'], family=data['family'], source_sha256=fingerprints, tape_sha256=sha256(tape.read_bytes()).hexdigest(), duration_s=data['observations'][-1]['stamp']-data['observations'][0]['stamp'],
                 driving=data['driving'], evaluated_frames=sum(status.values()), valid_frames=len(e), status=dict(status),
                 goal_rmse_m=float(np.sqrt(np.mean(e**2))) if e.size else None,
-                last_sample_error_m=errors[-1][1] if last_valid else None, goal_errors=errors)
+                last_sample_error_m=errors[-1][1] if last_valid else None, goal_errors=errors, comparison=comparison)
 
 
 def main():

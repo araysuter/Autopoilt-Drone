@@ -30,3 +30,26 @@ export PYTORCH_ENABLE_MPS_FALLBACK=0
 ```
 
 The catalog generator writes deterministic training, development and reserved manifests, plus a geometric audit. The original 20 development launches remain the qualification suite. The heat-map reward sees route progress, clearance and the actual terminal outcome inside the simulator scorer. The controller gets estimated depth, pose and motion from its own exposures along with the mission target and inertial readings.
+
+The two course families contain **60 training, 16 development and 16 reserved layouts**. Their reference paths cover roughly 47–75 metres. The privileged geometry-based teacher reached a stopped goal in all 60 training and all 16 development layouts. It used a 250-second simulation limit. These flights establish feasibility for the generated references. The 16 reserved layouts received geometry checks only. [Teacher flight qualification](../experiments/reward100k/diagnostics/long_course_qc.py) · [Conditional reward heat map](../experiments/reward100k/diagnostics/long_course_reward_map.py)
+
+The long-run launcher requires absolute paths in `PYTHON`, `INITIALIZER`, `CAMERA_WEIGHTS`, `ROUTES`, `ADVANCED_ROUTES`, `STELLA_BRIDGE`, `STELLA_VOCABULARY` and `RUN_DIR`. Use the generated `courses/train.json` for `ADVANCED_ROUTES` and the historical setback training routes for `ROUTES`. Launch in a persistent Studio terminal with the depth overlay enabled.
+
+```sh
+bash experiments/reward100k/run_camera_ppo_studio.sh
+```
+
+The launcher budgets ten wall-clock hours and up to 2.5 million fresh transitions. Four simulated flights each supply 128 control steps per full rollout, followed by two PPO passes. The visual backbone and depth estimator stay frozen. The learned controller can correct each planner command by up to 10% of that axis's full scale. PPO suppresses actor updates for actions the observer had to override. Checkpoints are saved at cycle 1, every 20 cycles and on completion. `status.json` and `cycles.jsonl` record training progress. For an interrupted run, repeat the command with `--resume` using the same input files, code and output directory. This restores the last saved optimizer and learner state. Simulated flights and recurrent histories start fresh. Downtime counts against the wall-clock budget.
+
+## Physical checkpoint evaluations
+
+The separate evaluator reads the first immutable Studio checkpoint, then the newest available checkpoint after each completed comparison. Its loop runs independently of optimizer updates. It verifies the weight digest, observation code, depth snapshot and Stella configuration before flying. Each checkpoint gets twenty original full-course development launches. The evaluator commands the deterministic recurrent policy, records each physical outcome and returns a receipt tied to the checkpoint hash to the trainer. The evaluator can run on the Ubuntu GPU. Use an SSH host alias with trusted host keys and existing read/write access to the selected run directory.
+
+```sh
+"$PYTHON" experiments/reward100k/camera_ppo_watch.py \
+  --host "$TRAINER_ALIAS" --run "$ABSOLUTE_STUDIO_RUN" --output "$LOCAL_EVALUATIONS" \
+  --depth-weights "$DEPTH_SNAPSHOT" --bridge "$STELLA_BRIDGE" --vocabulary "$STELLA_VOCAB" \
+  --device cuda --workers 2
+```
+
+The harder-course gate checks all 20 registered original launch IDs and seeds, the exact checkpoint hash, a 180-second cap and 20 physical stopped-goal holds. Every launch must finish within 0.22 m of the goal at a horizontal speed below 0.08 m/s for at least 20 consecutive control steps. When that receipt arrives, qualifying full and suffix training streams alternate historical and longer generated routes at episode boundaries. The original evaluation trajectories remain separate from the learner.

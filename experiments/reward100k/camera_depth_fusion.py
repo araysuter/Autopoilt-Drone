@@ -6,6 +6,7 @@ model performance must be validated for each camera and operating domain.
 """
 from dataclasses import dataclass
 from pathlib import Path
+import json
 import numpy as np
 
 
@@ -30,6 +31,17 @@ class CameraProfile:
                 or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-5)
                 or not np.isclose(np.linalg.det(rotation), 1., atol=1e-5)):
             raise ValueError('Invalid intrinsics or camera extrinsics')
+
+    @classmethod
+    def from_json(cls, path):
+        """Load rectified pinhole intrinsics and optical-to-body extrinsics from JSON.
+
+        Required keys are width, height, fx, fy, cx, cy, optical_to_body;
+        camera_in_body_m is optional. Distorted imagery must first be rectified.
+        Calibration and metric depth performance remain camera/domain-specific.
+        """
+        with Path(path).open(encoding='utf-8') as stream:
+            return cls(**json.load(stream))
 
     @classmethod
     def simulator_90deg(cls, size=448, pitch_deg=-20.):
@@ -82,8 +94,31 @@ class HFMetricDepth:
 
 
 class WideCenterDepth:
-    def __init__(self, profile, backend, *, center_fraction=258/448, interval_steps=1,
+    def __init__(self, profile, backend, *, center_fraction=None, center_horizontal_fov_deg=None, interval_steps=1,
                  min_depth=.05, max_depth=20., agreement_relative=.25):
+        if center_fraction is not None and center_horizontal_fov_deg is not None:
+            raise ValueError('Specify a crop fraction or target field of view, not both')
+        if center_horizontal_fov_deg is not None:
+            # The crop remains image-centered and preserves aspect ratio. Binary
+            # search handles a calibrated principal point away from image center.
+            def fov(fraction):
+                half = profile.width * fraction / 2
+                middle = profile.width / 2 - profile.cx
+                return np.rad2deg(np.arctan((middle + half) / profile.fx)
+                                  - np.arctan((middle - half) / profile.fx))
+            if not np.isfinite(center_horizontal_fov_deg) or not 0 < center_horizontal_fov_deg <= fov(1.):
+                raise ValueError('Target crop FOV must fit within the calibrated image')
+            lo, hi = 0., 1.
+            for _ in range(48):
+                mid = (lo + hi) / 2
+                if fov(mid) < center_horizontal_fov_deg:
+                    lo = mid
+                else:
+                    hi = mid
+            center_fraction = (lo + hi) / 2
+        elif center_fraction is None:
+            # Retain the frozen simulator experiment's 258/448 crop by default.
+            center_fraction = 258/448
         if not (0 < center_fraction <= 1 and interval_steps >= 1 and 0 < min_depth < max_depth and agreement_relative > 0):
             raise ValueError('Invalid depth settings')
         self.profile, self.backend = profile, backend
@@ -162,11 +197,29 @@ def project_scan(result, profile, *, body_to_level=None, bins=360, min_height=-.
             or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-5)
             or not np.isclose(np.linalg.det(rotation), 1., atol=1e-5)):
         raise ValueError('Invalid body-to-level rotation')
-    z = result.optical_z_m
-    rows, cols = np.nonzero(result.observed & np.isfinite(z) & (z > 0) & (result.confidence >= min_confidence))
-    optical = np.stack(((cols-profile.cx)*z[rows, cols]/profile.fx,
-                        (rows-profile.cy)*z[rows, cols]/profile.fy, z[rows, cols]), axis=1)
-    points = (optical @ np.asarray(profile.optical_to_body).T + np.asarray(profile.camera_in_body_m)) @ rotation.T
+    z = np.asarray(result.optical_z_m)
+    observed = np.asarray(result.observed)
+    confidence = np.asarray(result.confidence)
+    if observed.shape != z.shape or observed.dtype != np.bool_ or confidence.shape != z.shape:
+        raise ValueError('Depth mask and confidence must match depth dimensions')
+    if (not np.isfinite(confidence).all() or (confidence < 0).any() or (confidence > 1).any()
+            or not np.isfinite(z[observed]).all() or (z[observed] <= 0).any()):
+        raise ValueError('Observed depth and confidence must be finite and valid')
+    rows, cols = np.nonzero(observed & (confidence >= min_confidence))
+    # Explicit small-vector arithmetic avoids large Accelerate BLAS matmul calls,
+    # which set spurious IEEE flags on Studio even for finite, bounded inputs.
+    # A finite check is still mandatory: unknown depth is represented only by the mask.
+    with np.errstate(over='raise', invalid='raise', divide='raise'):
+        optical = np.stack(((cols-profile.cx)*z[rows, cols]/profile.fx,
+                            (rows-profile.cy)*z[rows, cols]/profile.fy, z[rows, cols]), axis=1)
+        r = np.asarray(profile.optical_to_body, dtype=float)
+        offset = np.asarray(profile.camera_in_body_m, dtype=float)
+        body = np.column_stack([optical[:, 0]*r[i, 0] + optical[:, 1]*r[i, 1]
+                                + optical[:, 2]*r[i, 2] + offset[i] for i in range(3)])
+        points = np.column_stack([body[:, 0]*rotation[i, 0] + body[:, 1]*rotation[i, 1]
+                                  + body[:, 2]*rotation[i, 2] for i in range(3)])
+    if not np.isfinite(points).all():
+        raise ValueError('Non-finite projected depth points')
     select = (points[:, 2] >= min_height) & (points[:, 2] <= max_height)
     points = points[select]
     distance = np.linalg.norm(points[:, :2], axis=1)

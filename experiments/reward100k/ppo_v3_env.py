@@ -86,7 +86,11 @@ def worker(conn, routes, stream, mode, cfg):
                 raise ValueError('Advanced training must contain training-eligible courses only')
             if {r['id'] for r in routes}.intersection(r['id'] for r in advanced):
                 raise ValueError('Expansion duplicates the base catalog')
-        with TrainingEnv(slam_size=448, max_steps=cfg.max_episode_steps) as env:
+        env_class = TrainingEnv
+        if advanced:
+            from long_courses import environment_class
+            env_class = environment_class()
+        with env_class(slam_size=448, max_steps=cfg.max_episode_steps) as env:
             while True:
                 if advanced and not unlocked:
                     unlocked = gate_is_open(cfg.output/'curriculum-gate.json', cfg.experiment_id, cfg.output)
@@ -94,6 +98,7 @@ def worker(conn, routes, stream, mode, cfg):
                 route, segment = choose_launch(pool, stream, episode, mode, rng, suffix_start, cfg.streams)
                 episode += 1
                 project = RouteProjection(route['approved_path'], segment)
+                env.max_steps = cfg.advanced_episode_steps if advanced and pool is advanced else cfg.max_episode_steps
                 current = env.reset_route(route)
                 env._goal_hold_steps = 0
                 start = geometry(env, project)
@@ -150,7 +155,8 @@ def worker(conn, routes, stream, mode, cfg):
                                            route_fraction=float(furthest/project.length), reward_terms=dict(totals),
                                            start_fraction=float(start['progress_m']/project.length))
                             if camera is not None:
-                                summary.update(camera_observations=dict(camera.stats),advanced_curriculum=unlocked)
+                                summary.update(camera_observations=dict(camera.stats),advanced_curriculum_unlocked=unlocked,
+                                               advanced_course=bool(advanced and pool is advanced),horizon=env.max_steps)
                         conn.send((terms, outcome, final_obs, summary))
                         if outcome:
                             if mode=='suffix':

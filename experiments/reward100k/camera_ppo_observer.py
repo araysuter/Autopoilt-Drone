@@ -9,7 +9,9 @@ from range_control import blend_residual
 
 
 def load_depth_backend(cfg):
+    import cv2
     from camera_depth_fusion import HFMetricDepth
+    cv2.setNumThreads(1)
     return HFMetricDepth(cfg.depth_weights, device=cfg.device)
 
 
@@ -47,7 +49,7 @@ class CameraPPOObserver:
             self.stats[str(self.prior.status)] += 1
         self.step += 1
         state = self.prior.policy_state(self.imu.update(obs), stamp)
-        return obs['frame'], state, policy_raster(mapped.raster, 96), mapped.status, self.residual_allowed
+        return obs['frame'], state, policy_raster(mapped.raster, 96), mapped.status, self.residual_allowed, self.prior.status
 
     @property
     def residual_allowed(self):
