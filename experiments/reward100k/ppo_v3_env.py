@@ -2,6 +2,7 @@
 from collections import Counter
 from pathlib import Path
 import traceback
+import json
 
 import numpy as np
 
@@ -72,9 +73,25 @@ def worker(conn, routes, stream, mode, cfg):
     rng = np.random.default_rng(cfg.seed+stream)
     episode, suffix_start, suffix_results = 0, .72, []
     try:
+        depth = None
+        if cfg.action_prior=='camera-map':
+            from camera_ppo_observer import CameraPPOObserver, load_depth_backend
+            depth = load_depth_backend(cfg)
+        advanced = []
+        unlocked = False
+        if getattr(cfg,'advanced_routes',None):
+            from camera_curriculum_gate import gate_is_open
+            advanced = json.loads(cfg.advanced_routes.read_text())['routes']
+            if not advanced or any(r['split']!='train' or not r['trainingEligible'] for r in advanced):
+                raise ValueError('Advanced training must contain training-eligible courses only')
+            if {r['id'] for r in routes}.intersection(r['id'] for r in advanced):
+                raise ValueError('Expansion duplicates the base catalog')
         with TrainingEnv(slam_size=448, max_steps=cfg.max_episode_steps) as env:
             while True:
-                route, segment = choose_launch(routes, stream, episode, mode, rng, suffix_start, cfg.streams)
+                if advanced and not unlocked:
+                    unlocked = gate_is_open(cfg.output/'curriculum-gate.json', cfg.experiment_id, cfg.output)
+                pool = advanced if unlocked and mode in ('suffix','full') and episode%2 else routes
+                route, segment = choose_launch(pool, stream, episode, mode, rng, suffix_start, cfg.streams)
                 episode += 1
                 project = RouteProjection(route['approved_path'], segment)
                 current = env.reset_route(route)
@@ -88,11 +105,15 @@ def worker(conn, routes, stream, mode, cfg):
                     from range_control import RangeActionPrior, blend_residual
                     prior = RangeActionPrior('lidar')
                 furthest = start['progress_m']
-                inertial = PolicyInertialState(env)
+                camera = CameraPPOObserver(env,cfg,depth) if depth is not None else None
+                inertial = None if camera is not None else PolicyInertialState(env)
                 history = simulator_goal_history.ExposureHistory()
-                with make_profile_slam(env, bridge=Path(cfg.bridge), vocabulary=Path(cfg.vocabulary),
-                                       mapper_config=DENSE_CONFIG) as slam:
+                context = camera or make_profile_slam(env,bridge=Path(cfg.bridge),vocabulary=Path(cfg.vocabulary),
+                                                       mapper_config=DENSE_CONFIG)
+                with context as slam:
                     def observe(obs):
+                        if camera is not None:
+                            return camera.observe(obs)
                         stamp = float(obs['timestamp'])
                         mapped = slam.update(env.slam_frame, stamp)
                         gps = simulator_gps.gps_features(env.raw[:3], env.raw[9], env.raw[10:13], env.goal)
@@ -106,7 +127,9 @@ def worker(conn, routes, stream, mode, cfg):
                         cmd = conn.recv()
                         if cmd is None:
                             return
-                        if prior is not None:
+                        if camera is not None:
+                            cmd = camera.apply(cmd, cfg.residual_scale)
+                        elif prior is not None:
                             cmd = blend_residual(prior.command(env), cmd, cfg.residual_scale)
                         before_xy = env.raw[:2].copy()
                         current, _, done, cut, info = env.step(cmd)
@@ -126,6 +149,8 @@ def worker(conn, routes, stream, mode, cfg):
                             summary = dict(mode=mode, route=route['id'], outcome=outcome, steps=env.steps,
                                            route_fraction=float(furthest/project.length), reward_terms=dict(totals),
                                            start_fraction=float(start['progress_m']/project.length))
+                            if camera is not None:
+                                summary.update(camera_observations=dict(camera.stats),advanced_curriculum=unlocked)
                         conn.send((terms, outcome, final_obs, summary))
                         if outcome:
                             if mode=='suffix':
