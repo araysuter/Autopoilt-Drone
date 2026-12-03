@@ -36,3 +36,5 @@ outputs/
 
 # Optional isolated backup tools
 .venv-*/
+
+/.flight-demo/
