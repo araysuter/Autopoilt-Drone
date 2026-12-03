@@ -1,5 +1,7 @@
 # Autopoilt Drone
 
+[Open the classroom flight simulator](flight_demo/README.md) for setup and launch commands.
+
 This repository contains the simulator, data collection and replay tools, policy training, autonomous flight evaluation, dashboards, tests and experiment runbooks for visual drone navigation.
 
 [Camera-depth training and longer courses](docs/CAMERA_DEPTH_CURRICULUM.md)
