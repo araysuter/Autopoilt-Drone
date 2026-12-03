@@ -1,6 +1,5 @@
 """Single shared, server-side simulator flight for a classroom."""
 import argparse
-import base64
 import json
 import os
 import threading
@@ -9,7 +8,6 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import cv2
 import numpy as np
 import torch
 from drone_nav.recovery96_collection import flight_plan
@@ -26,13 +24,16 @@ originals = [r for r in flight_plan("development") if r["scenario"] == "baseline
 courses = {r["episode_id"]: (r, False) for r in originals}
 courses.update({r["id"]: (r, True) for r in catalog("development")})
 lock = threading.Lock()
+video_changed = threading.Condition(lock)
+video_sequence = 0
+video_jpeg = None
 wake = threading.Event()
 generation = 0
 state = {"status": "Ready"}
 selected = None
 
 def simulate(args):
-    global state
+    global state, video_sequence, video_jpeg
     model = load_correction(args.weights, args.device)
     depth = StudioDepthBackend(Path(args.depth) / "checkpoint.pt")
     while True:
@@ -59,17 +60,21 @@ def simulate(args):
                         xy=env.raw[:2].tolist()
                         yaw=float(env.raw[9])
                         velocity=env.raw[10:13].tolist()
+                        jpeg = env.slam_frame_jpeg
                         obs,_,done,cut,info=env.step(action)
                         if env.steps%2 or done or cut:
                             trail.append(xy)
-                            ok,jpg=cv2.imencode(".jpg",cv2.cvtColor(frame.rgb,cv2.COLOR_RGB2BGR))
-                            if not ok: raise RuntimeError("Camera frame encoding failed")
                             status=("Goal held" if info["success"] else "Collision" if info["collision"] else "Course exit" if info["out_of_bounds"] else "Time limit" if cut else "Flying")
                             snap=dict(course=key,status=status,geometry=geometry,xy=xy,yaw=yaw,velocity=velocity,
                                       command=(action*ACTION_SCALE).tolist(),mode=log["executed_mode"],time=frame.timestamp,
-                                      plan=bool(log["plan_due"]),trail=list(trail),frame=base64.b64encode(jpg).decode())
+                                      plan=bool(log["plan_due"]),trail=list(trail),video=current)
                             with lock:
                                 if current==generation:state=snap
+                        with video_changed:
+                            if current == generation:
+                                video_sequence += 1
+                                video_jpeg = jpeg
+                                video_changed.notify_all()
                         if done or cut:break
                         time.sleep(max(0,.05-(time.monotonic()-start)))
         except Exception:
@@ -82,7 +87,35 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self,body,kind):
         self.send_response(200);self.send_header("Content-Type",kind);self.send_header("Cache-Control","no-store")
         self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+    def stream_camera(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=camera")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        sequence = -1
+        with lock:
+            flight = generation
+        try:
+            while True:
+                with video_changed:
+                    ready = video_changed.wait_for(
+                        lambda: flight != generation or (video_jpeg and sequence != video_sequence),
+                        timeout=15)
+                    if flight != generation or not ready:
+                        return
+                    sequence, jpeg = video_sequence, video_jpeg
+                    ended = state.get("status") not in ("Launching", "Flying")
+                header = f"--camera\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n"
+                self.wfile.write(header.encode() + jpeg + b"\r\n")
+                self.wfile.flush()
+                if ended:
+                    self.wfile.write(b"--camera--\r\n")
+                    return
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
     def do_GET(self):
+        if self.path.split("?", 1)[0]=="/camera.mjpg":return self.stream_camera()
         if self.path=="/":return self.reply(Path(__file__).with_name("index.html").read_bytes(),"text/html; charset=utf-8")
         if self.path=="/geometry":return self.reply(Path(__file__).with_name("courses.json").read_bytes(),"application/json")
         if self.path=="/courses":
@@ -92,13 +125,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(json.dumps(snap).encode(),"application/json")
         self.send_error(404)
     def do_POST(self):
-        global selected,generation,state
+        global selected,generation,state,video_jpeg
         if self.headers.get("X-Flight-Demo")!="1":return self.send_error(403)
         key=self.path.removeprefix("/fly/")
         if key not in courses and self.path!="/stop":return self.send_error(404)
         with lock:
             selected=key if key in courses else None
             generation+=1
+            video_jpeg=None
+            video_changed.notify_all()
             state={"status":"Launching" if selected else "Stopped","course":selected}
             wake.set()
         self.reply(b'{}',"application/json")
